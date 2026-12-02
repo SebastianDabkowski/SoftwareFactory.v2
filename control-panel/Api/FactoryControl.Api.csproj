@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <PanelWebDist Condition="'$(PanelWebDist)' == ''">../web/dist</PanelWebDist>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../factory/orchestrator/SoftwareFactory.Core/SoftwareFactory.Core.csproj" />
+    <Content Include="$(PanelWebDist)/**/*" Link="wwwroot/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

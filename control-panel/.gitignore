@@ -1,0 +1,7 @@
+Api/bin/
+Api/obj/
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+*.env

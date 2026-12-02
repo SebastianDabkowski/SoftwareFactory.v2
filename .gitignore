@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.vs/
+.artifacts/
+factory/projects/*/
+factory/workspaces/*/
+factory/.secrets/
+!factory/projects/.gitkeep
+!factory/workspaces/.gitkeep
+*.user

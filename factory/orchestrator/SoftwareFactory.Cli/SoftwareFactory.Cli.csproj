@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../SoftwareFactory.Core/SoftwareFactory.Core.csproj" /></ItemGroup>
+  <ItemGroup><Content Include="../../agents/*.md" Link="agents/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
+</Project>

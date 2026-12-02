@@ -1,0 +1,96 @@
+namespace SoftwareFactory.Core;
+
+public static class DeploymentValidator
+{
+    public const string LaunchHarnessFile = "scripts/verify-launch.mjs";
+    public static readonly string[] RequiredFiles = ["scripts/start.ps1", "scripts/test.ps1", "scripts/start.sh", "scripts/test.sh", "docs/run.md"];
+
+    public static void Validate(LocalDeployment plan)
+    {
+        ValidatePostgres(plan.Postgres);
+        PlanValidator.ValidateCommands(plan.Verification);
+        if (plan.LaunchVerification is null) throw new InvalidDataException("launchVerification cannot be null.");
+        if (plan.LaunchVerification.Count > 0) PlanValidator.ValidateCommands(plan.LaunchVerification);
+        var windows = OperatingSystem.IsWindows();
+        if (!plan.Verification.Any(c => IsTestWrapper(c, windows)))
+            throw new InvalidDataException($"Deployment verification must execute scripts/test.{(windows ? "ps1" : "sh")} from project root.");
+        if (plan.Services is not { Count: > 0 and <= 5 }) throw new InvalidDataException("Deployment needs 1-5 foreground services.");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ports = new HashSet<int>();
+        foreach (var service in plan.Services)
+        {
+            FactoryStore.ValidateId(service.Name);
+            if (!names.Add(service.Name) || service.StartupTimeoutSeconds is < 1 or > 300)
+                throw new InvalidDataException("Invalid or duplicate service name/startup timeout.");
+            PlanValidator.ValidateCommands([service.Command]);
+            var executable = Path.GetFileName(service.Command.FileName);
+            if (executable.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || executable.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                || executable.Equals("npm", StringComparison.OrdinalIgnoreCase) || executable.Equals("npx", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Services require direct foreground executables, not npm/npx/.cmd launchers. Use node with the JS entry point.");
+            var url = HealthUri(service.HealthUrl);
+            if (!ports.Add(url.Port))
+                throw new InvalidDataException("Each service must have its own loopback port.");
+            if (service.ProxyHealthUrl is { } proxy)
+            {
+                var proxyUrl = HealthUri(proxy);
+                if (proxyUrl.GetLeftPart(UriPartial.Authority) != url.GetLeftPart(UriPartial.Authority) || proxyUrl == url)
+                    throw new InvalidDataException("proxyHealthUrl must be a distinct URL on the same loopback origin as healthUrl.");
+            }
+        }
+    }
+
+    internal static bool IsTestWrapper(CommandSpec command, bool windows)
+    {
+        if (command.WorkingDirectory != "." || command.FileName is not { Length: > 0 } file || command.Arguments is not { } args) return false;
+        var executable = Path.GetFileNameWithoutExtension(file.Replace('\\', '/')).ToLowerInvariant();
+        return windows
+            ? executable is "pwsh" or "powershell" && args.Contains("-File", StringComparer.OrdinalIgnoreCase) && args.Contains("scripts/test.ps1", StringComparer.Ordinal)
+            : executable == "bash" && args.Contains("scripts/test.sh", StringComparer.Ordinal);
+    }
+
+    internal static void ValidatePostgres(LocalPostgres? postgres)
+    {
+        if (postgres is null) return;
+        const string prefix = "ConnectionStrings__";
+        if (postgres.MajorVersion is < 15 or > 18 || postgres.ConnectionStringEnv is not { Length: > 19 and <= 80 } name
+            || !name.StartsWith(prefix, StringComparison.Ordinal) || name[prefix.Length..].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_'))
+            throw new InvalidDataException("Managed PostgreSQL requires majorVersion 15..18 and an ASP.NET Core ConnectionStrings__<name> environment key (no credentials).");
+    }
+
+    // Existing prepared plans can still run; NEW candidates must exercise the actual wrappers
+    // before review, not defer evidence until after approval of those same wrappers.
+    public static void ValidateLaunchVerification(LocalDeployment plan, string root)
+    {
+        if (plan.LaunchVerification is not { Count: > 0 and <= 5 })
+            throw new InvalidDataException("Return 1..5 bounded launchVerification commands, including node scripts/verify-launch.mjs.");
+        PlanValidator.ValidateCommands(plan.LaunchVerification);
+        if (plan.LaunchVerification.Any(c => c.TimeoutSeconds > 900)
+            || !plan.LaunchVerification.Any(IsLaunchHarness))
+            throw new InvalidDataException("launchVerification must run node scripts/verify-launch.mjs from project root, with timeouts <=900s.");
+        var path = FactoryStore.SafePath(root, LaunchHarnessFile);
+        if (!File.Exists(path) || new FileInfo(path).Length == 0)
+            throw new InvalidDataException($"Prepare a real finite {LaunchHarnessFile}; it must exercise start/test wrappers, not merely parse them.");
+    }
+
+    internal static bool IsLaunchHarness(CommandSpec command) => command.WorkingDirectory == "."
+        && command.Arguments.Contains(LaunchHarnessFile, StringComparer.Ordinal)
+        && Path.GetFileNameWithoutExtension(command.FileName).Equals("node", StringComparison.OrdinalIgnoreCase);
+
+    public static Uri HealthUri(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
+            || !uri.IsLoopback || !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+            throw new InvalidDataException("Health URLs must be HTTP(S) loopback addresses without credentials/fragments.");
+        return uri;
+    }
+
+    public static void ValidateFiles(string root)
+    {
+        foreach (var file in RequiredFiles)
+        {
+            var path = FactoryStore.SafePath(root, file);
+            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+                throw new InvalidDataException($"Deployer must prepare a non-empty {file}.");
+        }
+    }
+}

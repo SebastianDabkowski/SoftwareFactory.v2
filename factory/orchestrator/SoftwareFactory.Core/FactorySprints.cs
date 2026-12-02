@@ -1,0 +1,225 @@
+namespace SoftwareFactory.Core;
+
+public sealed partial class FactoryOrchestrator
+{
+    private async Task<ProjectState> RunSprintsAsync(string project, bool retryInterrupted, EventJournal journal, CancellationToken ct)
+    {
+        var state = store.Load(project);
+        foreach (var task in state.Plan!.Tasks.Where(t => t.Status == WorkStatus.Running))
+        {
+            task.Status = WorkStatus.Failed;
+            task.StopTiming(DateTimeOffset.UtcNow);
+            await new BugTracker(store, journal).TransitionAsync(state, task.Id, BugStatus.Open);
+            task.Execution.Phase = null;
+            task.FailureKind = FailureKind.Interrupted;
+            task.Error = "Interrupted execution; use --retry-failed after inspecting history.";
+        }
+        var interruptedSprints = state.Sprints.Where(s => s.Status == SprintStatus.Running).ToList();
+        foreach (var interrupted in interruptedSprints)
+            SprintPlanner.Finish(state, interrupted, SprintStatus.Interrupted, "Previous process stopped before this sprint settled.");
+        store.Save(state);
+        if (interruptedSprints.Count > 0 && !retryInterrupted)
+            throw new InvalidOperationException("An interrupted sprint requires explicit --retry-failed; it will not be automatically replayed.");
+        if (DeploymentRegressionRecovery.TryRoute(store, state) is { } recoveredRegression)
+        {
+            state.Error = recoveredRegression.Summary;
+            store.Save(state);
+            await journal.AppendAsync("deployment.regression.routed", "deployment", "orchestrator", recoveredRegression);
+        }
+        // A known Docker block on an existing QA checkpoint can resume after the host probe;
+        // no other infrastructure error or interrupted task gets implicit retry authorization.
+        var authorizedRetries = state.Plan.Tasks.Where(t => retryInterrupted
+                ? t.Status == WorkStatus.Failed && !SprintPlanner.IsQualityFailure(t)
+                : HasQaDockerResumeCheckpoint(project, t))
+            .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        var authorizedDeploymentRetry = retryInterrupted && state.Deployment.Status == WorkStatus.Failed;
+        for (var cycle = 0; cycle < options.MaxSprints; cycle++)
+        {
+            ct.ThrowIfCancellationRequested();
+            state = store.Load(project);
+            var tracker = new BugTracker(store, journal);
+            await tracker.ImportFailedQaAsync(state); // includes historical Reviewer rejections too
+            if (state.Bugs.Any(b => b.Status != BugStatus.Resolved && b.TaskId != "deployment" && !state.Plan!.Tasks.Any(t => t.Id == b.TaskId)))
+            {
+                state.Status = ProjectStatus.Blocked;
+                state.Error = "An open bug refers to an unknown task; inspect the backlog before continuing.";
+                store.Save(state);
+                return state;
+            }
+            var unsafeTasks = state.Plan!.Tasks.Where(t => t.Status == WorkStatus.Failed && !SprintPlanner.IsQualityFailure(t)
+                && !authorizedRetries.Contains(t.Id)).ToList();
+            if (unsafeTasks.Count > 0)
+            {
+                state.Status = ProjectStatus.Blocked;
+                state.Error = "Blocked, infrastructure or interrupted tasks require operator review and --retry-failed: " + string.Join(", ", unsafeTasks.Select(t => t.Id));
+                store.Save(state);
+                return state;
+            }
+            if (state.Deployment.Status == WorkStatus.Failed && !SprintPlanner.IsDeploymentQualityFailure(state.Deployment)
+                && !authorizedDeploymentRetry)
+                throw new InvalidOperationException("Deployment infrastructure/interruption requires explicit --retry-failed.");
+            if (!await CheckKnownQaDockerBlockAsync(state, state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id)), journal, ct))
+                return state;
+
+            // Late tickets against an accepted task reopen that task, not unrelated completed work.
+            foreach (var task in state.Plan.Tasks.Where(t => t.Status == WorkStatus.Done
+                && state.Bugs.Any(b => b.TaskId == t.Id && b.Status != BugStatus.Resolved)))
+            {
+                task.Status = WorkStatus.Pending;
+                task.Error = "Outstanding bug tickets require revalidation of this accepted increment.";
+            }
+            if (state.Deployment.Status == WorkStatus.Done && state.Bugs.Any(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved))
+                state.Deployment.Status = WorkStatus.Pending;
+            // This work already has a plan and an implementation. Resume its QA before asking
+            // Architect to select new work; unrelated tasks could otherwise delay or conflict with it.
+            var done = state.Plan.Tasks.Where(t => t.Status == WorkStatus.Done).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+            var readyQa = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.DependsOn.All(done.Contains)
+                    && HasQaDockerResumeCheckpoint(project, t))
+                .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
+            var (proposal, feedbackId) = readyQa.Count > 0
+                ? (new SprintProposal
+                {
+                    TaskIds = readyQa,
+                    Goal = $"Wznowienie QA na zachowanych kandydatach po naprawie Dockera: {string.Join(", ", readyQa)}.",
+                    DemoSteps = ["Powtórz zablokowane testy i zweryfikuj kryteria akceptacji zadań."]
+                }, null)
+                : await RefineSprintAsync(state, journal, ct);
+            var selected = proposal.TaskIds;
+            if (selected.Count == 0 && state.Plan.Tasks.Any(t => t.Status != WorkStatus.Done))
+            {
+                state.Status = ProjectStatus.Blocked;
+                state.Error = "No dependency-ready tasks can enter the next sprint.";
+                store.Save(state);
+                return state;
+            }
+            var sprint = SprintPlanner.Begin(state, selected);
+            sprint.Goal = proposal.Goal;
+            sprint.DemoSteps = proposal.DemoSteps;
+            sprint.FeedbackIds = state.Feedback.Receipts.Where(r => r.Decisions.Any(d => d.Outcome == FeedbackOutcome.Accepted
+                    && d.TaskIds.Any(selected.Contains))).Select(r => r.Id)
+                .Concat(feedbackId is null ? [] : new[] { feedbackId }).Distinct().ToList();
+            if (feedbackId is not null) state.Feedback.Receipts.Single(r => r.Id == feedbackId).SprintId = sprint.Id;
+            journal.SprintId = sprint.Id;
+            state.Status = ProjectStatus.Running;
+            state.Error = null;
+            store.Save(state);
+            await journal.AppendAsync("sprint.started", "sprint", "orchestrator", sprint);
+            onActivity?.Invoke($"=== {sprint.Id} ({sprint.Kind}): {string.Join(", ", selected)} ===");
+            var phase = "implementation";
+            try
+            {
+                // Selected failures are known quality failures, an authorized retry, or a saved
+                // QA candidate whose Docker preflight passed above.
+                state = await RunInternalAsync(project, true, true, false, ct, selected);
+                sprint = state.Sprints.Single(s => s.Id == sprint.Id);
+                if (state.Status == ProjectStatus.Completed)
+                {
+                    phase = "deployment";
+                    await PrepareDeploymentAsync(state,
+                        authorizedDeploymentRetry || SprintPlanner.IsDeploymentQualityFailure(state.Deployment), journal, ct);
+                    state.Status = ProjectStatus.Completed;
+                    state.Error = null;
+                    SprintPlanner.Finish(state, sprint, SprintStatus.Completed, "MVP, final regression and local deployment preparation accepted.");
+                    store.Save(state);
+                    await journal.AppendAsync("sprint.completed", "sprint", "orchestrator", sprint);
+                    journal.SprintId = null;
+                    if (new FeedbackInbox(store).HasUnread(state)) continue; // notes appended while agents worked enter the next sprint immediately
+                    try
+                    {
+                        var reportPath = CompletionReport.Write(store, state);
+                        onActivity?.Invoke($"Raport końcowy HTML: {reportPath}");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+                    {
+                        // A report-file problem does not invalidate an already accepted delivery.
+                        onActivity?.Invoke($"Nie zapisano raportu HTML: {ex.Message} | ponów: factory report {project}");
+                    }
+                    return state;
+                }
+                if (state.Status == ProjectStatus.Planned)
+                {
+                    SprintPlanner.Finish(state, sprint, SprintStatus.Completed, "Selected MVP increment accepted; remaining tasks enter the next sprint.");
+                }
+                else if (state.Plan!.Tasks.Any(t => selected.Contains(t.Id) && t.Status == WorkStatus.Failed && !SprintPlanner.IsQualityFailure(t)))
+                {
+                    SprintPlanner.Finish(state, sprint, SprintStatus.Blocked, state.Error ?? "Infrastructure failure; no automatic replay.");
+                    store.Save(state);
+                    await journal.AppendAsync("sprint.blocked", "sprint", "orchestrator", sprint);
+                    journal.SprintId = null;
+                    return state;
+                }
+                else
+                {
+                    SprintPlanner.Finish(state, sprint, SprintStatus.NeedsRework, "Quality defects remain; open bugs and unfinished MVP work move to the next sprint.");
+                }
+                store.Save(state);
+                await journal.AppendAsync(sprint.Status == SprintStatus.Completed ? "sprint.completed" : "sprint.needsrework", "sprint", "orchestrator", sprint);
+            }
+            catch (RevisionRequiredException ex)
+            {
+                state = store.Load(project);
+                sprint = state.Sprints.Single(s => s.Id == sprint.Id);
+                if (phase == "implementation")
+                {
+                    // Per-task rejections are already handled inside RunInternalAsync. An escaping
+                    // quality failure here is the final regression after accepted tasks.
+                    try
+                    {
+                        var repair = SprintPlanner.AddRegressionRepair(state, ex.Message);
+                        await new BugTracker(store, journal).ReportAsync(state, repair, null, ex.Message);
+                    }
+                    catch (Exception repairError)
+                    {
+                        // Even if a hard plan/safety limit prevents automatic repair, preserve the
+                        // actionable regression report; its unassigned task link blocks future replay.
+                        await new BugTracker(store, journal).ReportAsync(state,
+                            new WorkItem { Id = "final-verification", Title = "Koncowa regresja — wymagana interwencja operatora" }, null, ex.Message);
+                        SprintPlanner.Finish(state, sprint, SprintStatus.Blocked, repairError.Message);
+                        state.Status = ProjectStatus.Blocked;
+                        state.Error = repairError.Message;
+                        store.Save(state);
+                        await journal.AppendAsync("sprint.blocked", "sprint", "orchestrator", sprint);
+                        throw;
+                    }
+                }
+                SprintPlanner.Finish(state, sprint, SprintStatus.NeedsRework,
+                    phase == "implementation" ? "Final regression failed; a dedicated repair task and bug enter the next sprint."
+                        : "Deployment quality gate rejected the result; its bug enters the next correction sprint.");
+                state.Status = ProjectStatus.Blocked;
+                state.Error = ex.Message;
+                store.Save(state);
+                await journal.AppendAsync("sprint.needsrework", "sprint", "orchestrator", sprint);
+            }
+            catch (Exception ex)
+            {
+                state = store.Load(project);
+                sprint = state.Sprints.Single(s => s.Id == sprint.Id);
+                var routed = phase == "deployment" && ex is AgentBlockedException { Role: AgentRole.Deployer }
+                    ? DeploymentRegressionRecovery.TryRoute(store, state) : null;
+                state.Status = ProjectStatus.Blocked;
+                state.Error = routed?.Summary ?? ex.Message;
+                SprintPlanner.Finish(state, sprint, routed is not null ? SprintStatus.NeedsRework
+                    : ex is OperationCanceledException ? SprintStatus.Interrupted : SprintStatus.Blocked, state.Error);
+                store.Save(state);
+                if (routed is null)
+                {
+                    await journal.AppendAsync("sprint.blocked", "sprint", "orchestrator", sprint);
+                    throw;
+                }
+                await journal.AppendAsync("deployment.regression.routed", "deployment", "orchestrator", routed);
+                await journal.AppendAsync("sprint.needsrework", "sprint", "orchestrator", sprint);
+            }
+            finally
+            {
+                journal.SprintId = null;
+                onActivity?.Invoke($"Raport sprintu: docs/summary-sprint{sprint.Number}.md | wersja {sprint.Report?.Version.Version ?? "brak"}");
+            }
+        }
+        state = store.Load(project);
+        state.Status = ProjectStatus.Blocked;
+        state.Error = $"Automatic sprint limit reached ({options.MaxSprints} per start). Remaining work is preserved. Inspect sprints/bugs, then start again to authorize another bounded run.";
+        store.Save(state);
+        await journal.AppendAsync("sprint.limit_reached", "sprint", "orchestrator", new { options.MaxSprints, options.MaxTasksPerSprint });
+        return state;
+    }
+}

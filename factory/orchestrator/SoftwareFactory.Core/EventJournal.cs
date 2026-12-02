@@ -1,0 +1,66 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace SoftwareFactory.Core;
+
+public sealed class EventJournal(string directory, Action<string>? onActivity = null) : IDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    public string RunId { get; } = Guid.NewGuid().ToString("N");
+    public string? SprintId { get; set; }
+
+    public const string MessagesFile = "agent-messages.jsonl";
+    public const string TokensFile = "token-usage.jsonl";
+
+    public async Task AppendAsync(string kind, string taskId, string agent, object data, string? invocationId = null)
+    {
+        // Log public text and tool activity, never provider thinking blocks/signatures.
+        var payload = JsonSerializer.SerializeToNode(data, Json.Options);
+        Sanitize(payload);
+        var entry = new JsonObject
+        {
+            ["id"] = Guid.NewGuid().ToString("N"), ["runId"] = RunId,
+            ["at"] = DateTimeOffset.UtcNow.ToString("O"), ["kind"] = kind,
+            ["taskId"] = taskId, ["sprintId"] = SprintId, ["agent"] = agent, ["data"] = payload
+        };
+        if (invocationId is not null) entry["invocationId"] = invocationId;
+        var line = entry.ToJsonString() + "\n";
+        await _gate.WaitAsync();
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.AppendAllTextAsync(Path.Combine(directory, "events.jsonl"), line);
+            if (Enum.TryParse<AgentRole>(agent, true, out var role))
+                await File.AppendAllTextAsync(Path.Combine(directory, role.ToString().ToLowerInvariant() + ".jsonl"), line);
+            // Use one logical row per sent message, not duplicate rows for sent + delivered.
+            var view = kind switch { "message.sent" => MessagesFile, "token.usage" => TokensFile, _ => null };
+            if (view is not null) await File.AppendAllTextAsync(Path.Combine(directory, view), line);
+        }
+        finally { _gate.Release(); }
+        if (kind is not ("pi.event" or "pi.stderr" or "token.usage")) onActivity?.Invoke($"[{(SprintId is null ? taskId : SprintId + "/" + taskId)}] {agent}: {kind}");
+    }
+
+    private static void Sanitize(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            // Pi echoes submitted image blocks in message_end events. Do not duplicate private screenshots in history.
+            if (obj["type"]?.ToString() == "image") obj.Remove("data");
+            foreach (var key in obj.Select(p => p.Key).ToArray())
+            {
+                if (key.Contains("thinking", StringComparison.OrdinalIgnoreCase) || key is "signature" or "thoughtSignature") obj.Remove(key);
+                else Sanitize(obj[key]);
+            }
+        }
+        else if (node is JsonArray array)
+        {
+            for (var i = array.Count - 1; i >= 0; i--)
+            {
+                if (array[i] is JsonObject item && item["type"]?.ToString() is "thinking" or "redacted_thinking") array.RemoveAt(i);
+                else Sanitize(array[i]);
+            }
+        }
+    }
+
+    public void Dispose() => _gate.Dispose();
+}

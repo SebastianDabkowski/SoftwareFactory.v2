@@ -1,0 +1,235 @@
+using System.Text.Json.Nodes;
+using SoftwareFactory.Core;
+using Xunit;
+
+namespace SoftwareFactory.Tests;
+
+// These integration tests require Node.js, like Pi itself. They never call a model.
+public sealed class PiTransportTests
+{
+    [Fact]
+    public void ParsesFencedAgentResultAfterProseContainingRouteParameters()
+    {
+        var response = "Implemented PATCH /api/users/{id}.\n\n```json\n{\"status\":\"completed\",\"summary\":\"Tests passed\",\"approved\":true,\"messages\":[]}\n```";
+        var result = PiAgentRunner.ParseResult(response);
+        Assert.Equal("complete", result.Status);
+        Assert.Equal("Tests passed", result.Summary);
+        Assert.True(result.Approved);
+        Assert.Empty(result.Messages);
+        Assert.ThrowsAny<Exception>(() => PiAgentRunner.ParseResult("Example {id}\n```json\n{\"summary\":\"not a result\"}\n```"));
+    }
+
+    [Fact]
+    public void ParsesFirstObjectWithLiteralNewlinesAndEscapedQuotes()
+    {
+        var response = "Explanation\n{\"summary\":\"Line one\nLine \\\"two\\\" with } brace\"}\n{\"summary\":\"ignored\"}";
+        var result = PiAgentRunner.ParseResult(response);
+        Assert.Equal("Line one\nLine \"two\" with } brace", result.Summary);
+        Assert.Throws<System.Text.Json.JsonException>(() => PiAgentRunner.ParseResult("{\"summary\":\"ok\", invalid}"));
+    }
+
+    private static PiAgentRunner Runner(int timeout = 10) => new(new FactoryOptions
+    {
+        PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = timeout
+    });
+    private static AgentRequest Request(Fixture f, string prompt) => new(AgentRole.Developer, "task-101", f.Store.ProjectPath("proj1"), "Test instructions", prompt);
+
+    [Theory]
+    [InlineData("rate-success", true)]
+    [InlineData("rate-exhausted", false)]
+    public async Task RateLimitWaitsAndRetriesAtMostThreeTimes(string prompt, bool succeeds)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions { PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10 }, rateLimitDelay: TimeSpan.FromMilliseconds(10));
+        if (succeeds) Assert.Equal("Continued after rate limit", (await runner.RunAsync(Request(f, prompt), journal, default)).Summary);
+        else Assert.Contains("429", (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(Request(f, prompt), journal, default))).Message);
+        var rows = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Equal(3, rows.Count(row => row.Contains("agent.rate_limit.retry")));
+    }
+
+    [Fact]
+    public async Task CancellationInterruptsRateLimitWait()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions { PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10 });
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(600));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runner.RunAsync(Request(f, "rate-exhausted"), journal, cancellation.Token));
+    }
+
+    [Fact]
+    public async Task RepairsMalformedJsonWithReadOnlyInvocationWithoutRepeatingWork()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var result = await Runner().RunAsync(Request(f, "malformed-json"), journal, default);
+        Assert.Equal("blocked", result.Status);
+        Assert.False(result.Approved);
+        Assert.Equal("Needs \"kartoteka\" work", result.Summary);
+        Assert.Contains("agent.json_repair", await File.ReadAllTextAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")));
+    }
+
+    [Fact]
+    public async Task InvalidRepairFailsWithoutRepeatedRetries()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => Runner().RunAsync(Request(f, "malformed-again"), journal, default));
+        var log = await File.ReadAllTextAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Single(log.Split('\n'), line => line.Contains("agent.json_repair"));
+    }
+
+    [Fact]
+    public async Task WaitsForSettledRatherThanAgentEndAndFiltersThinking()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var result = await Runner().RunAsync(Request(f, "normal"), journal, default);
+        Assert.Equal("Settled after retry", result.Summary);
+        var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.DoesNotContain("PRIVATE_REASONING_TEST", log);
+    }
+
+    [Fact]
+    public async Task SendsScreenshotAsRpcImageWithoutDuplicatingItInHistory()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Store.ProjectPath("proj1"), "screenshot.png");
+        await File.WriteAllBytesAsync(path, Convert.FromBase64String(FeedbackAndReportTests.ScreenshotPng));
+        var request = Request(f, "assert-image") with { FeedbackImages = [new("test-submission", path, "image/png")] };
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        Assert.Equal("Image received", (await Runner().RunAsync(request, journal, default)).Summary);
+        var log = await File.ReadAllTextAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Contains("image/png", log);
+        Assert.DoesNotContain(FeedbackAndReportTests.ScreenshotPng, log);
+    }
+
+    [Fact]
+    public async Task RecordsReportedUsagePerCompletedMessageWithoutCopyingItsContent()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1")) { SprintId = "sprint-0002" };
+        var request = Request(f, "usage") with { Purpose = "consultation", RelatedMessageId = "question-1" };
+        await Runner().RunAsync(request, journal, default);
+        var text = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), EventJournal.TokensFile));
+        var rows = text.Trim().Split('\n').Select(Json.Parse<JsonObject>).ToArray();
+        Assert.Equal(5, rows.Length);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(journal.RunId, (string?)row["runId"]);
+            Assert.Equal(request.InvocationId, (string?)row["invocationId"]);
+            Assert.Equal("sprint-0002", (string?)row["sprintId"]);
+            Assert.Equal("task-101", (string?)row["taskId"]);
+            Assert.Equal("Developer", (string?)row["agent"]);
+            Assert.Equal("consultation", (string?)row["data"]?["purpose"]);
+            Assert.Equal("question-1", (string?)row["data"]?["relatedMessageId"]);
+        });
+        var first = rows[0]["data"]!;
+        Assert.Equal("assistant", (string?)first["source"]);
+        Assert.Equal("fake-model", (string?)first["model"]);
+        Assert.Equal(80L, (long?)first["inputTokens"]);
+        Assert.Equal(10L, (long?)first["outputTokens"]);
+        Assert.Equal(20L, (long?)first["cacheReadTokens"]);
+        Assert.Equal(0L, (long?)first["cacheWriteTokens"]);
+        Assert.Equal(4L, (long?)first["reasoningTokens"]);
+        Assert.Equal(110L, (long?)first["totalTokens"]); // reasoning is already in output
+        Assert.Equal(1, (int?)first["accountingVersion"]);
+        Assert.Equal(0.00375m, (decimal?)first["costUsd"]);
+        Assert.True((bool?)first["costFromProvider"]);
+        Assert.Equal("nested-analysis", (string?)rows[1]["data"]?["toolName"]);
+        Assert.Equal(9L, (long?)rows[1]["data"]?["totalTokens"]);
+        Assert.Null(rows[1]["data"]?["costUsd"]);
+        Assert.Equal("compaction", (string?)rows[2]["data"]?["source"]);
+        Assert.Equal(0m, (decimal?)rows[2]["data"]?["costUsd"]);
+        Assert.False((bool?)rows[2]["data"]?["costFromProvider"]);
+        Assert.Equal("session-usage", (string?)rows[3]["data"]?["source"]);
+        Assert.Equal(0.001m, (decimal?)rows[3]["data"]?["costUsd"]);
+        Assert.False((bool)rows[4]["data"]!["reported"]!);
+        Assert.Null(rows[4]["data"]?["totalTokens"]);
+        Assert.DoesNotContain("PRIVATE_REASONING_TEST", text);
+        Assert.DoesNotContain("PRIVATE_COMPACTION_TEST", await File.ReadAllTextAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")));
+        Assert.DoesNotContain("Settled after retry", text);
+    }
+
+    [Fact]
+    public async Task UsesRoleProfileAndRecordsOnlyResolvedPiMetadata()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var options = Json.Parse<FactoryOptions>("""
+            {"provider":"default-provider","model":"default-model","thinking":"high", "agentProfiles":{
+                "frontendDeveloper":{"provider":"frontend-provider","model":"frontend-model","thinking":"medium"},
+                "qa":{"thinking":"off"}
+            }}
+            """);
+        options.Validate();
+        Assert.Equal(new("default-provider", "default-model", "high", false), options.ModelFor(AgentRole.Developer));
+        Assert.Equal(new("default-provider", "default-model", "off", true), options.ModelFor(AgentRole.Qa));
+        options.PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs");
+        var request = Request(f, "assert-role-profile") with { Role = AgentRole.FrontendDeveloper };
+        var result = await new PiAgentRunner(options).RunAsync(request, journal, default);
+        Assert.Equal("Settled after retry", result.Summary);
+        var history = f.Store.HistoryPath("proj1");
+        var observation = Json.Parse<JsonObject>(File.ReadLines(Path.Combine(history, EventJournal.TokensFile)).First())["data"]!;
+        Assert.Equal("frontend-provider", (string?)observation["provider"]);
+        Assert.Equal("frontend-model", (string?)observation["model"]);
+        Assert.Equal("low", (string?)observation["effectiveReasoning"]); // Pi may clamp the configured level
+        Assert.DoesNotContain("PRIVATE_RPC_STATE_TEST", File.ReadAllText(Path.Combine(history, "events.jsonl")));
+    }
+
+    [Theory]
+    [InlineData("error")]
+    [InlineData("aborted")]
+    [InlineData("exit")]
+    public async Task RejectsProviderFailureAbortedRunAndUnexpectedExit(string prompt)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        await Assert.ThrowsAnyAsync<Exception>(() => Runner().RunAsync(Request(f, prompt), journal, default));
+    }
+
+    [Fact]
+    public async Task Context7IsLoadedExplicitlyForTechnicalRolesButNeverRuntimeLogs()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var extension = FactoryStore.SafePath(f.Store.Root, "extensions/context7.mjs");
+        Directory.CreateDirectory(Path.GetDirectoryName(extension)!);
+        await File.WriteAllTextAsync(extension, "// Test Pi only checks args");
+        var runner = new PiAgentRunner(new FactoryOptions
+        {
+            PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10, Context7Enabled = true
+        }, f.Store);
+        var request = Request(f, "assert-context7-tools") with { Role = AgentRole.Architect };
+        Assert.Equal("Settled after retry", (await runner.RunAsync(request, journal, default)).Summary);
+        var log = request with { Role = AgentRole.LogAnalyst, Prompt = "assert-readonly-tools" };
+        Assert.Equal("Settled after retry", (await runner.RunAsync(log, journal, default)).Summary);
+    }
+
+    [Fact]
+    public async Task RuntimeLogAnalystGetsOnlyReadOnlyTools()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var request = new AgentRequest(AgentRole.LogAnalyst, "runtime-logs", f.Store.ProjectPath("proj1"), "Analyze data only", "assert-readonly-tools");
+        Assert.Equal("Settled after retry", (await Runner().RunAsync(request, journal, default)).Summary);
+    }
+
+    [Fact]
+    public async Task EnforcesAgentTimeout()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        await Assert.ThrowsAsync<TimeoutException>(() => Runner(1).RunAsync(Request(f, "timeout"), journal, default));
+    }
+
+    [Fact]
+    public async Task CancellationStopsChildProcess()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Runner().RunAsync(Request(f, "timeout"), journal, cancellation.Token));
+    }
+}

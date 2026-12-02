@@ -1,0 +1,603 @@
+using System.Collections.Concurrent;
+using SoftwareFactory.Core;
+using Xunit;
+
+namespace SoftwareFactory.Tests;
+
+public sealed class FactoryTests
+{
+    [Fact]
+    public async Task ReviewFeedbackIsSentToNextAttemptAndCommentsPersistOnTaskAndBug()
+    {
+        using var f = new Fixture();
+        var reviews = 0;
+        var developers = 0;
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Developer && ++developers == 2)
+                Assert.Contains("Add offer history and its regression test", r.Prompt);
+            if (r.Role == AgentRole.Reviewer)
+                return Task.FromResult(++reviews == 1
+                    ? new AgentResult { Summary = "Add offer history and its regression test", Approved = false }
+                    : new AgentResult { Summary = "Looks good to me", Approved = true });
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        var saved = f.Store.Load("proj1");
+        var task = Assert.Single(saved.Plan!.Tasks);
+        Assert.Contains(task.Comments, c => c.Author == AgentRole.Reviewer && c.Kind == "changesRequested" && c.Body.Contains("offer history"));
+        Assert.Contains(task.Comments, c => c.Author == AgentRole.Reviewer && c.Kind == "approved" && c.Body == "Looks good to me");
+        var bug = Assert.Single(saved.Bugs);
+        Assert.Equal(BugStatus.Resolved, bug.Status);
+        Assert.Contains(bug.Comments, c => c.Kind == "changesRequested" && c.Body.Contains("offer history"));
+        Assert.Contains(bug.Comments, c => c.Author == AgentRole.Reviewer && c.Kind == "approved");
+    }
+    [Fact]
+    public async Task BugTimingStopsOnTodoAndRestartsOnNewSession()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var state = f.Store.Load("proj1");
+        var bug = new BugTicket { Id = "bug-0001", TaskId = "deployment", SourceRepairTaskId = "task-101" };
+        state.Bugs.Add(bug);
+        var tracker = new BugTracker(f.Store, journal);
+        await tracker.TransitionAsync(state, "task-101", BugStatus.InProgress);
+        var firstStart = bug.StartTask;
+        var firstSession = bug.SessionStart;
+        Assert.NotNull(firstStart);
+        Assert.Equal(firstStart, firstSession);
+        await tracker.TransitionAsync(state, "task-101", BugStatus.Open);
+        Assert.NotNull(bug.EndTask);
+        Assert.Equal(bug.EndTask, bug.SessionEnd);
+        await tracker.TransitionAsync(state, "task-101", BugStatus.InProgress);
+        Assert.Equal(firstStart, bug.StartTask);
+        Assert.True(bug.SessionStart >= firstSession);
+        Assert.Null(bug.EndTask);
+        Assert.Null(bug.SessionEnd);
+        await tracker.TransitionAsync(state, "task-101", BugStatus.Resolved);
+        Assert.Equal(BugStatus.Open, bug.Status);
+        Assert.Equal(bug.EndTask, bug.SessionEnd);
+        await tracker.TransitionAsync(state, "deployment", BugStatus.InProgress);
+        await tracker.TransitionAsync(state, "deployment", BugStatus.Resolved);
+        Assert.Equal(BugStatus.Resolved, bug.Status);
+        Assert.Equal(bug.EndTask, bug.SessionEnd);
+        Assert.True(bug.EndTask >= bug.SessionStart);
+        Assert.Equal(bug.EndTask, f.Store.Load("proj1").Bugs.Single().EndTask);
+    }
+    [Fact]
+    public async Task PlansExecutesAndPersistsHistory()
+    {
+        using var f = new Fixture();
+        var planned = await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Planned, planned.Status);
+        var state = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, state.Status);
+        Assert.All(state.Plan!.Tasks, t => Assert.Equal(WorkStatus.Done, t.Status));
+        Assert.All(f.Store.Load("proj1").Plan!.Tasks, t =>
+        {
+            Assert.NotNull(t.StartTask);
+            Assert.Equal(t.StartTask, t.SessionStart);
+            Assert.True(t.EndTask >= t.SessionStart);
+        });
+        Assert.True(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "task-101", "code.txt")));
+        var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Contains("agent.prompt", log);
+        Assert.Contains("agent.response", log);
+        Assert.Contains("verification.finished", log);
+        Assert.Contains("task.done", log);
+        Assert.Equal(ProjectStatus.Completed, f.Store.Load("proj1").Status);
+    }
+
+    [Theory]
+    [InlineData(false, AgentRole.FrontendDeveloper)]
+    [InlineData(true, AgentRole.Developer)]
+    public async Task ChoosesImplementerFromSourceOwnershipAndKeepsReviewGates(bool mixed, AgentRole implementer)
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks[0].OwnedPaths = mixed ? ["src/frontend", "src/backend", "tests/frontend"] : ["src/frontend", "tests/frontend", "docs/ui.md"];
+        f.Agents.OnRun = request =>
+        {
+            if (request.Role != implementer) return Task.FromResult(f.Agents.Default(request));
+            var file = Path.Combine(request.WorkingDirectory, "src", "frontend", "App.tsx");
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "export const App = () => <main>Ready</main>;");
+            return Task.FromResult(new AgentResult { Summary = "UI implemented" });
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Completed, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        Assert.Equal(new[] { implementer, AgentRole.Qa, AgentRole.Reviewer }, f.Agents.Calls.Where(r => r.TaskId == "task-101").Select(r => r.Role));
+        Assert.Contains("UI implemented", f.Agents.Calls.Single(r => r.Role == AgentRole.Qa).Prompt);
+        Assert.True(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "frontend", "App.tsx")));
+    }
+
+    [Fact]
+    public async Task FrontendBlockerIsPersistedAsImplementationFailure()
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks[0].OwnedPaths = ["src/frontend"];
+        f.Agents.OnRun = request => Task.FromResult(request.Role == AgentRole.FrontendDeveloper
+            ? new AgentResult { Status = "blocked", Summary = "UI contract missing" }
+            : f.Agents.Default(request));
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, state.Status);
+        Assert.Equal(FailureKind.DeveloperBlocked, Assert.Single(state.Plan!.Tasks).FailureKind);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.TaskId == "task-101" && r.Role is AgentRole.Qa or AgentRole.Reviewer);
+    }
+
+    [Fact]
+    public async Task PublishesWorkPhasesUntilTheIntegrationGateClosesTheTask()
+    {
+        using var f = new Fixture();
+        WorkItem Current() => Assert.Single(f.Store.Load("proj1").Plan!.Tasks);
+        var workspacePhases = new List<WorkPhase?>();
+        f.Commands.OnRun = (_, root) =>
+        {
+            if (Path.GetDirectoryName(root) == f.Store.WorkspacePath("proj1", "task-101"))
+            {
+                var task = Current();
+                Assert.Equal(WorkStatus.Running, task.Status);
+                workspacePhases.Add(task.Execution.Phase);
+            }
+            return new(0, "verification passed");
+        };
+        f.Agents.OnRun = request =>
+        {
+            if (request.TaskId == "task-101")
+            {
+                var task = Current();
+                Assert.Equal(WorkStatus.Running, task.Status);
+                Assert.Equal(request.Role == AgentRole.Developer ? null : WorkPhase.Testing, task.Execution.Phase);
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(new WorkPhase?[] { WorkPhase.ReadyToTest, WorkPhase.Testing }, workspacePhases);
+        Assert.Equal(WorkStatus.Done, Current().Status);
+        Assert.Null(Current().Execution.Phase);
+    }
+
+    [Fact]
+    public async Task GeneratedCSharpProgramIsBuiltAndExecutedByRealHostCommands()
+    {
+        using var f = new Fixture();
+        var verification = new CommandSpec("dotnet", ["run", "--project", "src/task-101/Smoke.csproj"], TimeoutSeconds: 120);
+        f.Plan.Tasks[0].Verification = [verification];
+        f.Plan.Verification = [verification];
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role != AgentRole.Developer) return Task.FromResult(f.Agents.Default(r));
+            var directory = Path.Combine(r.WorkingDirectory, "src", r.TaskId);
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "Smoke.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+            File.WriteAllText(Path.Combine(directory, "Program.cs"), "var items = new System.Collections.Generic.List<string>(); items.Add(\"task\"); if (items.Count != 1 || items[0] != \"task\") throw new System.Exception(\"Self-test failed\"); System.Console.WriteLine(\"Real C# self-test passed\");");
+            return Task.FromResult(new AgentResult { Summary = "Generated a real C# test program" });
+        };
+        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions(), f.Agents, new ShortObservationCommandRunner());
+        await orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Completed, (await orchestrator.RunAsync("proj1", true)).Status);
+        var history = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Contains("Real C# self-test passed", history);
+    }
+
+    [Fact]
+    public async Task RequiresExplicitExecutionConsent()
+    {
+        using var f = new Fixture();
+        await f.Orchestrator.PlanAsync("proj1");
+        var calls = f.Agents.Calls.Count;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.RunAsync("proj1", false));
+        Assert.Equal(calls, f.Agents.Calls.Count);
+        Assert.Empty(f.Commands.Calls);
+    }
+
+    [Fact]
+    public async Task IndependentDevelopersRunInParallelBeforeDependentTask()
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks.Add(Fixture.Task("task-102"));
+        f.Plan.Tasks.Add(Fixture.Task("task-103", ["task-101", "task-102"]));
+        int active = 0, max = 0;
+        var completed = new ConcurrentDictionary<string, bool>();
+        var bothStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Agents.OnRun = async request =>
+        {
+            if (request.Role == AgentRole.Developer)
+            {
+                var count = Interlocked.Increment(ref active);
+                int old;
+                do { old = max; } while (count > old && Interlocked.CompareExchange(ref max, count, old) != old);
+                if (request.TaskId == "task-103") Assert.Equal(2, completed.Count);
+                if (count == 2) bothStarted.TrySetResult();
+                await bothStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                await Task.Delay(20);
+                Interlocked.Decrement(ref active);
+            }
+            if (request.Role == AgentRole.Reviewer && request.TaskId != "task-103") completed[request.TaskId] = true;
+            return f.Agents.Default(request);
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(2, max);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+    }
+
+    [Fact]
+    public async Task OverlappingOwnershipIsSerialized()
+    {
+        using var f = new Fixture();
+        var other = Fixture.Task("task-102");
+        other.OwnedPaths = ["src/task-101"];
+        f.Plan.Tasks.Add(other);
+        int active = 0, max = 0;
+        f.Agents.OnRun = async r =>
+        {
+            if (r.Role == AgentRole.Developer)
+            {
+                max = Math.Max(max, Interlocked.Increment(ref active));
+                await Task.Delay(30);
+                var dir = Path.Combine(r.WorkingDirectory, "src", "task-101");
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, r.TaskId + ".txt"), "new code");
+                Interlocked.Decrement(ref active);
+                return new AgentResult { Summary = "Implemented" };
+            }
+            return f.Agents.Default(r);
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Completed, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        Assert.Equal(1, max);
+    }
+
+    [Fact]
+    public async Task QaRejectionTriggersBoundedRework()
+    {
+        using var f = new Fixture();
+        int qa = 0;
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Qa && ++qa == 1
+            ? new AgentResult { Summary = "Missing input validation", Approved = false }
+            : f.Agents.Default(r));
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(2, result.Plan!.Tasks[0].Attempts);
+        Assert.Contains(f.Agents.Calls, r => r.Role == AgentRole.Developer && r.Prompt.Contains("Missing input validation"));
+    }
+
+    [Fact]
+    public async Task TransientQaEnvironmentBlockRetriesOnlyQaOnSameCandidate()
+    {
+        using var f = new Fixture();
+        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxQaRetries = 3 }, f.Agents, f.Commands);
+        int qaCalls = 0;
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Qa && ++qaCalls == 1
+            ? new AgentResult { Status = "blocked", Summary = "Docker storage is read-only" } : f.Agents.Default(r));
+        await orchestrator.PlanAsync("proj1");
+
+        var result = await orchestrator.RunAsync("proj1", true);
+
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(1, Assert.Single(result.Plan!.Tasks).Attempts);
+        var developer = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Developer);
+        var qa = f.Agents.Calls.Where(r => r.Role == AgentRole.Qa).ToArray();
+        Assert.Equal(2, qa.Length);
+        Assert.All(qa, r => Assert.Equal(developer.WorkingDirectory, r.WorkingDirectory));
+        Assert.Contains("Docker storage is read-only", qa[1].Prompt);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
+        Assert.Empty(result.Bugs);
+    }
+
+    [Fact]
+    public async Task PersistentQaEnvironmentBlockExhaustsThreeRetriesWithoutUnlockingDependents()
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks.Add(Fixture.Task("task-102", ["task-101"]));
+        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxQaRetries = 3 }, f.Agents, f.Commands);
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Qa
+            ? new AgentResult { Status = "blocked", Summary = "Disk is full" } : f.Agents.Default(r));
+        await orchestrator.PlanAsync("proj1");
+
+        var result = await orchestrator.RunAsync("proj1", true);
+
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
+        Assert.Equal(FailureKind.Infrastructure, result.Plan!.Tasks[0].FailureKind);
+        Assert.NotNull(result.Plan.Tasks[0].ReworkWorkspace);
+        Assert.Equal(1, result.Plan.Tasks[0].Attempts);
+        Assert.Equal(4, f.Agents.Calls.Count(r => r.Role == AgentRole.Qa));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Reviewer || r.TaskId == "task-102");
+        Assert.Empty(result.Bugs);
+        var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Equal(3, log.Split("task.qa.retry").Length - 1);
+    }
+
+    [Fact]
+    public async Task QaBlockWithUnownedChangesIsNotRetried()
+    {
+        using var f = new Fixture();
+        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxQaRetries = 3 }, f.Agents, f.Commands);
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role != AgentRole.Qa) return Task.FromResult(f.Agents.Default(r));
+            File.WriteAllText(Path.Combine(r.WorkingDirectory, "src", "unowned.txt"), "out of scope");
+            return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Disk is full" });
+        };
+        await orchestrator.PlanAsync("proj1");
+
+        var result = await orchestrator.RunAsync("proj1", true);
+
+        var task = Assert.Single(result.Plan!.Tasks);
+        Assert.Contains("changed unowned path", task.Error);
+        Assert.Null(task.ReworkWorkspace);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Qa);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExplicitQaRetryRestoresCandidateWithoutInvokingDeveloper(bool legacyMissingCheckpoint)
+    {
+        using var f = new Fixture();
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Qa
+            ? new AgentResult { Status = "blocked", Summary = "Disk is full" } : f.Agents.Default(r));
+        await f.Orchestrator.PlanAsync("proj1");
+        var blocked = await f.Orchestrator.RunAsync("proj1", true);
+        var task = Assert.Single(blocked.Plan!.Tasks);
+        var checkpoint = task.ReworkWorkspace;
+        Assert.NotNull(checkpoint);
+        if (legacyMissingCheckpoint)
+        {
+            task.ReworkWorkspace = null;
+            f.Store.Save(blocked);
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.RunAsync("proj1", true));
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Qa)
+            {
+                Assert.Contains("restored the candidate", r.Prompt);
+                Assert.True(File.Exists(Path.Combine(r.WorkingDirectory, "src", r.TaskId, "code.txt")));
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+
+        var result = await f.Orchestrator.RunAsync("proj1", true, retryFailed: true);
+
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Developer);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
+        Assert.Contains("task.qa.resumed", File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")));
+    }
+
+    [Fact]
+    public async Task FailedQualityGateNeverCompletesOrUnlocksDependents()
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks.Add(Fixture.Task("task-102", ["task-101"]));
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Reviewer
+            ? new AgentResult { Summary = "Security defect", Approved = false } : f.Agents.Default(r));
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
+        Assert.Equal(3, result.Plan!.Tasks[0].Attempts);
+        Assert.Equal(WorkStatus.Failed, result.Plan.Tasks[0].Status);
+        Assert.Equal(WorkStatus.Pending, result.Plan.Tasks[1].Status);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.TaskId == "task-102");
+        Assert.False(Directory.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "task-101")));
+    }
+
+    [Fact]
+    public async Task ProviderTimeoutRequiresExplicitRetryAndDoesNotAutoReplay()
+    {
+        using var f = new Fixture();
+        f.Agents.OnRun = r => r.Role == AgentRole.Developer ? throw new TimeoutException("Provider timeout") : Task.FromResult(f.Agents.Default(r));
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(1, result.Plan!.Tasks[0].Attempts);
+        var firstStart = result.Plan.Tasks[0].StartTask;
+        Assert.NotNull(firstStart);
+        Assert.NotNull(result.Plan.Tasks[0].EndTask);
+        Assert.Equal(result.Plan.Tasks[0].EndTask, result.Plan.Tasks[0].SessionEnd);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.RunAsync("proj1", true));
+        f.Agents.OnRun = null;
+        var retried = await f.Orchestrator.RunAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, retried.Status);
+        Assert.Equal(firstStart, retried.Plan!.Tasks[0].StartTask);
+        Assert.True(retried.Plan.Tasks[0].SessionStart >= firstStart);
+        Assert.True(retried.Plan.Tasks[0].EndTask >= retried.Plan.Tasks[0].SessionStart);
+        Assert.Equal(retried.Plan.Tasks[0].EndTask, retried.Plan.Tasks[0].SessionEnd);
+    }
+
+    [Fact]
+    public async Task TeamQuestionAndReplyAreCorrelatedAndPersisted()
+    {
+        using var f = new Fixture();
+        int developerCalls = 0;
+        f.Agents.OnRun = r =>
+        {
+            if (r.Instructions.Contains("READ_ONLY_CONSULTATION"))
+                return Task.FromResult(new AgentResult { Summary = "Use a typed DTO." });
+            if (r.Role == AgentRole.Developer && ++developerCalls == 1)
+                return Task.FromResult(new AgentResult { Status = "needsInput", Summary = "Need API advice", Messages = [new(AgentRole.Architect, "Which DTO?")] });
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Completed, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        Assert.Contains(f.Agents.Calls, r => r.Role == AgentRole.Developer && r.Prompt.Contains("Use a typed DTO."));
+        var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Contains("message.delivered", log);
+        Assert.Contains("replyTo", log);
+        var messages = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), EventJournal.MessagesFile))
+            .Select(l => Json.Parse<TeamMessage>(Json.Parse<System.Text.Json.Nodes.JsonObject>(l)["data"]!.ToJsonString())).ToArray();
+        Assert.Equal(4, messages.Length); // question, reply, Developer → QA, QA → Reviewer; no delivery duplicates
+        Assert.Equal((AgentRole.Developer, AgentRole.Architect), (messages[0].From, messages[0].To));
+        Assert.Equal((AgentRole.Architect, AgentRole.Developer), (messages[1].From, messages[1].To));
+        Assert.Equal(messages[0].Id, messages[1].ReplyTo);
+        Assert.Equal("Use a typed DTO.", messages[1].Body);
+        var consultation = Assert.Single(f.Agents.Calls, r => r.Purpose == "consultation");
+        Assert.Equal(messages[0].Id, consultation.RelatedMessageId);
+        Assert.Contains("Answer in English", consultation.Prompt);
+        Assert.All(f.Agents.Calls, r => Assert.Contains("agent-to-agent communication in English", r.Instructions));
+        Assert.Contains(f.Agents.Calls, r => r is { Role: AgentRole.Qa, Purpose: "qa" } && r.RelatedMessageId == messages[2].Id);
+    }
+
+    [Fact]
+    public async Task UnownedChangesAreNotIntegrated()
+    {
+        using var f = new Fixture();
+        f.Agents.OnRun = r =>
+        {
+            var result = f.Agents.Default(r);
+            if (r.Role == AgentRole.Developer) File.WriteAllText(Path.Combine(r.WorkingDirectory, "src", "intruder.txt"), "oops");
+            return Task.FromResult(result);
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Blocked, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "intruder.txt")));
+    }
+
+    [Fact]
+    public async Task IntegrationVerificationFailureRollsBackCanonicalFiles()
+    {
+        using var f = new Fixture();
+        f.Commands.OnRun = (_, root) => new CommandResult(root == f.Store.ProjectPath("proj1") ? 1 : 0, "integration failed");
+        await f.Orchestrator.PlanAsync("proj1");
+        Assert.Equal(ProjectStatus.Blocked, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "task-101", "code.txt")));
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), ".factory", "integration.json")));
+    }
+
+    [Fact]
+    public async Task FinalVerificationFailureCannotMarkProjectCompleted()
+    {
+        using var f = new Fixture();
+        f.Plan.Verification = [new("verify-final", [])];
+        f.Commands.OnRun = (cmd, _) => new CommandResult(cmd.FileName == "verify-final" ? 1 : 0, "final check failed");
+        await f.Orchestrator.PlanAsync("proj1");
+        await Assert.ThrowsAnyAsync<Exception>(() => f.Orchestrator.RunAsync("proj1", true));
+        Assert.Equal(ProjectStatus.Blocked, f.Store.Load("proj1").Status);
+    }
+
+    [Fact]
+    public async Task InterruptedTaskDoesNotSilentlyRestart()
+    {
+        using var f = new Fixture();
+        var state = await f.Orchestrator.PlanAsync("proj1");
+        state.Plan!.Tasks[0].Status = WorkStatus.Running;
+        f.Store.Save(state);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.RunAsync("proj1", true));
+        Assert.Equal(WorkStatus.Failed, f.Store.Load("proj1").Plan!.Tasks[0].Status);
+    }
+
+    [Fact]
+    public async Task CancelledExecutionPersistsBlockedState()
+    {
+        using var f = new Fixture();
+        using var cts = new CancellationTokenSource();
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Developer) { cts.Cancel(); throw new OperationCanceledException(cts.Token); }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => f.Orchestrator.RunAsync("proj1", true, ct: cts.Token));
+        Assert.Equal(ProjectStatus.Blocked, f.Store.Load("proj1").Status);
+    }
+}
+
+internal sealed class Fixture : IDisposable
+{
+    public FactoryStore Store { get; } = new(Path.Combine(Path.GetTempPath(), "sf-v2-tests-" + Guid.NewGuid().ToString("N")));
+    public FactoryPlan Plan { get; } = new() { Architecture = "C# and React MVP", Tasks = [Task("task-101")], Verification = [new("verify", [])] };
+    public FakeAgents Agents { get; }
+    public FakeCommands Commands { get; } = new();
+    public FactoryOrchestrator Orchestrator { get; }
+    public Fixture()
+    {
+        Store.Initialize();
+        foreach (var role in Enum.GetValues<AgentRole>()) File.WriteAllText(Path.Combine(Store.AgentsPath, role.ToString().ToLowerInvariant() + ".md"), "Test role " + role);
+        Store.CreateProject("proj1", "Build an MVP with C# and React");
+        Agents = new FakeAgents(Plan);
+        Orchestrator = new FactoryOrchestrator(Store, new FactoryOptions(), Agents, Commands);
+    }
+    public static WorkItem Task(string id, List<string>? dependencies = null) => new()
+    {
+        Id = id, Title = "Implement " + id, Description = "A useful increment", DependsOn = dependencies ?? [],
+        OwnedPaths = ["src/" + id], AcceptanceCriteria = ["Works and is tested"], Verification = [new("verify", [])]
+    };
+    public void Dispose() { try { Directory.Delete(Store.Root, true); } catch (IOException) { } }
+}
+
+internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner
+{
+    public ConcurrentQueue<AgentRequest> Calls { get; } = new();
+    public Func<AgentRequest, Task<AgentResult>>? OnRun { get; set; }
+    public Task<AgentResult> RunAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken)
+    {
+        Calls.Enqueue(request);
+        return OnRun?.Invoke(request) ?? Task.FromResult(Default(request));
+    }
+    public AgentResult Default(AgentRequest request)
+    {
+        if (request.Role == AgentRole.Architect && request.TaskId == "planning") return new() { Summary = "Plan ready", Plan = plan };
+        if (request.Role == AgentRole.Architect && request.TaskId == "sprint-planning")
+        {
+            var input = Json.Parse<SprintPlanningInput>(request.Prompt.Split("INPUT_JSON:\n", StringSplitOptions.None)[1]);
+            return new() { Summary = "Test sprint selection", SprintProposal = new()
+            {
+                Goal = "Test demonstrable increment", TaskIds = input.SuggestedTaskIds, DemoSteps = ["Demonstrate the selected tested tasks."],
+                FeedbackAnalysis = "Test feedback analysis.", FeedbackDecisions = input.Notes.Select(note => new FeedbackDecision
+                {
+                    NoteId = note.Id, Outcome = FeedbackOutcome.NotRelevant, Reason = "Test double: no additional feature scheduled."
+                }).ToList()
+            } };
+        }
+        if (request.Role == AgentRole.Ba) return new()
+        {
+            Summary = "Test desk research", BusinessResearch = new()
+            {
+                Context = "BA context: local users need a small task list.", Limitations = "Test double: no actual web retrieval."
+            }
+        };
+        if (request.Role == AgentRole.Deployer)
+        {
+            foreach (var file in DeploymentValidator.RequiredFiles)
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(request.WorkingDirectory, file), "Test-double artifact, not an executable production script.");
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(request.WorkingDirectory, DeploymentValidator.LaunchHarnessFile), "// Test double; not a real runtime probe.");
+            return new() { Summary = "Test deployment preparation", Deployment = TestDeployment() };
+        }
+        if (request.Role == AgentRole.Developer)
+        {
+            var directory = Path.Combine(request.WorkingDirectory, "src", request.TaskId);
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "code.txt"), "implementation " + request.TaskId);
+        }
+        return new() { Summary = "Test agent result (not a real LLM)", Approved = true };
+    }
+
+    public static LocalDeployment TestDeployment() => new()
+    {
+        Verification = [OperatingSystem.IsWindows()
+            ? new("pwsh", ["-NoProfile", "-File", "scripts/test.ps1"])
+            : new("bash", ["scripts/test.sh"])],
+        LaunchVerification = [new("node", [DeploymentValidator.LaunchHarnessFile], TimeoutSeconds: 60)],
+        Services = [new("backend", new("node", ["test-double-service.js"]), "http://127.0.0.1:18099/")]
+    };
+}
+
+internal sealed class FakeCommands : ICommandRunner
+{
+    public ConcurrentQueue<CommandSpec> Calls { get; } = new();
+    public Func<CommandSpec, string, CommandResult>? OnRun { get; set; }
+    public Func<CommandSpec, IReadOnlyDictionary<string, string>?, CommandResult>? OnRunWithEnvironment { get; set; }
+    public Task<CommandResult> RunAsync(CommandSpec command, string root, CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        Calls.Enqueue(command);
+        return Task.FromResult(OnRunWithEnvironment?.Invoke(command, environment) ?? OnRun?.Invoke(command, root) ?? new CommandResult(0, "test double"));
+    }
+}

@@ -1,0 +1,62 @@
+{
+  "architecture": "# Local Tasks MVP\n\nStack: .NET 10 LTS, ASP.NET Core Minimal API; React, TypeScript, Vite, Vitest. In-memory repository, no persistence or authentication in this local-only MVP. Do not expose publicly. Backend listens on http://localhost:5080; Vite uses a /api proxy.\n\nFixed API contract: GET /api/tasks -> 200 [{id: UUID, title: string, completed: boolean}]; POST /api/tasks body {title:string} -> 201 task, trim title, reject empty or >200 chars with 400 ProblemDetails; PATCH /api/tasks/{id} body {completed:boolean} -> 200 task or 404; DELETE /api/tasks/{id} -> 204 or 404. Thread-safe in-memory storage. Invalid UUID -> 400 or route 404, documented and tested consistently. All application files live under src/ and tests/.\n\nBackend and frontend implement this agreed contract independently and run in parallel. Integration starts only after both are accepted. Real API integration tests use WebApplicationFactory; frontend uses mocked HTTP only in unit tests. Browser E2E and production readiness are outside this MVP and must not be reported as tested. Frontend lockfile must be generated and delivered. Backend project: src/backend/Tasks.Api.csproj, public partial Program for test host; unit tests: tests/backend/Tasks.Tests.csproj. Frontend scripts: typecheck, test, build, dev. Integration tests: tests/integration/Tasks.Integration.Tests.csproj. Local run instructions go into docs/run.md.",
+  "tasks": [
+    {
+      "id": "task-101",
+      "title": "C# task API with validation and tests",
+      "description": "Implement the fixed API contract in ASP.NET Core .NET 10 under src/backend. Configure the local port, expose Program to the test host, implement a thread-safe repository and real xUnit tests under tests/backend. Tests should include title validation, state changes, missing ids and repository behavior. Do not modify frontend or integration files.",
+      "dependsOn": [],
+      "ownedPaths": ["src/backend", "tests/backend"],
+      "acceptanceCriteria": [
+        "API supports list, create, update completion and delete according to the contract.",
+        "Empty/oversized titles are rejected; valid titles are trimmed; missing ids have a consistent response.",
+        "Tests fail on incorrect repository behavior; backend compiles and tests genuinely pass."
+      ],
+      "verification": [
+        {"fileName":"dotnet","arguments":["build","src/backend/Tasks.Api.csproj"],"workingDirectory":".","timeoutSeconds":300},
+        {"fileName":"dotnet","arguments":["test","tests/backend/Tasks.Tests.csproj"],"workingDirectory":".","timeoutSeconds":300}
+      ]
+    },
+    {
+      "id": "task-102",
+      "title": "React task interface with behavior tests",
+      "description": "Implement a usable React + TypeScript + Vite task UI under src/frontend. Follow the fixed API, use the Vite /api proxy to localhost:5080, provide loading/error states, create validation, accessible controls and tests using Vitest and Testing Library. Include package.json and a generated package-lock.json. npm scripts must include typecheck (tsc --noEmit), test (vitest), build (vite build), dev. Tests must exercise user behavior and HTTP error handling. Do not alter backend.",
+      "dependsOn": [],
+      "ownedPaths": ["src/frontend"],
+      "acceptanceCriteria": [
+        "Users can view/add tasks, change completion and delete through the specified API.",
+        "Empty input is rejected; network failures and loading are visible; controls have accessible names.",
+        "Actual behavior tests, TypeScript checking and the production bundle build all succeed."
+      ],
+      "verification": [
+        {"fileName":"npm","arguments":["ci"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+        {"fileName":"npm","arguments":["run","typecheck"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+        {"fileName":"npm","arguments":["test","--","--run"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+        {"fileName":"npm","arguments":["run","build"],"workingDirectory":"src/frontend","timeoutSeconds":300}
+      ]
+    },
+    {
+      "id": "task-103",
+      "title": "HTTP integration regression and local runbook",
+      "description": "Using the completed API and frontend, add real HTTP API integration tests with WebApplicationFactory under tests/integration and docs/run.md with start/test instructions, scope, limitations and the shared API contract. Exercise a complete create/list/update/delete cycle and negative cases with isolated per-test state. Do not modify accepted backend/frontend code; report contract defects as blocked instead of hiding them. Do not claim browser E2E execution.",
+      "dependsOn": ["task-101", "task-102"],
+      "ownedPaths": ["tests/integration", "docs/run.md"],
+      "acceptanceCriteria": [
+        "Integration tests verify the real HTTP pipeline, status codes, JSON fields and negative cases.",
+        "Tests are isolated and pass consistently; documentation accurately explains local startup and no persistence/authentication.",
+        "No browser E2E or production-readiness claims are made without actual evidence."
+      ],
+      "verification": [
+        {"fileName":"dotnet","arguments":["test","tests/integration/Tasks.Integration.Tests.csproj"],"workingDirectory":".","timeoutSeconds":300}
+      ]
+    }
+  ],
+  "verification": [
+    {"fileName":"dotnet","arguments":["test","tests/backend/Tasks.Tests.csproj"],"workingDirectory":".","timeoutSeconds":300},
+    {"fileName":"dotnet","arguments":["test","tests/integration/Tasks.Integration.Tests.csproj"],"workingDirectory":".","timeoutSeconds":300},
+    {"fileName":"npm","arguments":["ci"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+    {"fileName":"npm","arguments":["run","typecheck"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+    {"fileName":"npm","arguments":["test","--","--run"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+    {"fileName":"npm","arguments":["run","build"],"workingDirectory":"src/frontend","timeoutSeconds":300}
+  ]
+}

@@ -1,0 +1,631 @@
+using System.Text.Json;
+
+namespace SoftwareFactory.Core;
+
+public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptions options, IAgentRunner agents,
+    ICommandRunner commands, Action<string>? onActivity = null)
+{
+    private readonly SemaphoreSlim _stateGate = new(1, 1);
+
+    public Task<ProjectState> PlanAsync(string project, CancellationToken ct = default) => PlanInternalAsync(project, true, ct);
+
+    private async Task<ProjectState> PlanInternalAsync(string project, bool acquireLock, CancellationToken ct)
+    {
+        options.Validate();
+        using var projectLock = acquireLock ? store.LockProject(project) : null;
+        var state = SynchronizeGoal(project);
+        if (state.Plan is not null) throw new InvalidOperationException("Project already has a plan. Edit it before execution, or create a new project.");
+        using var journal = new EventJournal(store.HistoryPath(project), onActivity);
+        var team = new AgentCoordinator(store, options, agents, journal);
+        await journal.AppendAsync("planning.started", "planning", "orchestrator", new { state.Goal });
+        try
+        {
+            var result = await team.ExecuteAsync(AgentRole.Architect, "planning", store.ProjectPath(project),
+                $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n\nReturn the plan in your final JSON response. Prefer C# / ASP.NET Core backend and React + TypeScript frontend. "
+                + "Define small tasks in MVP-first priority order, explicit dependencies, non-overlapping ownedPaths where possible, real acceptance criteria and executable verification commands PER TASK and for final integration. The host selects the first dependency-ready increment for each sprint; bugs have priority in correction sprints. Do not add unrequested post-MVP features. "
+                + "For each task, ensure required dependency manifests, startup/wiring files and test discovery entry points/configuration are either already sufficient after its prerequisites or explicitly in its ownedPaths. Serialize tasks that must edit the same shared configuration through dependencies. "
+                + "Commands may only reference files available after that task's dependencies and its own implementation. No placeholder commands, no tests invented as already passing. "
+                + "Keep API contracts stable so frontend/backend tasks can run in parallel. Code and configuration must live under src/, tests/ or docs/. "
+                + "Do not implement files. Never plan push, deployment, destructive or production commands.", ct);
+            var plan = result.Plan ?? throw new InvalidDataException("Architect did not return a plan.");
+            PlanValidator.Validate(plan);
+            foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; }
+            state.Plan = plan;
+            state.Status = ProjectStatus.Planned;
+            state.Error = null;
+            store.Save(state);
+            await journal.AppendAsync("planning.completed", "planning", "orchestrator", plan);
+            return state;
+        }
+        catch (Exception ex)
+        {
+            state.Status = ProjectStatus.Blocked;
+            state.Error = ex.Message;
+            store.Save(state);
+            await journal.AppendAsync("planning.failed", "planning", "orchestrator", new { error = ex.Message });
+            throw;
+        }
+    }
+
+    public Task<ProjectState> RunAsync(string project, bool allowExecution, bool retryFailed = false, CancellationToken ct = default)
+        => RunInternalAsync(project, allowExecution, retryFailed, true, ct);
+
+    private async Task<ProjectState> RunInternalAsync(string project, bool allowExecution, bool retryFailed, bool acquireLock, CancellationToken ct,
+        IReadOnlyCollection<string>? sprintTasks = null)
+    {
+        if (!allowExecution) throw new InvalidOperationException("Execution requires --allow-exec: agents and verification commands can execute arbitrary local code.");
+        options.Validate();
+        using var projectLock = acquireLock ? store.LockProject(project) : null;
+        var state = SynchronizeGoal(project);
+        var plan = state.Plan ?? throw new InvalidOperationException("Plan the project first.");
+        PlanValidator.Validate(plan);
+        bool InScope(WorkItem task) => sprintTasks is null || sprintTasks.Contains(task.Id);
+        using var journal = new EventJournal(store.HistoryPath(project), onActivity) { SprintId = state.ActiveSprintId };
+        var team = new AgentCoordinator(store, options, agents, journal);
+        var workspaces = new WorkspaceManager(store);
+        var bugs = new BugTracker(store, journal);
+        await bugs.ImportFailedQaAsync(state);
+        var recoveredTask = workspaces.Recover(project);
+        if (recoveredTask == "deployment")
+        {
+            state.Deployment.Status = WorkStatus.Failed;
+            state.Deployment.FailureKind = FailureKind.Interrupted;
+            state.Deployment.Error = "Interrupted deployment integration rolled back. Use --retry-failed.";
+        }
+        foreach (var task in plan.Tasks.Where(t => t.Status == WorkStatus.Running || t.Id == recoveredTask))
+        {
+            task.Status = WorkStatus.Failed;
+            task.StopTiming(DateTimeOffset.UtcNow);
+            await bugs.TransitionAsync(state, task.Id, BugStatus.Open);
+            task.FailureKind = FailureKind.Interrupted;
+            task.Error = "Interrupted execution; check history/workspace. Explicit --retry-failed is required.";
+        }
+        if (recoveredTask is not null || plan.Tasks.Any(t => InScope(t) && t.Status == WorkStatus.Failed))
+        {
+            state.Status = ProjectStatus.Blocked;
+            store.Save(state);
+            if (recoveredTask is not null)
+            {
+                workspaces.FinishRecovery(project);
+                await journal.AppendAsync("integration.recovered", recoveredTask, "orchestrator", new { action = "rollback" });
+            }
+            if (!retryFailed) throw new InvalidOperationException("Failed/interrupted tasks exist. Inspect history, then use --retry-failed to explicitly retry.");
+            if (acquireLock) await RecoverCommittedTasksAsync(state, workspaces, journal, ct);
+            if (acquireLock && !await CheckKnownQaDockerBlockAsync(state, plan.Tasks.Where(InScope), journal, ct)) return state;
+            // Keep rejection evidence for explicit retries; clearing it previously discarded QA findings.
+            foreach (var task in plan.Tasks.Where(t => InScope(t) && t.Status == WorkStatus.Failed)) task.Status = WorkStatus.Pending;
+        }
+        state.Status = ProjectStatus.Running;
+        state.Error = null;
+        store.Save(state);
+        await journal.AppendAsync("run.started", "project", "orchestrator", new { options.MaxParallelDevelopers, options.MaxAttempts, options.MaxQaRetries, scope = sprintTasks, allowExecution });
+        try
+        {
+            while (plan.Tasks.Any(t => InScope(t) && t.Status == WorkStatus.Pending))
+            {
+                ct.ThrowIfCancellationRequested();
+                var ready = plan.Tasks.Where(t => InScope(t) && t.Status == WorkStatus.Pending
+                    && t.DependsOn.All(id => plan.Tasks.Single(p => p.Id == id).Status == WorkStatus.Done)).ToList();
+                // Give a known blocker a chance to negotiate its next scope before reserving overlapping siblings.
+                var stalled = ready.FirstOrDefault(t => t.FailureKind is FailureKind.DeveloperBlocked or FailureKind.ScopeBlocked);
+                if (stalled is not null) ready = [stalled];
+                var batch = new List<WorkItem>();
+                foreach (var task in ready)
+                {
+                    if (batch.Count == options.MaxParallelDevelopers) break;
+                    if (!batch.Any(other => PlanValidator.Conflicts(task, other))) batch.Add(task);
+                }
+                if (batch.Count == 0) break; // Failed dependencies remain visibly pending, never treated as done.
+                var reserved = batch.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+                await Task.WhenAll(batch.Select(task => ExecuteTaskAsync(task, reserved)));
+            }
+            if (plan.Tasks.All(t => t.Status == WorkStatus.Done))
+            {
+                var finalChecks = state.Sprints.SingleOrDefault(s => s.Id == state.ActiveSprintId)?.Checks ?? [];
+                try { await VerifyAsync(plan.Verification, store.ProjectPath(project), "final", journal, ct, finalChecks); }
+                catch (RevisionRequiredException) when (options.CodeQuality.Enabled)
+                {
+                    await BuildCodeQualityAsync(state, finalChecks, false, journal, ct, requestSummary: false);
+                    throw;
+                }
+                if (options.CodeQuality.Enabled)
+                {
+                    var quality = await BuildCodeQualityAsync(state, finalChecks, true, journal, ct);
+                    if (quality.GateErrors.Count > 0)
+                        throw new InvalidOperationException($"Code Quality zatrzymała wdrożenie. {string.Join(" ", quality.GateErrors)} Raport: {CodeQualityEngine.ReportPath}.");
+                }
+                state.Status = ProjectStatus.Completed;
+            }
+            else if (sprintTasks is not null && plan.Tasks.Where(InScope).All(t => t.Status == WorkStatus.Done))
+            {
+                if (options.CodeQuality.Enabled) await BuildCodeQualityAsync(state, null, false, journal, ct);
+                state.Status = ProjectStatus.Planned; // selected increment accepted; next MVP tasks remain
+                state.Error = null;
+            }
+            else
+            {
+                state.Status = ProjectStatus.Blocked;
+                var blockedDevelopers = plan.Tasks.Where(t => InScope(t) && t.Status == WorkStatus.Failed
+                    && t.FailureKind == FailureKind.DeveloperBlocked).Select(t => t.Id).ToArray();
+                var scopeBlocked = plan.Tasks.Where(t => InScope(t) && t.Status == WorkStatus.Failed
+                    && t.FailureKind == FailureKind.ScopeBlocked).Select(t => t.Id).ToArray();
+                var dockerBlocked = plan.Tasks.Where(InScope).Where(DockerQaPreflight.IsBlockedTask).Select(t => t.Id).ToArray();
+                state.Error = scopeBlocked.Length > 0
+                    ? $"Cannot safely grant the requested task scope: {string.Join(", ", scopeBlocked)}. Inspect the recorded decision before --retry-failed."
+                    : dockerBlocked.Length > 0
+                        ? $"QA ({string.Join(", ", dockerBlocked)}): Docker container metadata is read-only. QA was not retried. Run factory doctor --docker; on Windows use factory doctor --docker --repair when safe. After the probe passes, start the project again."
+                        : blockedDevelopers.Length == 0 ? "Some tasks failed or are waiting for failed dependencies."
+                        : $"Developer still blocked after {options.MaxAttempts} task attempts: {string.Join(", ", blockedDevelopers)}. Inspect the blockers, then use --retry-failed.";
+            }
+            store.Save(state);
+            await journal.AppendAsync("run.finished", "project", "orchestrator", new { state.Status, state.Error });
+            return state;
+        }
+        catch (Exception ex)
+        {
+            state.Status = ProjectStatus.Blocked;
+            state.Error = ex.Message;
+            store.Save(state);
+            await journal.AppendAsync("run.failed", "project", "orchestrator", new { error = ex.Message });
+            throw;
+        }
+
+        async Task ExecuteTaskAsync(WorkItem task, IReadOnlySet<string> reserved)
+        {
+            var implementer = ImplementationRole.For(task);
+            async Task RecordCommentAsync(AgentRole author, AgentResult result, string kind)
+            {
+                if (string.IsNullOrWhiteSpace(result.Summary)) return;
+                var comment = new TicketComment(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, author, kind, result.Summary, task.Attempts);
+                await _stateGate.WaitAsync(ct);
+                try
+                {
+                    task.Comments.Add(comment);
+                    foreach (var bug in state.Bugs.Where(b => b.AppliesToTask(task.Id) && b.Status != BugStatus.Resolved))
+                        bug.Comments.Add(comment);
+                    store.Save(state);
+                }
+                finally { _stateGate.Release(); }
+            }
+            var feedbackItems = task.RevisionFeedback.ToList();
+            if (!string.IsNullOrWhiteSpace(task.Error) && !feedbackItems.Contains(task.Error)) feedbackItems.Add(task.Error);
+            var feedback = string.Join("\n\n", feedbackItems);
+            WorkspaceSnapshot? lastWorkspace = null;
+            for (var revision = 0; revision < options.MaxAttempts; revision++)
+            {
+                lastWorkspace = null;
+                var preserveBlockedWorkspace = false;
+                var integrationCommitted = false;
+                var unownedDeveloperChange = false;
+                TaskScopeRequest? scopeRequest = null;
+                AgentRole? scopeReporter = null;
+                string? scopeRejection = null;
+                string? architectDecision = null;
+                IReadOnlyList<FeedbackImageReference> feedbackImages = [];
+                const string reviewScopePrompt = "\nIf a finding cannot be fixed within ownedPaths, reject it (status=complete, approved=false) "
+                    + "and include scopeRequest:{paths:[exact existing relative files],reason:why each is necessary}. The host will link the finding and assess the scope; do not edit those files.";
+
+                async Task AssessScopeAsync(AgentRole reporter, TaskScopeRequest request, WorkspaceSnapshot workspace, string context, string summary)
+                {
+                    scopeReporter = reporter;
+                    // Refuse to legitimize pre-approval changes. Preserve a valid checkpoint even if the Architect call fails.
+                    preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
+                    bool completedScope;
+                    await _stateGate.WaitAsync(ct);
+                    try
+                    {
+                        request = TaskScopeRecovery.PreferCompletedPaths(state, task, request);
+                        scopeRequest = request;
+                        scopeRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, workspace, request, reserved, out _);
+                        completedScope = TaskScopeRecovery.FromCompletedTasks(state, task, request);
+                    }
+                    finally { _stateGate.Release(); }
+                    if (scopeRejection is not null) return;
+                    if (completedScope) { architectDecision = "Automatically granted: files belong to completed tasks."; return; }
+                    var verdict = await team.ReviewScopeAsync(reporter, task.Id, workspace.Root, context, summary, request, ct);
+                    architectDecision = verdict.Summary;
+                    if (verdict.Status != "complete" || !verdict.Approved || verdict.Messages.Count != 0)
+                        scopeRejection = "Architect did not approve the exact scope request: " + verdict.Summary;
+                    preserveBlockedWorkspace = false;
+                    preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
+                }
+
+                async Task RejectReviewAsync(AgentRole role, AgentResult result, WorkspaceSnapshot workspace, string context)
+                {
+                    BugTicket bug;
+                    await _stateGate.WaitAsync(ct);
+                    try
+                    {
+                        bug = await bugs.ReportAsync(state, task, role, result.Summary);
+                        var comment = task.Comments.LastOrDefault(c => c.Author == role && c.Body == result.Summary && c.Attempt == task.Attempts);
+                        if (comment is not null && !bug.Comments.Any(c => c.Id == comment.Id)) { bug.Comments.Add(comment); store.Save(state); }
+                    }
+                    finally { _stateGate.Release(); }
+                    if (result.ScopeRequest is { } request)
+                        await AssessScopeAsync(role, request with { BugId = bug.Id }, workspace, context, result.Summary);
+                    throw new RevisionRequiredException((role == AgentRole.Qa ? "QA: " : "Reviewer: ") + result.Summary, role);
+                }
+
+                async Task<AgentResult> ExecuteReviewAsync(AgentRole role, string workspace, string prompt, string relatedMessageId)
+                {
+                    try
+                    {
+                        var result = await team.ExecuteAsync(role, task.Id, workspace, prompt + reviewScopePrompt, ct, relatedMessageId, feedbackImages);
+                        await RecordCommentAsync(role, result, result.Approved ? "approved" : "changesRequested");
+                        return result;
+                    }
+                    catch (AgentBlockedException blocked) when (blocked.Role == role && blocked.Result is { Approved: false, ScopeRequest: not null, Messages.Count: 0 })
+                    { await RecordCommentAsync(role, blocked.Result, "changesRequested"); return blocked.Result; }
+                    catch (AgentBlockedException blocked) when (blocked.Role == role)
+                    { await RecordCommentAsync(role, blocked.Result, "blocked"); throw; }
+                }
+
+                async Task PublishPhaseAsync(WorkPhase phase)
+                {
+                    await _stateGate.WaitAsync(ct);
+                    try
+                    {
+                        task.Execution.Phase = phase;
+                        store.SaveStateSnapshot(state);
+                    }
+                    finally { _stateGate.Release(); }
+                }
+
+                async Task<AgentResult> ExecuteQaAsync(WorkspaceSnapshot workspace, string prompt, string handoffId)
+                {
+                    var retryPrompt = prompt;
+                    for (var retries = 0; ; retries++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        preserveBlockedWorkspace = false;
+                        try { return await ExecuteReviewAsync(AgentRole.Qa, workspace.Root, retryPrompt, handoffId); }
+                        catch (AgentBlockedException blocked) when (blocked.Role == AgentRole.Qa
+                            && blocked.Result is { Approved: false, ScopeRequest: null, Messages.Count: 0 })
+                        {
+                            task.Execution.QaSummary = blocked.Result.Summary;
+                            _ = WorkspaceManager.Changes(workspace, task);
+                            preserveBlockedWorkspace = true;
+                            if (DockerQaPreflight.IsReadOnlyStorage(blocked.Result.Summary))
+                            {
+                                await journal.AppendAsync("task.qa.retry.skipped", task.Id, "orchestrator",
+                                    new { blocker = "docker-metadata-read-only", workspace.Root, reason = blocked.Result.Summary });
+                                throw;
+                            }
+                            if (retries == options.MaxQaRetries) throw;
+                            await journal.AppendAsync("task.qa.retry", task.Id, "orchestrator", new
+                            {
+                                retry = retries + 1, maxRetries = options.MaxQaRetries, workspace.Root, reason = blocked.Result.Summary
+                            });
+                            await Task.Delay(TimeSpan.FromSeconds(1 << retries), ct);
+                            retryPrompt = prompt + $"\nQA retry {retries + 1}/{options.MaxQaRetries} on the same candidate. "
+                                + "Rerun the required checks that were blocked; do not rewrite application code to work around an environment failure. "
+                                + "Approval still requires fresh evidence for the blocked checks. Previous blocker:\n" + blocked.Result.Summary;
+                        }
+                    }
+                }
+
+                try
+                {
+                    WorkspaceSnapshot workspace;
+                    string? developerSummary = null;
+                    string bugContext;
+                    string ownerFeedbackContext;
+                    bool incrementalRepair;
+                    string? recoveredScope = null;
+                    List<string> availableScope = [];
+                    await _stateGate.WaitAsync(ct);
+                    try
+                    {
+                        var reworkFrom = task.ReworkWorkspace ?? workspaces.FindRejectedAttempt(project, task);
+                        if (retryFailed && task.FailureKind == FailureKind.Infrastructure
+                            && task.Error?.StartsWith("Qa blocked: ", StringComparison.Ordinal) == true
+                            && task.Execution.DeveloperSummary is { Length: > 0 } savedSummary)
+                        {
+                            // Older factories did not record a QA-blocked checkpoint. Only recover
+                            // the exact attempt, and re-run host checks before asking QA again.
+                            reworkFrom ??= workspaces.FindAttempt(project, task.Id, task.Attempts);
+                            if (reworkFrom is not null) developerSummary = savedSummary;
+                        }
+                        var previousError = task.Error;
+                        task.ReworkWorkspace = reworkFrom;
+                        var startedAt = DateTimeOffset.UtcNow;
+                        task.StartTask ??= startedAt;
+                        task.SessionStart = startedAt;
+                        task.EndTask = null;
+                        task.SessionEnd = null;
+                        task.Status = WorkStatus.Running;
+                        task.FailureKind = FailureKind.None;
+                        task.Attempts++;
+                        task.Error = null;
+                        task.Execution = new();
+                        workspace = workspaces.Create(project, task, reworkFrom);
+                        lastWorkspace = workspace;
+                        var prefix = task.Id + " changed unowned path: ";
+                        if (previousError?.StartsWith(prefix, StringComparison.Ordinal) == true)
+                        {
+                            var path = previousError[prefix.Length..].Split('\n', '\r')[0].Trim();
+                            var request = new TaskScopeRequest([path], "Previously blocked file belongs to a completed task.");
+                            if (TaskScopeRecovery.FromCompletedTasks(state, task, request)
+                                && TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, workspace, request, reserved, out var waiting) is null)
+                            {
+                                task.OwnedPaths.Add(path);
+                                task.AutoGrantedPaths.Add(path);
+                                foreach (var other in waiting) other.DependsOn.Add(task.Id);
+                                recoveredScope = path;
+                            }
+                        }
+                        if (options.PregrantProjectFiles) availableScope = TaskScopeRecovery.GrantAvailableFiles(state, task, workspace);
+                        await bugs.TransitionAsync(state, task.Id, BugStatus.InProgress);
+                        var openBugs = state.Bugs.Where(b => b.AppliesToTask(task.Id) && b.Status != BugStatus.Resolved).ToList();
+                        bugContext = Json.Serialize(openBugs);
+                        incrementalRepair = task.IsRepair || openBugs.Count > 0 || task.FeedbackId is not null;
+                        ownerFeedbackContext = Json.Serialize(state.Feedback.Receipts.SelectMany(receipt => receipt.Decisions
+                            .Where(decision => decision.Outcome == FeedbackOutcome.Accepted && decision.TaskIds.Contains(task.Id))
+                            .Select(decision => new { receipt.Id, note = receipt.Notes.Single(n => n.Id == decision.NoteId).Text, decision.Reason })));
+                        feedbackImages = PanelFeedback.ImagesFor(store, project, PanelFeedback.LinkedNotes(state, task.Id));
+                        store.Save(state);
+                    }
+                    finally { _stateGate.Release(); }
+                    if (recoveredScope is not null)
+                        await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { path = recoveredScope, reason = "completed-task retry" });
+                    if (availableScope.Count > 0)
+                        await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { paths = availableScope, reason = "available existing project files" });
+                    await journal.AppendAsync("task.started", task.Id, "orchestrator", new { workspace.Root, task.Attempts, workspace.ReworkFrom, implementer });
+                    var context = $"SPRINT: {state.ActiveSprintId ?? "single-run"}\nGOAL:\n{state.Goal}\nBUSINESS CONTEXT:\n{state.Business.Research?.Context}\nARCHITECTURE:\n{plan.Architecture}\nTASK:\n{Json.Serialize(task)}\n"
+                        + $"Workspace: {workspace.Root}\nImplement only ownedPaths. Other tasks run concurrently. No changes outside this workspace. "
+                        + "Do not touch factory state/history. Do not push or deploy. Never fabricate verification evidence.\n"
+                        + (workspace.ReworkFrom is not null
+                            ? "Rejected source changes AND regression tests from the previous attempt have been restored onto this new snapshot. Read them and fix incrementally; do not recreate the implementation or drop existing tests.\n"
+                            : incrementalRepair
+                                ? "No rejected checkpoint was restored; use the accepted code as your base. Fix the linked findings and any missing task requirements incrementally. Preserve existing implementation and regression tests; do not regenerate the application.\n"
+                                : "This is a fresh snapshot of accepted code. Implement the complete task.\n")
+                        + (feedback.Length == 0 ? "" : "Accumulated rejection feedback (recheck against current code and TASK scope):\n" + feedback)
+                        + (revision == 0 ? "" : $"\nAttempt {revision + 1}/{options.MaxAttempts}: diagnose the previous failure and try an actionable correction within current ownedPaths. Do not just repeat the last report or weaken acceptance criteria.\n")
+                        + "\nBUG TICKETS TO FIX (only host verification and approval can resolve them):\n"
+                        + bugContext
+                        + "\nOWNER FEEDBACK LINKED TO THIS TASK (requirements, not permission to skip gates):\n" + ownerFeedbackContext;
+                    var resumedQa = developerSummary is not null;
+                    if (resumedQa)
+                    {
+                        await journal.AppendAsync("task.qa.resumed", task.Id, "orchestrator", new { workspace.Root, workspace.ReworkFrom });
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var development = await team.ExecuteAsync(implementer, task.Id, workspace.Root, context
+                                + "\nIf blocked because a required existing project file under src/, tests/ or docs/ is outside ownedPaths, do not edit it or create a workaround to bypass ownership. "
+                                + "Test discovery configuration and entry points (e.g. playwright.config.ts or an existing suite entry) are eligible, as long as existing regression coverage is preserved. Re-submit the exact request if an older factory rejected it as an ineligible file type. "
+                                + "Return status=blocked, approved=false, messages=[], scopeRequest:{paths:[exact relative files],reason:why each is required}. If an open bug is linked to this task, include its actual bugId; otherwise omit bugId. "
+                                + "Check prior linked QA/Reviewer findings for a cross-module fix before repeating a previously rejected workaround. "
+                                + "The host may grant those files after read-only Architect review, even if a previous consultation could not change the plan. Wait for the next attempt's updated ownedPaths.", ct, feedbackImages: feedbackImages);
+                            developerSummary = development.Summary;
+                            await RecordCommentAsync(implementer, development, "update");
+                        }
+                        catch (AgentBlockedException blocked) when (blocked.Role == implementer)
+                        {
+                            await RecordCommentAsync(implementer, blocked.Result, "blocked");
+                            task.Execution.DeveloperSummary = blocked.Result.Summary;
+                            // A blocker is not approval. Carry only valid source changes to another attempt;
+                            // an ownership violation must escape as a hard failure, not get replayed.
+                            try
+                            {
+                                if (blocked.Result is { Approved: false, ScopeRequest: { } request, Messages.Count: 0 })
+                                    await AssessScopeAsync(implementer, request, workspace, context, blocked.Result.Summary);
+                                else preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
+                            }
+                            catch (UnownedPathException unowned)
+                            {
+                                await _stateGate.WaitAsync(ct);
+                                try
+                                {
+                                    unownedDeveloperChange = TaskScopeRecovery.FromCompletedTasks(state, task,
+                                        new TaskScopeRequest([unowned.Path], "File belongs to a completed task."));
+                                }
+                                finally { _stateGate.Release(); }
+                                throw;
+                            }
+                            throw;
+                        }
+                    }
+                    task.Execution.DeveloperSummary = developerSummary;
+                    try { _ = WorkspaceManager.Changes(workspace, task); }
+                    catch (UnownedPathException) { unownedDeveloperChange = true; throw; }
+                    await PublishPhaseAsync(WorkPhase.ReadyToTest);
+                    var developerEvidence = await VerifyAsync(task.Verification, workspace.Root, task.Id, journal, ct, task.Execution.Checks, synchronizeChecks: true);
+                    var qualityEvidence = "Host Code Quality is disabled; no candidate analysis was performed.";
+                    if (options.CodeQuality.Enabled)
+                    {
+                        await journal.AppendAsync("code_quality.candidate.started", task.Id, "orchestrator", new { task.Attempts });
+                        var quality = await new CodeQualityEngine(options, commands, new SnykCredentialStore(store))
+                            .AnalyzeAsync(workspace.Root, CodeQualityEngine.SummarizeChecks(task.Id, task.Execution.Checks), false, ct);
+                        var evidence = new
+                        {
+                            quality.SourceFingerprint, quality.At, quality.CSharpStatus, quality.CompilerErrors, quality.CompilerWarnings,
+                            quality.GateErrors, quality.Limitations, quality.Diagnostics, quality.Snyk
+                        };
+                        await journal.AppendAsync("code_quality.candidate.finished", task.Id, "orchestrator", evidence);
+                        qualityEvidence = "Host Code Quality analysis of the current candidate workspace, before QA and integration:\n"
+                            + Json.Serialize(evidence);
+                    }
+                    await PublishPhaseAsync(WorkPhase.Testing);
+                    var qaHandoff = await team.RecordHandoffAsync(implementer, AgentRole.Qa, task.Id, developerSummary!);
+                    var qa = await ExecuteQaAsync(workspace,
+                        context + $"\n{implementer} report:\n" + developerSummary + "\nHost verification evidence:\n" + developerEvidence
+                        + "\n" + qualityEvidence
+                        + "\nThe host runs final Code Quality on the integrated project after QA and Reviewer approve. "
+                        + "Use the candidate analysis above for this review; do not require the future integrated report before approving. "
+                        + "A partial or unavailable analysis is not a clean result. If QA changes files, this candidate analysis predates those changes."
+                        + "\nValidate acceptance criteria, add/run tests within ownedPaths. Return approved=true only when evidenced."
+                        + (resumedQa ? "\nThe host restored the candidate after an external QA block; rerun the blocked checks without rewriting the implementation." : ""), qaHandoff.Id);
+                    task.Execution.QaSummary = qa.Summary;
+                    if (!qa.Approved) await RejectReviewAsync(AgentRole.Qa, qa, workspace, context);
+                    // QA may have added tests. Re-run host checks before read-only review.
+                    var qaEvidence = await VerifyAsync(task.Verification, workspace.Root, task.Id, journal, ct, task.Execution.Checks, synchronizeChecks: true);
+                    var changes = WorkspaceManager.Changes(workspace, task);
+                    var reviewerHandoff = await team.RecordHandoffAsync(AgentRole.Qa, AgentRole.Reviewer, task.Id, qa.Summary);
+                    var review = await ExecuteReviewAsync(AgentRole.Reviewer, workspace.Root,
+                        context + "\nReview these changes:\n" + Json.Serialize(changes) + "\nQA report:\n" + qa.Summary
+                        + "\nHost verification evidence:\n" + qaEvidence
+                        + "\nReturn approved=true only when correct, maintainable, secure and within scope. Do not change files.", reviewerHandoff.Id);
+                    task.Execution.ReviewerSummary = review.Summary;
+                    if (!review.Approved) await RejectReviewAsync(AgentRole.Reviewer, review, workspace, context);
+                    await _stateGate.WaitAsync(ct);
+                    try
+                    {
+                        await workspaces.IntegrateAsync(project, task, workspace, async () =>
+                        {
+                            await VerifyAsync(task.Verification, store.ProjectPath(project), task.Id, journal, ct, task.Execution.Checks);
+                            task.Execution.ChangedFiles = WorkspaceManager.Changes(workspace, task).Select(change => change.Path).ToList();
+                            task.Status = WorkStatus.Done;
+                            task.StopTiming(DateTimeOffset.UtcNow);
+                            task.Execution.Phase = null;
+                            task.Error = null;
+                            task.ReworkWorkspace = null;
+                            task.FailureKind = FailureKind.None;
+                            store.Save(state);
+                        }, ct);
+                        integrationCommitted = true;
+                        await bugs.TransitionAsync(state, task.Id, BugStatus.Resolved);
+                    }
+                    finally { _stateGate.Release(); }
+                    await journal.AppendAsync("task.done", task.Id, "orchestrator", new { review.Summary, changedFiles = changes });
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    var error = integrationCommitted ? PostIntegrationFailure + ex.Message : ex.Message;
+                    var developerBlocked = ex is AgentBlockedException blocker && blocker.Role == implementer;
+                    var unownedChange = unownedDeveloperChange ? ex as UnownedPathException : null;
+                    if (unownedChange is not null && lastWorkspace is not null)
+                    {
+                        scopeRequest = new TaskScopeRequest([unownedChange.Path],
+                            "The agent changed this existing file outside its assigned scope. Assess whether it is necessary for the task.");
+                        scopeReporter = implementer;
+                        bool completedScope;
+                        await _stateGate.WaitAsync(ct);
+                        try
+                        {
+                            scopeRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, lastWorkspace, scopeRequest, reserved, out _);
+                            completedScope = TaskScopeRecovery.FromCompletedTasks(state, task, scopeRequest);
+                        }
+                        finally { _stateGate.Release(); }
+                        if (scopeRejection is null && completedScope)
+                            architectDecision = "Automatically granted: files belong to completed tasks.";
+                        else if (scopeRejection is null)
+                        {
+                            try
+                            {
+                                var decision = await team.ReviewScopeAsync(implementer, task.Id, lastWorkspace.Root,
+                                    "TASK:\n" + Json.Serialize(task) + "\nThe unapproved workspace changes will be discarded before retry.", error, scopeRequest, ct);
+                                architectDecision = decision.Summary;
+                                if (decision.Status != "complete" || !decision.Approved || decision.Messages.Count != 0)
+                                    scopeRejection = "Architect did not approve the exact scope request: " + decision.Summary;
+                            }
+                            catch (Exception reviewError) when (reviewError is not OperationCanceledException)
+                            {
+                                scopeRejection = "Architect scope review failed: " + reviewError.Message;
+                            }
+                        }
+                    }
+                    var scopeGranted = false;
+                    string[] deferredTasks = [];
+                    var evaluateScope = (developerBlocked || ex is RevisionRequiredException || unownedChange is not null) && scopeRequest is not null && lastWorkspace is not null;
+                    await _stateGate.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        if (evaluateScope && scopeRejection is null)
+                        {
+                            scopeRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, lastWorkspace!, scopeRequest!, reserved, out var waitForTask);
+                            if (scopeRejection is null)
+                            {
+                                task.OwnedPaths.AddRange(scopeRequest!.Paths);
+                                task.AutoGrantedPaths.AddRange(scopeRequest.Paths);
+                                foreach (var other in waitForTask) other.DependsOn.Add(task.Id);
+                                deferredTasks = waitForTask.Select(t => t.Id).ToArray();
+                                scopeGranted = true;
+                            }
+                        }
+                        var roundFeedback = scopeGranted ? error + "\nHost granted exact files for the NEXT attempt: " + string.Join(", ", scopeRequest!.Paths)
+                            : evaluateScope ? error + "\nScope request denied: " + scopeRejection : error;
+                        if (!feedbackItems.Contains(roundFeedback)) feedbackItems.Add(roundFeedback);
+                        feedback = string.Join("\n\n", feedbackItems);
+                        task.Status = WorkStatus.Failed;
+                        task.StopTiming(DateTimeOffset.UtcNow);
+                        task.Execution.Phase = null;
+                        var reviewScopeDenied = evaluateScope && !scopeGranted && !developerBlocked;
+                        task.Error = reviewScopeDenied ? "Scope blocked: " + roundFeedback : scopeGranted ? error : roundFeedback;
+                        task.FailureKind = reviewScopeDenied ? FailureKind.ScopeBlocked
+                            : unownedChange is not null ? FailureKind.Infrastructure
+                            : ex is RevisionRequiredException || scopeGranted ? FailureKind.Quality
+                            : developerBlocked ? FailureKind.DeveloperBlocked
+                            : ex is OperationCanceledException ? FailureKind.Interrupted : FailureKind.Infrastructure;
+                        task.RevisionFeedback = feedbackItems.TakeLast(10).ToList();
+                        if (lastWorkspace is not null)
+                            task.ReworkWorkspace = ex is RevisionRequiredException || preserveBlockedWorkspace
+                                ? Path.GetFileName(lastWorkspace.Root) : null;
+                        if (ex is RevisionRequiredException { ReportedBy: null })
+                            await bugs.ReportAsync(state, task, null, error);
+                        await bugs.TransitionAsync(state, task.Id, BugStatus.Open);
+                        store.Save(state);
+                    }
+                    finally { _stateGate.Release(); }
+                    if (evaluateScope)
+                        await journal.AppendAsync(scopeGranted ? "task.scope.granted" : "task.scope.denied", task.Id, "orchestrator",
+                            new { scopeRequest, scopeReporter, architectDecision, scopeRejection, deferredTasks });
+                    await journal.AppendAsync("task.failed", task.Id, "orchestrator", new { error, task.Attempts, task.FailureKind, task.ReworkWorkspace });
+                    if (ex is OperationCanceledException) throw;
+                    // Structured Developer blockers get the same in-sprint budget as quality revisions,
+                    // but do not start a new correction sprint unless the host removed the scope blocker.
+                    if ((!developerBlocked && ex is not RevisionRequiredException && !(unownedChange is not null && scopeGranted)) || revision + 1 == options.MaxAttempts) return;
+                    await journal.AppendAsync("task.revision", task.Id, "orchestrator", new { feedback, nextAttempt = revision + 2, maxAttempts = options.MaxAttempts });
+                }
+            }
+        }
+    }
+
+    private async Task<string> VerifyAsync(IEnumerable<CommandSpec> specifications, string root, string task,
+        EventJournal journal, CancellationToken ct, List<VerificationRecord>? checks = null, DockerPostgresLease? postgres = null, bool synchronizeChecks = false,
+        string? dataDirectory = null)
+    {
+        var evidence = new List<object>();
+        foreach (var command in specifications)
+        {
+            await journal.AppendAsync("verification.started", task, "orchestrator", new { root, command });
+            var environment = dataDirectory is null ? postgres?.Environment : ApplicationDataDirectory.ForProbe(dataDirectory, postgres);
+            var result = await commands.RunAsync(command, root, ct, environment);
+            if (postgres is not null) result = result with { Output = postgres.Redact(result.Output) };
+            await journal.AppendAsync("verification.finished", task, "orchestrator", result);
+            var directResult = result.ServiceProbeResult;
+            if (directResult is { } probe)
+            {
+                if (postgres is not null) directResult = JsonSerializer.Deserialize<JsonElement>(postgres.Redact(probe.GetRawText()));
+                await journal.AppendAsync("deployment.service_verification.observed", task, "orchestrator", new { root, result.ExitCode, directResult });
+            }
+            if (checks is not null)
+            {
+                var check = new VerificationRecord(command, result.ExitCode, result.Output.Length > 2000 ? result.Output[^2000..] : result.Output, root, DateTimeOffset.UtcNow)
+                {
+                    Cases = VerificationTotals.ParseCases(result.Output)
+                };
+                // Workspace probes run in parallel, including while a sibling task persists its phase.
+                if (synchronizeChecks) await _stateGate.WaitAsync(ct);
+                try { checks.Add(check); }
+                finally { if (synchronizeChecks) _stateGate.Release(); }
+            }
+            if (result.ExitCode != 0) throw new RevisionRequiredException($"Verification failed ({result.ExitCode}): {command.FileName}\nCommand: {Json.Serialize(command)}\n{result.Output}");
+            var output = result.Output.Length > 6000 ? result.Output[^6000..] : result.Output;
+            if (directResult is { } serviceProbeResult)
+                evidence.Add(new { result.ExitCode, serviceProbeResult });
+            else if (postgres is null && result.LaunchResult is { } launchResult)
+                evidence.Add(new { command, result.ExitCode, output, launchResult });
+            else evidence.Add(new { command, result.ExitCode, output });
+        }
+        return Json.Serialize(evidence);
+    }
+
+    private sealed class RevisionRequiredException(string message, AgentRole? reportedBy = null) : Exception(message)
+    {
+        public AgentRole? ReportedBy { get; } = reportedBy;
+    }
+}

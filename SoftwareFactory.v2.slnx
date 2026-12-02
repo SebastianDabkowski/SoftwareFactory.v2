@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="factory/orchestrator/SoftwareFactory.Core/SoftwareFactory.Core.csproj" />
+  <Project Path="factory/orchestrator/SoftwareFactory.Cli/SoftwareFactory.Cli.csproj" />
+  <Project Path="factory/orchestrator/SoftwareFactory.Tests/SoftwareFactory.Tests.csproj" />
+</Solution>

@@ -1,0 +1,70 @@
+{
+  "maxParallelDevelopers": 3,
+  "maxAttempts": 3,
+  "maxQaRetries": 3,
+  "allowUnattendedStart": true,
+  "maxSprints": 5,
+  "maxTasksPerSprint": 5,
+  "maxConversationRounds": 3,
+  "agentTimeoutSeconds": 5400,
+  "piExecutable": "pi",
+  "piCliPath": null,
+  "nodeExecutable": "node",
+  "provider": null,
+  "model": null,
+  "thinking": "low",
+  "agentProfiles": {
+    "frontendDeveloper": {
+      "thinking": "medium",
+      "provider": "openai",
+      "model": "gpt-6.1-terra"
+    },
+    "architect": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "high"
+    },
+    "developer": {
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "thinking": "medium"
+    },
+    "ba": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "high"
+    },
+    "qa": {
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "thinking": "high"
+    },
+    "reviewer": {
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "thinking": "high"
+    },
+    "deployer": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "medium"
+    },
+    "logAnalyst": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "low"
+    },
+    "codeQuality": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "medium"
+    }
+  },
+  "context7Enabled": true,
+  "codeQuality": {
+    "enabled": true,
+    "agentEnabled": true,
+    "failOnCompilerErrors": true,
+    "snykMode": "report"
+  }
+}

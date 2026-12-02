@@ -1,0 +1,22 @@
+[Unit]
+Description=SoftwareFactory v2 Control Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=factory
+Group=factory
+WorkingDirectory=/opt/softwarefactory/panel
+Environment=HOME=/home/factory
+Environment="PATH=/home/factory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=/etc/softwarefactory-panel.env
+ExecStart=/usr/bin/dotnet /opt/softwarefactory/panel/FactoryControl.Api.dll
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=25s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

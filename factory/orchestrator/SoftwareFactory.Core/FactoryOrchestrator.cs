@@ -201,6 +201,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 AgentRole? scopeReporter = null;
                 string? scopeRejection = null;
                 string? architectDecision = null;
+                List<string> alreadyOwned = [];
+                List<string> automaticScope = [];
                 IReadOnlyList<FeedbackImageReference> feedbackImages = [];
                 const string reviewScopePrompt = "\nIf a finding cannot be fixed within ownedPaths, reject it (status=complete, approved=false) "
                     + "and include scopeRequest:{paths:[exact existing relative files],reason:why each is necessary}. The host will link the finding and assess the scope; do not edit those files.";
@@ -214,15 +216,23 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     await _stateGate.WaitAsync(ct);
                     try
                     {
-                        request = TaskScopeRecovery.PreferCompletedPaths(state, task, request);
+                        scopeRequest = request;
+                        scopeRejection = TaskScopeRecovery.ValidateRequest(state, task, request);
+                        if (scopeRejection is not null) return;
+                        alreadyOwned = request.Paths.Where(path => TaskScopeRecovery.IsOwnedFile(task, path)).ToList();
+                        var remaining = request.Paths.Except(alreadyOwned, StringComparer.OrdinalIgnoreCase).ToList();
+                        if (remaining.Count == 0) { scopeRequest = null; return; }
+                        request = request with { Paths = remaining };
                         scopeRequest = request;
                         scopeRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, workspace, request, reserved, out _);
                         completedScope = TaskScopeRecovery.FromCompletedTasks(state, task, request);
+                        automaticScope = remaining.Where(path => TaskScopeRecovery.FromCompletedTasks(state, task, request with { Paths = [path] })).ToList();
                     }
                     finally { _stateGate.Release(); }
                     if (scopeRejection is not null) return;
                     if (completedScope) { architectDecision = "Automatically granted: files belong to completed tasks."; return; }
-                    var verdict = await team.ReviewScopeAsync(reporter, task.Id, workspace.Root, context, summary, request, ct);
+                    var reviewRequest = request with { Paths = request.Paths.Except(automaticScope, StringComparer.OrdinalIgnoreCase).ToList() };
+                    var verdict = await team.ReviewScopeAsync(reporter, task.Id, workspace.Root, context, summary, reviewRequest, ct);
                     architectDecision = verdict.Summary;
                     if (verdict.Status != "complete" || !verdict.Approved || verdict.Messages.Count != 0)
                         scopeRejection = "Architect did not approve the exact scope request: " + verdict.Summary;
@@ -530,24 +540,33 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     }
                     var scopeGranted = false;
                     string[] deferredTasks = [];
-                    var evaluateScope = (developerBlocked || ex is RevisionRequiredException || unownedChange is not null) && scopeRequest is not null && lastWorkspace is not null;
+                    var evaluateScope = (developerBlocked || ex is RevisionRequiredException || unownedChange is not null)
+                        && (scopeRequest is not null || alreadyOwned.Count > 0) && lastWorkspace is not null;
                     await _stateGate.WaitAsync(CancellationToken.None);
                     try
                     {
-                        if (evaluateScope && scopeRejection is null)
+                        if (evaluateScope && scopeRequest is null && alreadyOwned.Count > 0)
+                            scopeGranted = true; // No new permission is needed; retry the preserved candidate.
+                        else if (evaluateScope && scopeRequest is not null && (scopeRejection is null || automaticScope.Count > 0))
                         {
-                            scopeRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, lastWorkspace!, scopeRequest!, reserved, out var waitForTask);
-                            if (scopeRejection is null)
+                            var grantRequest = scopeRejection is null ? scopeRequest : scopeRequest with { Paths = automaticScope };
+                            var grantRejection = TaskScopeRecovery.Rejection(store.ProjectPath(project), state, task, lastWorkspace!, grantRequest, reserved, out var waitForTask);
+                            if (grantRejection is null)
                             {
-                                task.OwnedPaths.AddRange(scopeRequest!.Paths);
-                                task.AutoGrantedPaths.AddRange(scopeRequest.Paths);
+                                task.OwnedPaths.AddRange(grantRequest.Paths);
+                                task.AutoGrantedPaths.AddRange(grantRequest.Paths);
                                 foreach (var other in waitForTask) other.DependsOn.Add(task.Id);
                                 deferredTasks = waitForTask.Select(t => t.Id).ToArray();
                                 scopeGranted = true;
                             }
+                            else scopeRejection = grantRejection;
                         }
-                        var roundFeedback = scopeGranted ? error + "\nHost granted exact files for the NEXT attempt: " + string.Join(", ", scopeRequest!.Paths)
-                            : evaluateScope ? error + "\nScope request denied: " + scopeRejection : error;
+                        var roundFeedback = error;
+                        if (alreadyOwned.Count > 0) roundFeedback += "\nThese files are ALREADY in your ownedPaths: " + string.Join(", ", alreadyOwned)
+                            + ". You may edit them now. Continue the task and fix the reported issue; do not request these files again.";
+                        if (scopeGranted && scopeRequest is not null) roundFeedback += "\nHost granted exact files for the NEXT attempt: "
+                            + string.Join(", ", scopeRejection is null ? scopeRequest.Paths : automaticScope);
+                        if (scopeRejection is not null) roundFeedback += "\nScope request denied for remaining files: " + scopeRejection;
                         if (!feedbackItems.Contains(roundFeedback)) feedbackItems.Add(roundFeedback);
                         feedback = string.Join("\n\n", feedbackItems);
                         task.Status = WorkStatus.Failed;
@@ -571,8 +590,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     }
                     finally { _stateGate.Release(); }
                     if (evaluateScope)
-                        await journal.AppendAsync(scopeGranted ? "task.scope.granted" : "task.scope.denied", task.Id, "orchestrator",
-                            new { scopeRequest, scopeReporter, architectDecision, scopeRejection, deferredTasks });
+                        await journal.AppendAsync(scopeGranted && scopeRequest is null ? "task.scope.available" : scopeGranted ? "task.scope.granted" : "task.scope.denied", task.Id, "orchestrator",
+                            new { scopeRequest, alreadyOwned, scopeReporter, architectDecision, scopeRejection, deferredTasks });
                     await journal.AppendAsync("task.failed", task.Id, "orchestrator", new { error, task.Attempts, task.FailureKind, task.ReworkWorkspace });
                     if (ex is OperationCanceledException) throw;
                     // Structured Developer blockers get the same in-sprint budget as quality revisions,

@@ -10,6 +10,79 @@ public sealed class TaskScopeRecoveryTests
     private const string Regression = "src/task-102/regression.txt";
     private const string Source = "src/backend/Commerce/OrderHistory.cs";
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AlreadyOwnedFilesAreExplainedAndOnlyNewFilesGoToArchitect(bool mixed)
+    {
+        using var f = new Fixture();
+        Seed(f);
+        var state = f.Store.Load("proj1");
+        state.Plan!.Tasks[1].OwnedPaths.Add(Contract);
+        f.Store.Save(state);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), Source), "existing");
+        var attempts = 0;
+        f.Agents.OnRun = r =>
+        {
+            if (r.TaskId == TaskId && r.Role == AgentRole.Architect)
+            {
+                Assert.Contains(Source, r.Prompt);
+                Assert.DoesNotContain("docs/api/openapi.json", r.Prompt.Split("Scope request:").Last());
+                return Task.FromResult(new AgentResult { Summary = "Additional source file needed.", Approved = true });
+            }
+            if (r.TaskId == TaskId && r.Role == AgentRole.Developer)
+            {
+                if (++attempts == 1)
+                {
+                    FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, Regression), "preserved candidate");
+                    return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Need access", ScopeRequest = new(mixed ? [Contract, Source] : [Contract], "Fix the regression.") });
+                }
+                Assert.Contains("ALREADY in your ownedPaths", r.Prompt);
+                Assert.Contains("You may edit them now", r.Prompt);
+                Assert.Equal("preserved candidate", Read(r.WorkingDirectory, Regression));
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, Contract), "fixed");
+                if (mixed) FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, Source), "fixed source");
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var result = await Factory(f, 3).StartAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(2, attempts);
+        Assert.Equal("fixed", Read(f.Store.ProjectPath("proj1"), Contract));
+        Assert.Equal(mixed, result.Plan!.Tasks[1].AutoGrantedPaths.Contains(Source));
+        Assert.Equal(mixed ? 1 : 0, f.Agents.Calls.Count(r => r.Role == AgentRole.Architect && r.TaskId == TaskId));
+    }
+
+    [Fact]
+    public async Task MixedRequestKeepsCompletedTaskGrantWhenArchitectDeniesAnotherFile()
+    {
+        using var f = new Fixture();
+        Seed(f);
+        var state = f.Store.Load("proj1");
+        state.Plan!.Tasks[0].OwnedPaths.Add(Contract);
+        state.Plan.Tasks[1].OwnedPaths.Add(Regression);
+        f.Store.Save(state);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), Source), "existing");
+        f.Agents.OnRun = r =>
+        {
+            if (r.TaskId == TaskId && r.Role == AgentRole.Architect)
+            {
+                var requested = r.Prompt.Split("Scope request:").Last();
+                Assert.Contains(Source, requested);
+                Assert.DoesNotContain(Contract, requested);
+                return Task.FromResult(new AgentResult { Summary = "Unrelated source", Approved = false });
+            }
+            if (r.TaskId == TaskId && r.Role == AgentRole.Developer)
+                return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Need three files", ScopeRequest = new([Regression, Contract, Source], "Fix the regression") });
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var result = await Factory(f, 1).RunAsync("proj1", true);
+        var task = result.Plan!.Tasks.Single(t => t.Id == TaskId);
+        Assert.Contains(Contract, task.OwnedPaths);
+        Assert.DoesNotContain(Source, task.OwnedPaths);
+        Assert.Contains(task.RevisionFeedback, text => text.Contains("ALREADY in your ownedPaths") && text.Contains("Scope request denied for remaining files"));
+    }
+
     [Fact]
     public async Task AvailableFilesAreGrantedBeforeWorkWithoutTakingUnfinishedOrProtectedPaths()
     {

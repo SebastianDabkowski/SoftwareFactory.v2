@@ -125,8 +125,15 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 else if (type == "message_end" && record["message"]?["role"]?.ToString() == "assistant")
                 {
                     var message = record["message"]!;
-                    finalError = message["stopReason"]?.ToString() is "error" or "aborted"
+                    var stopReason = message["stopReason"]?.ToString();
+                    finalError = stopReason is "error" or "aborted"
                         ? message["errorMessage"]?.ToString() ?? "Provider failed or aborted." : null;
+                    if (retries429 > 0 && stopReason is ("toolUse" or "stop"))
+                    {
+                        await journal.AppendAsync("agent.rate_limit.recovered", request.TaskId, request.Role.ToString(),
+                            new { previousRetries = retries429 }, request.InvocationId);
+                        retries429 = 0;
+                    }
                     var blocks = message["content"]?.AsArray();
                     finalText = blocks is null ? null : string.Join("\n", blocks
                         .Where(b => b?["type"]?.ToString() == "text").Select(b => b!["text"]?.ToString()));

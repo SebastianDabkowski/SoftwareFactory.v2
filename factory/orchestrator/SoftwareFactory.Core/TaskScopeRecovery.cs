@@ -24,6 +24,20 @@ internal static class TaskScopeRecovery
     public static bool FromCompletedTasks(ProjectState state, WorkItem task, TaskScopeRequest request) =>
         request.Paths is { Count: > 0 } && request.Paths.All(path => FromCompletedTask(state, task, path));
 
+    public static bool IsOwnedFile(WorkItem task, string path) => IsEligibleFile(path) && Owns(task, path);
+
+    public static string? ValidateRequest(ProjectState state, WorkItem task, TaskScopeRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Length > 4000
+            || request.Paths is not { Count: > 0 }
+            || request.Paths.Any(path => !IsEligibleFile(path))
+            || request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).Count() != request.Paths.Count)
+            return "Use distinct, safe project file paths and a concrete reason.";
+        if (request.BugId is not null && !state.Bugs.Any(b => b.Id == request.BugId && b.TaskId == task.Id && b.Status != BugStatus.Resolved))
+            return "If supplied, the bug ID must identify an open bug linked to this task.";
+        return null;
+    }
+
     public static TaskScopeRequest PreferCompletedPaths(ProjectState state, WorkItem task, TaskScopeRequest request)
     {
         if (request.Paths is not { Count: > 0 }) return request;
@@ -37,18 +51,15 @@ internal static class TaskScopeRecovery
     {
         waitForTask = [];
         var plan = state.Plan!;
-        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Length > 4000
-            || request.Paths is not { Count: > 0 }
-            || task.AutoGrantedPaths.Count(path => !task.PreGrantedPaths.Contains(path, StringComparer.OrdinalIgnoreCase) && !FromCompletedTask(state, task, path))
-                + request.Paths.Count(path => !FromCompletedTask(state, task, path)) > MaxExtraPaths
-            || request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).Count() != request.Paths.Count)
+        var invalid = ValidateRequest(state, task, request);
+        if (invalid is not null) return invalid;
+        if (task.AutoGrantedPaths.Count(path => !task.PreGrantedPaths.Contains(path, StringComparer.OrdinalIgnoreCase) && !FromCompletedTask(state, task, path))
+                + request.Paths.Count(path => !FromCompletedTask(state, task, path)) > MaxExtraPaths)
             return "Use distinct paths and a concrete reason; at most three paths may be granted per task.";
 
         var tasks = plan.Tasks.ToDictionary(t => t.Id, StringComparer.Ordinal);
         var ancestors = Ancestors(task);
         // A missing file in the original scope can also block new features and tests, not just bugs.
-        if (request.BugId is not null && !state.Bugs.Any(b => b.Id == request.BugId && b.TaskId == task.Id && b.Status != BugStatus.Resolved))
-            return "If supplied, the bug ID must identify an open bug linked to this task.";
         foreach (var path in request.Paths)
         {
             if (!IsEligibleFile(path))

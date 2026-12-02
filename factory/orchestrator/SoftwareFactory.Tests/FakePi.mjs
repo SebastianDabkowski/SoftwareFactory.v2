@@ -27,10 +27,12 @@ process.stdin.on('data', chunk => {
     }
     if (command.type !== 'prompt') continue;
     send({ type: 'response', id: command.id, success: true, data: { disposition: 'started' } });
-    if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message.startsWith('The previous model response failed due to rate limiting')) {
-      if (command.message === 'rate-success' || command.message === 'rate-exhausted') rateMode = command.message;
+    if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered' || command.message.startsWith('The previous model response failed due to rate limiting')) {
+      if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered') rateMode = command.message;
       rateAttempts++;
-      const limited = rateMode === 'rate-exhausted' || rateAttempts <= 3;
+      if (rateMode === 'rate-recovered' && rateAttempts > 1 && rateAttempts <= 4)
+        send({type:'message_end',message:{role:'assistant',stopReason:'toolUse',content:[{type:'text',text:'Work continued'}]}});
+      const limited = rateMode === 'rate-exhausted' || (rateMode === 'rate-recovered' ? rateAttempts <= 4 : rateAttempts <= 3);
       send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'error' : 'stop',
         errorMessage:limited ? '429: {"code":"RateLimitReached"}' : undefined,
         content:limited ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Continued after rate limit',approved:true,messages:[]})}]}});

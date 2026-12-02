@@ -59,6 +59,21 @@ public sealed class PiTransportTests
     }
 
     [Fact]
+    public async Task SuccessfulModelWorkResetsConsecutiveRateLimitRetries()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions { PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10 }, rateLimitDelay: TimeSpan.FromMilliseconds(10));
+        var result = await runner.RunAsync(Request(f, "rate-recovered"), journal, default);
+        Assert.Equal("Continued after rate limit", result.Summary);
+        var events = (await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"))).Select(Json.Parse<JsonObject>).ToArray();
+        var retries = events.Where(row => (string?)row["kind"] == "agent.rate_limit.retry").ToArray();
+        Assert.Equal(4, retries.Length);
+        Assert.All(retries, row => Assert.Equal(1, (int?)row["data"]?["retry"]));
+        Assert.Equal(4, events.Count(row => (string?)row["kind"] == "agent.rate_limit.recovered"));
+    }
+
+    [Fact]
     public async Task RepairsMalformedJsonWithReadOnlyInvocationWithoutRepeatingWork()
     {
         using var f = new Fixture();

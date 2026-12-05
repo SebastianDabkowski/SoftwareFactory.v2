@@ -24,7 +24,10 @@ internal static class TaskScopeRecovery
     public static bool FromCompletedTasks(ProjectState state, WorkItem task, TaskScopeRequest request) =>
         request.Paths is { Count: > 0 } && request.Paths.All(path => FromCompletedTask(state, task, path));
 
-    public static bool IsOwnedFile(WorkItem task, string path) => IsEligibleFile(path) && Owns(task, path);
+    public static bool IsOwnedFile(WorkItem task, string path) => task.ProjectWideAccess ? IsProjectSourcePath(path) : IsEligibleFile(path) && Owns(task, path);
+    public static bool CanRecoverFile(ProjectState state, WorkItem task, string path) => task.ProjectWideAccess ? IsProjectSourcePath(path)
+        : IsEligibleFile(path) && !state.Plan!.Tasks.Any(other => other.Id != task.Id && other.Status != WorkStatus.Done
+            && other.OwnedPaths.Any(owned => PlanValidator.PathsOverlap(owned, path)));
 
     public static string? ValidateRequest(ProjectState state, WorkItem task, TaskScopeRequest request)
     {
@@ -94,6 +97,12 @@ internal static class TaskScopeRecovery
 
     private static bool Owns(WorkItem task, string path) => task.OwnedPaths.Any(owned =>
         path.Equals(owned, StringComparison.OrdinalIgnoreCase) || path.StartsWith(owned + "/", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsProjectSourcePath(string? path) => !string.IsNullOrWhiteSpace(path) && path.Length <= 240
+        && !Path.IsPathRooted(path) && !path.Any(ch => char.IsControl(ch) || ch is '\\' or ':')
+        && path.Split('/').All(part => part is not ("" or "." or "..") && part == part.Trim())
+        && !path.Split('/').Any(part => part.Equals(".factory", StringComparison.OrdinalIgnoreCase) || part.Equals(".git", StringComparison.OrdinalIgnoreCase))
+        && !FactoryMetadata.IsSprintCommunicationPath(path);
 
     private static bool IsEligibleFile(string? path) => !string.IsNullOrWhiteSpace(path) && path.Length <= 240
         && !path.Any(ch => char.IsControl(ch) || ch is '\\' or ':') && PlanValidator.IsTaskPath(path)

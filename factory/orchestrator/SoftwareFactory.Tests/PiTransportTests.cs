@@ -73,6 +73,29 @@ public sealed class PiTransportTests
         Assert.Equal(4, events.Count(row => (string?)row["kind"] == "agent.rate_limit.recovered"));
     }
 
+    [Theory]
+    [InlineData("invalid-schema", true)]
+    [InlineData("schema-exhausted", false)]
+    public async Task SchemaMismatchContinuesSameSessionAndIsBounded(string prompt, bool succeeds)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        if (succeeds)
+        {
+            var result = await Runner().RunAsync(Request(f, prompt), journal, default);
+            Assert.Equal("complete", result.Status);
+            Assert.Equal("Completed the original work", result.Summary);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => Runner().RunAsync(Request(f, prompt), journal, default));
+            Assert.Contains("after 2 retries", error.Message);
+        }
+        var events = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Equal(succeeds ? 1 : 2, events.Count(line => line.Contains("agent.response.retry")));
+        Assert.DoesNotContain(events, line => line.Contains("agent.json_repair"));
+    }
+
     [Fact]
     public async Task RepairsMalformedJsonWithReadOnlyInvocationWithoutRepeatingWork()
     {

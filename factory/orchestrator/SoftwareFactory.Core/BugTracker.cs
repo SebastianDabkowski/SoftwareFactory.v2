@@ -8,20 +8,29 @@ public sealed class BugTracker(FactoryStore store, EventJournal journal)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(description);
         var existing = state.Bugs.FirstOrDefault(b => b.TaskId == task.Id && b.ReportedBy == reporter
-            && b.Status != BugStatus.Resolved && (logFingerprint is not null ? b.LogFingerprint == logFingerprint : b.Description == description));
+            && b.Status != BugStatus.Resolved && (logFingerprint is not null ? b.LogFingerprint == logFingerprint
+                : b.Description == description || task.Id == "deployment" && reporter is null && SameDeploymentException(b.Description, description)));
         if (existing is not null)
         {
             LinkSprint(state, existing);
             if (logEvidenceIds is not null) existing.LogEvidenceIds = existing.LogEvidenceIds.Concat(logEvidenceIds).Distinct().TakeLast(100).ToList();
             existing.UpdatedAt = DateTimeOffset.UtcNow;
+            var newAttempt = task.Id != "deployment" || reporter is not null
+                || task.Attempts > (existing.LastOccurrenceAttempt ?? existing.ReportedAtAttempt);
+            if (newAttempt)
+            {
+                existing.Occurrences = Math.Max(1, existing.Occurrences) + 1;
+                existing.LastOccurrenceAttempt = task.Attempts;
+            }
             store.Save(state);
+            if (newAttempt) await journal.AppendAsync("bug.repeated", task.Id, reporter?.ToString() ?? "orchestrator", new { existing.Id, existing.Occurrences, task.Attempts, description });
             return existing;
         }
         var bug = new BugTicket
         {
             Id = NextId(state), TaskId = task.Id,
             Title = $"{reporter?.ToString() ?? "Host"}: poprawki do {task.Id} — {task.Title}",
-            Description = description, ReportedBy = reporter, ReportedAtAttempt = task.Attempts,
+            Description = description, ReportedBy = reporter, ReportedAtAttempt = task.Attempts, LastOccurrenceAttempt = task.Attempts,
             LogFingerprint = logFingerprint, LogEvidenceIds = logEvidenceIds?.ToList() ?? [],
             CreatedInSprintId = state.ActiveSprintId
         };
@@ -31,6 +40,21 @@ public sealed class BugTracker(FactoryStore store, EventJournal journal)
         await journal.AppendAsync("bug.created", task.Id, reporter?.ToString() ?? "orchestrator", bug);
         return bug;
     }
+
+    private static bool SameDeploymentException(string first, string second)
+    {
+        static string? Signature(string text)
+        {
+            if (!text.Contains("FACTORY_DIRECT_SERVICES_PROBE", StringComparison.Ordinal)) return null;
+            var match = System.Text.RegularExpressions.Regex.Match(text, @"Unhandled exception\. (?<exception>[A-Za-z0-9_.+]+): (?<message>[^\r\n]+)");
+            return match.Success ? match.Groups["exception"].Value + ": " + match.Groups["message"].Value : null;
+        }
+        var left = Signature(first);
+        return left is not null && left == Signature(second);
+    }
+
+    internal static bool IsRepeatedDeploymentFailure(BugTicket bug, string error) => bug.TaskId == "deployment"
+        && bug.Status != BugStatus.Resolved && bug.Occurrences >= 2 && SameDeploymentException(bug.Description, error);
 
     internal static BugTicket StageOwnerReport(ProjectState state, WorkItem task, FeedbackNote note, string reason)
     {
@@ -82,7 +106,7 @@ public sealed class BugTracker(FactoryStore store, EventJournal journal)
         if (sprint is not null && !sprint.BugIds.Contains(bug.Id)) sprint.BugIds.Add(bug.Id);
     }
 
-    public async Task TransitionAsync(ProjectState state, string taskId, BugStatus status)
+    public async Task TransitionAsync(ProjectState state, string taskId, BugStatus status, DateTimeOffset? transitionAt = null)
     {
         var changed = new List<BugTicket>();
         foreach (var bug in state.Bugs.Where(b => b.AppliesToTask(taskId) && b.Status != BugStatus.Resolved))
@@ -92,7 +116,7 @@ public sealed class BugTracker(FactoryStore store, EventJournal journal)
             if (bug.Status == nextStatus) continue;
             LinkSprint(state, bug);
             bug.Status = nextStatus;
-            bug.UpdatedAt = DateTimeOffset.UtcNow;
+            bug.UpdatedAt = transitionAt ?? DateTimeOffset.UtcNow;
             if (nextStatus == BugStatus.InProgress)
             {
                 bug.StartTask ??= bug.UpdatedAt;

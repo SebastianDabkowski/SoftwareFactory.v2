@@ -15,11 +15,11 @@ internal sealed class DockerPostgresLease(ICommandRunner commands, string root, 
     public static Task<DockerPostgresLease?> StartAsync(LocalPostgres? spec, string root, ICommandRunner commands, CancellationToken ct) =>
         StartAsync(spec, root, commands, ct, null);
 
-    public static async Task<DockerPostgresLease?> StartRuntimeAsync(LocalPostgres? spec, FactoryStore store, string project, ICommandRunner commands, CancellationToken ct)
+    public static async Task<DockerPostgresLease?> StartRuntimeAsync(LocalPostgres? spec, FactoryStore store, string project, ICommandRunner commands, CancellationToken ct, FactoryEnvironment environment = FactoryEnvironment.Dev)
     {
         if (spec is null) return null;
         DeploymentValidator.ValidatePostgres(spec);
-        var storage = await RuntimePostgresStorage.GetAsync(store, project, spec, commands, ct);
+        var storage = await RuntimePostgresStorage.GetAsync(store, project, spec, commands, ct, environment);
         return await StartAsync(spec, store.ProjectPath(project), commands, ct, storage);
     }
 

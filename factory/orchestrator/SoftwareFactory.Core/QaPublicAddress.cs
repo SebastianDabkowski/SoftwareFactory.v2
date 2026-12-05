@@ -1,0 +1,34 @@
+using System.Net;
+
+namespace SoftwareFactory.Core;
+
+/// <summary>Configured public origin for application previews, independent of the panel host.</summary>
+public static class QaPublicAddress
+{
+    public static Uri Create(string? configured, string? environment, string project)
+    {
+        var value = string.IsNullOrWhiteSpace(configured) ? environment : configured;
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidOperationException("Public application origin is not configured. Set FACTORY_PUBLIC_ORIGIN or publicAppOrigin, for example https://factory.example.com.");
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) ||
+            !(origin.Scheme == Uri.UriSchemeHttps || origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback) ||
+            !string.IsNullOrEmpty(origin.UserInfo) || origin.AbsolutePath != "/" || !string.IsNullOrEmpty(origin.Query) || !string.IsNullOrEmpty(origin.Fragment))
+            throw new InvalidDataException("Public application origin must be an HTTPS origin without a path, credentials, query or fragment (HTTP is allowed only on loopback).");
+        return new Uri(origin, $"/app/{FactoryStore.ValidateId(project)}/dev/");
+    }
+
+    public static async Task VerifyAsync(Uri url, string session, CancellationToken ct)
+    {
+        using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        try
+        {
+            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode != HttpStatusCode.OK || !response.Headers.TryGetValues("X-Factory-QA-Session", out var values)
+                || values.Count() != 1 || values.Single() != session)
+                throw new IOException($"Public QA preview {url} did not return HTTP 200 from the current candidate (HTTP {(int)response.StatusCode}). Check the configured origin and router.");
+        }
+        catch (HttpRequestException ex) { throw new IOException($"Cannot reach public QA preview {url}: {ex.Message}", ex); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"Public QA preview {url} did not respond within 15 seconds."); }
+    }
+}

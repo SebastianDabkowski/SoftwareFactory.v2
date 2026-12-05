@@ -1,0 +1,26 @@
+namespace SoftwareFactory.Core;
+
+/// <summary>Recognizes an application that explicitly supports a configurable Vite base path.</summary>
+public static class FrontendMount
+{
+    public static bool SupportsBasePath(string root, IReadOnlyList<LocalService> services)
+    {
+        foreach (var service in services.Where(IsFrontend))
+        {
+            var directory = FactoryStore.SafePath(root, service.Command.WorkingDirectory);
+            foreach (var name in new[] { "vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts" })
+            {
+                var file = FactoryStore.SafePath(directory, name);
+                if (!File.Exists(file) || new FileInfo(file).Length > 1024 * 1024) continue;
+                var content = File.ReadAllText(file);
+                if (content.Contains("VITE_BASE_PATH", StringComparison.Ordinal) || content.Contains("CRM_BASE_PATH", StringComparison.Ordinal)) return true;
+            }
+        }
+        return false;
+    }
+    public static bool IsFrontend(LocalService service) => service.Name.Equals("frontend", StringComparison.OrdinalIgnoreCase)
+        || service.Name.Equals("web", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("ui", StringComparison.OrdinalIgnoreCase);
+    public static string PathFor(string project, string environment) => $"/app/{FactoryStore.ValidateId(project)}/{environment}/";
+    public static string HealthUrl(LocalService service, string? prefix) => prefix is not null && IsFrontend(service)
+        ? new Uri(DeploymentValidator.HealthUri(service.HealthUrl), prefix).ToString() : service.HealthUrl;
+}

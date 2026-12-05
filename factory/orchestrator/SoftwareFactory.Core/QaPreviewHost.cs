@@ -1,0 +1,208 @@
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace SoftwareFactory.Core;
+
+/// <summary>One isolated candidate, exposed only while QA reviews that workspace.</summary>
+public sealed class QaPreviewHost : IAsyncDisposable
+{
+    private readonly FactoryStore store;
+    private readonly string project;
+    private readonly string session;
+    private readonly FileStream lease;
+    private readonly ApplicationDataDirectory data;
+    private sealed class Child(LocalService service, Process process, VerificationProcessScope scope)
+    {
+        public LocalService Service { get; } = service;
+        public Process Process { get; } = process;
+        public VerificationProcessScope Scope { get; } = scope;
+        public TailBuffer Stdout { get; } = new();
+        public TailBuffer Stderr { get; } = new();
+        public Task Output { get; set; } = Task.CompletedTask;
+        public Task Error { get; set; } = Task.CompletedTask;
+    }
+    private sealed class TailBuffer
+    {
+        private const int Limit = 8192;
+        private readonly StringBuilder text = new();
+        public void Append(char[] data, int length)
+        {
+            lock (text)
+            {
+                text.Append(data, 0, length);
+                if (text.Length > Limit) text.Remove(0, text.Length - Limit);
+            }
+        }
+        public override string ToString() { lock (text) return text.ToString(); }
+    }
+    private readonly List<Child> children = [];
+    private DockerPostgresLease? postgres;
+    private bool published;
+    private string RuntimePath => FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-runtime.json");
+    public string BasePath => $"/app/{project}/dev/";
+    public string SessionId => session;
+    public const string TestLogin = "factory-qa-preview";
+    public const string TestPassword = "QaPreviewOnly!2468";
+
+    private QaPreviewHost(FactoryStore store, string project, FileStream lease)
+    {
+        this.store = store; this.project = project; this.lease = lease;
+        session = Guid.NewGuid().ToString("N"); data = new ApplicationDataDirectory();
+    }
+
+    public static async Task<QaPreviewHost> StartAsync(FactoryStore store, string project, string workspace,
+        LocalDeployment plan, ICommandRunner commands, CancellationToken ct)
+    {
+        DeploymentValidator.ValidatePreview(plan);
+        var lockPath = FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-preview.lock");
+        Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
+        FileStream? lease = null;
+        while (lease is null)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { await Task.Delay(250, ct); }
+        }
+        var host = new QaPreviewHost(store, project, lease);
+        try { await host.StartServicesAsync(workspace, plan, commands, ct); return host; }
+        catch { await host.DisposeAsync(); throw; }
+    }
+
+    private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct)
+    {
+        foreach (var service in plan.Services)
+        {
+            var uri = DeploymentValidator.HealthUri(service.HealthUrl);
+            using var socket = new TcpClient();
+            try { await socket.ConnectAsync(uri.DnsSafeHost, uri.Port, ct); throw new IOException($"QA preview port {uri.Port} is occupied; no process was stopped."); }
+            catch (SocketException) { }
+        }
+        postgres = await DockerPostgresLease.StartAsync(plan.Postgres, workspace, commands, ct);
+        var environment = new Dictionary<string, string>(ApplicationDataDirectory.ForProbe(data.Path, postgres));
+        if (plan.ProbeBootstrap is { } bootstrap)
+        {
+            environment[bootstrap.LoginEnvironment] = TestLogin;
+            environment[bootstrap.PasswordEnvironment] = TestPassword;
+            if (bootstrap.DataDirectoryEnvironment is { } dataName) environment[dataName] = data.Path;
+        }
+        foreach (var service in plan.Services)
+        {
+            var directory = FactoryStore.SafePath(workspace, service.Command.WorkingDirectory);
+            var info = VerificationProcessScope.StartInfo(ProcessTools.FindExecutable(service.Command.FileName), service.Command.Arguments, directory);
+            foreach (var (key, value) in environment) info.Environment[key] = value;
+            // Vite's conventional base setting and CRM's documented alias; harmless if unused.
+            info.Environment["VITE_BASE_PATH"] = BasePath;
+            info.Environment["CRM_BASE_PATH"] = BasePath;
+            var backend = plan.Services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+            if (backend is not null && FrontendMount.IsFrontend(service))
+            {
+                var target = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
+                info.Environment["CRM_API_PROXY_TARGET"] = target;
+                info.Environment["VITE_API_PROXY_TARGET"] = target;
+            }
+            var scope = new VerificationProcessScope();
+            var process = new Process { StartInfo = info };
+            try { if (!process.Start()) throw new IOException($"Cannot start QA service {service.Name}."); scope.Attach(process); }
+            catch { scope.Dispose(); process.Dispose(); throw; }
+            var child = new Child(service, process, scope);
+            child.Output = DrainAsync(process.StandardOutput, child.Stdout);
+            child.Error = DrainAsync(process.StandardError, child.Stderr);
+            children.Add(child);
+        }
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
+        foreach (var service in plan.Services)
+        {
+            var uri = DeploymentValidator.HealthUri(service.HealthUrl);
+            var frontend = service.Name.Equals("frontend", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("web", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("ui", StringComparison.OrdinalIgnoreCase);
+            var address = frontend ? new Uri(uri, BasePath).ToString() : service.HealthUrl;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(service.StartupTimeoutSeconds));
+            var ready = false;
+            var lastProbe = "no HTTP response";
+            while (!deadline.IsCancellationRequested)
+            {
+                EnsureAlive();
+                try { using var response = await http.GetAsync(address, deadline.Token); lastProbe = $"HTTP {(int)response.StatusCode}"; if (response.IsSuccessStatusCode) { ready = true; break; } }
+                catch (HttpRequestException ex) { lastProbe = ex.Message; }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
+                try { await Task.Delay(200, deadline.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
+            }
+            ct.ThrowIfCancellationRequested();
+            if (!ready) throw new IOException($"QA preview service {service.Name} did not become ready at {address}: {Redact(lastProbe)}. {Describe(children.First(c => c.Service == service))}");
+        }
+        EnsureAlive();
+        using var processInfo = Process.GetCurrentProcess();
+        var runtime = new ApplicationRuntime { SessionId = session, SupervisorProcessId = Environment.ProcessId,
+            SupervisorStartedAt = processInfo.StartTime.ToUniversalTime(), Status = RuntimeStatus.Running,
+            Urls = plan.Services.Select(s => s.HealthUrl).ToList(), ProcessIds = children.Select(c => c.Process.Id).ToList() };
+        FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new { Project = project, Runtime = runtime, plan.Services, PreserveBasePath = true }));
+        published = true;
+    }
+
+    public void EnsureAlive()
+    {
+        foreach (var child in children)
+        {
+            if (!child.Process.HasExited && !child.Output.IsFaulted && !child.Error.IsFaulted) continue;
+            // Give the pipe readers a bounded chance to collect the final crash output.
+            if (child.Process.HasExited)
+                try { Task.WhenAll(child.Output, child.Error).Wait(TimeSpan.FromMilliseconds(500)); }
+                catch (AggregateException) { }
+            throw new IOException("QA preview service failed. " + Describe(child));
+        }
+    }
+
+    private string Describe(Child child)
+    {
+        var process = child.Process;
+        var state = process.HasExited ? $"exited with code {process.ExitCode}" : "output reader failed";
+        var readerError = child.Output.Exception?.GetBaseException().Message ?? child.Error.Exception?.GetBaseException().Message;
+        var stdout = Redact(child.Stdout.ToString());
+        var stderr = Redact(child.Stderr.ToString());
+        if (stdout.Length > 3000) stdout = stdout[^3000..];
+        if (stderr.Length > 3000) stderr = stderr[^3000..];
+        return $"Service: {child.Service.Name}; PID: {process.Id}; {state}."
+            + (readerError is null ? "" : " Reader error: " + Redact(readerError))
+            + (stdout.Length == 0 ? "" : "\nRecent stdout:\n" + stdout)
+            + (stderr.Length == 0 ? "" : "\nRecent stderr:\n" + stderr);
+    }
+
+    private string Redact(string value)
+    {
+        var safe = value.Replace(TestPassword, "[REDACTED]", StringComparison.Ordinal);
+        if (postgres is not null) safe = postgres.Redact(safe);
+        // Scrub common credential forms, in addition to the known temporary bootstrap/DB passwords.
+        safe = Regex.Replace(safe, """(?i)(password|passwd|pwd|api[_-]?key|token|secret)(["']?\s*[=:]\s*["']?)([^\s;,"']+)""", "$1$2[REDACTED]");
+        return Regex.Replace(safe, @"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", "$1[REDACTED]");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (published && File.Exists(RuntimePath))
+            {
+                using var document = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(RuntimePath));
+                if (document.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString() == session) File.Delete(RuntimePath);
+            }
+            await Task.WhenAll(children.Select(async child =>
+            {
+                try { await ProcessTools.StopAsync(child.Process); }
+                finally { child.Scope.Dispose(); try { await Task.WhenAll(child.Output, child.Error).WaitAsync(TimeSpan.FromSeconds(5)); } finally { child.Process.Dispose(); } }
+            }));
+        }
+        finally
+        {
+            try { if (postgres is not null) await postgres.DisposeAsync(); }
+            finally { try { data.Dispose(); } finally { lease.Dispose(); } }
+        }
+    }
+    private static async Task DrainAsync(StreamReader reader, TailBuffer tail)
+    {
+        var buffer = new char[4096];
+        int count;
+        while ((count = await reader.ReadAsync(buffer)) > 0) tail.Append(buffer, count);
+    }
+}

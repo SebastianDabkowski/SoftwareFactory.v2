@@ -7,6 +7,159 @@ namespace SoftwareFactory.Tests;
 public sealed class FactoryTests
 {
     [Fact]
+    public async Task BrowserTestsAreSharedAndPriorScopeBlockedWorkspaceIsRestored()
+    {
+        using var f = new Fixture();
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = f.Store.Load("proj1");
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.Attempts = 1; task.Status = WorkStatus.Failed; task.FailureKind = FailureKind.ScopeBlocked;
+        const string testPath = "tests/browser/integration.concurrency.mock.spec.ts";
+        task.Error = $"Scope blocked: {task.Id} changed unowned path: {testPath}\nScope request denied";
+        var workspace = new WorkspaceManager(f.Store).Create("proj1", task);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, testPath), "preserved browser test");
+        f.Store.Save(state);
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Developer)
+            {
+                Assert.Contains("tests/browser", r.Prompt);
+                Assert.Equal("preserved browser test", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, testPath)));
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var result = await f.Orchestrator.RunAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal("preserved browser test", File.ReadAllText(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), testPath)));
+        Assert.Contains("tests/browser", Assert.Single(result.Plan!.Tasks).OwnedPaths);
+    }
+
+    [Fact]
+    public async Task SharedBrowserTestsStillRejectConcurrentStaleIntegration()
+    {
+        using var f = new Fixture();
+        var first = Fixture.Task("task-101"); first.Attempts = 1; first.OwnedPaths.Add("tests/browser");
+        var second = Fixture.Task("task-102"); second.Attempts = 1; second.OwnedPaths.Add("tests/browser");
+        var manager = new WorkspaceManager(f.Store);
+        const string path = "tests/browser/shared.spec.ts";
+        var initial = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), path);
+        FactoryStore.AtomicWrite(initial, "original");
+        var a = manager.Create("proj1", first);
+        var b = manager.Create("proj1", second);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(a.Root, path), "first change");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(b.Root, path), "second change");
+        await manager.IntegrateAsync("proj1", first, a, () => Task.CompletedTask, default);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.IntegrateAsync("proj1", second, b, () => Task.CompletedTask, default));
+        Assert.Contains("Integration conflict", error.Message);
+        Assert.Equal("first change", File.ReadAllText(initial));
+    }
+
+    [Fact]
+    public void SharedBrowserTestScopeDoesNotGrantHiddenFiles()
+    {
+        using var f = new Fixture();
+        var task = Fixture.Task("task-101"); task.Attempts = 1;
+        task.OwnedPaths.Add("tests/browser"); task.PreGrantedPaths.Add("tests/browser");
+        var workspace = new WorkspaceManager(f.Store).Create("proj1", task);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, "tests/browser/.env"), "not a test");
+        Assert.Throws<UnownedPathException>(() => WorkspaceManager.Changes(workspace, task));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedWorkspaceIsRecoveredOnlyWhenNoSourceConflict(bool conflict)
+    {
+        using var f = new Fixture();
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = f.Store.Load("proj1");
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.Status = WorkStatus.Running;
+        task.Attempts = 1;
+        task.StartTask = task.SessionStart = DateTimeOffset.UtcNow.AddMinutes(-2);
+        state.Status = ProjectStatus.Running;
+        state.ActiveSprintId = "sprint-0001";
+        state.Sprints.Add(new SprintRecord { Id = "sprint-0001", Number = 1, Status = SprintStatus.Running, TaskIds = [task.Id] });
+        var manager = new WorkspaceManager(f.Store);
+        var workspace = manager.Create("proj1", task);
+        const string path = "src/task-101/recovered.txt";
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, path), "unfinished work");
+        if (conflict) FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), path), "new accepted work");
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1")) { SprintId = "sprint-0001" };
+        await journal.AppendAsync("agent.prompt", task.Id, "Developer", new { phase = "working" });
+        var safe = await InterruptedRunRecovery.MarkAsync(f.Store, state, journal);
+        Assert.Equal(!conflict, safe);
+        Assert.Equal(WorkStatus.Failed, task.Status);
+        Assert.Equal(task.SessionEnd, task.EndTask);
+        Assert.NotNull(task.SessionEnd);
+        Assert.Equal(SprintStatus.Interrupted, Assert.Single(state.Sprints).Status);
+        Assert.Equal(!conflict, state.AutoResumePending);
+        if (!conflict)
+        {
+            Assert.NotNull(task.ReworkWorkspace);
+            var resumed = manager.Create("proj1", task, task.ReworkWorkspace);
+            Assert.Equal("unfinished work", File.ReadAllText(FactoryStore.SafePath(resumed.Root, path)));
+        }
+        else Assert.Contains("Rework conflict", state.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedNewFilesArePreservedOnlyWhenNotOwnedByUnfinishedTasks(bool reserved)
+    {
+        using var f = new Fixture();
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = f.Store.Load("proj1");
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.Status = WorkStatus.Running; task.Attempts = 1;
+        task.StartTask = task.SessionStart = DateTimeOffset.UtcNow.AddMinutes(-1);
+        const string extra = "tests/browser/integration.fixture.ts";
+        if (reserved) { var other = Fixture.Task("task-102"); other.OwnedPaths.Add(extra); state.Plan.Tasks.Add(other); }
+        state.Status = ProjectStatus.Running; state.ActiveSprintId = "sprint-0001";
+        state.Sprints.Add(new SprintRecord { Id = "sprint-0001", Number = 1, Status = SprintStatus.Running, TaskIds = [task.Id] });
+        var manager = new WorkspaceManager(f.Store);
+        var workspace = manager.Create("proj1", task);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, extra), "new test fixture");
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1")) { SprintId = "sprint-0001" };
+        var safe = await InterruptedRunRecovery.MarkAsync(f.Store, state, journal);
+        Assert.Equal(!reserved, safe);
+        Assert.Equal(!reserved, task.OwnedPaths.Contains(extra));
+        if (!reserved)
+        {
+            var resumed = manager.Create("proj1", task, task.ReworkWorkspace);
+            Assert.Equal("new test fixture", File.ReadAllText(FactoryStore.SafePath(resumed.Root, extra)));
+        }
+    }
+
+    [Fact]
+    public async Task RetrySelectsInterruptedTaskAndRestoresWorkWithoutReplanning()
+    {
+        using var f = new Fixture();
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = f.Store.Load("proj1");
+        state.Business.Status = WorkStatus.Done;
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.Status = WorkStatus.Running; task.Attempts = 1;
+        task.StartTask = task.SessionStart = DateTimeOffset.UtcNow.AddMinutes(-1);
+        state.Status = ProjectStatus.Running; state.ActiveSprintId = "sprint-0001";
+        state.Sprints.Add(new SprintRecord { Id = "sprint-0001", Number = 1, Status = SprintStatus.Running, TaskIds = [task.Id] });
+        var workspace = new WorkspaceManager(f.Store).Create("proj1", task);
+        const string file = "src/task-101/recovered.txt";
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, file), "preserved");
+        using (var journal = new EventJournal(f.Store.HistoryPath("proj1")) { SprintId = "sprint-0001" })
+            Assert.True(await InterruptedRunRecovery.MarkAsync(f.Store, state, journal));
+        state.AutoResumePending = false; f.Store.Save(state);
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Developer) Assert.Equal("preserved", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, file)));
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var result = await f.Orchestrator.StartAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "sprint-planning");
+        Assert.Equal("preserved", File.ReadAllText(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), file)));
+    }
+    [Fact]
     public async Task ReviewFeedbackIsSentToNextAttemptAndCommentsPersistOnTaskAndBug()
     {
         using var f = new Fixture();
@@ -266,6 +419,31 @@ public sealed class FactoryTests
         Assert.Equal(ProjectStatus.Completed, result.Status);
         Assert.Equal(2, result.Plan!.Tasks[0].Attempts);
         Assert.Contains(f.Agents.Calls, r => r.Role == AgentRole.Developer && r.Prompt.Contains("Missing input validation"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QaStageAcceptanceBlockIsClarifiedOnceWithoutAutomaticallyApproving(bool approveAfterClarification)
+    {
+        using var f = new Fixture();
+        int qaCalls = 0;
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role != AgentRole.Qa) return Task.FromResult(f.Agents.Default(r));
+            qaCalls++;
+            if (qaCalls == 1 || !approveAfterClarification)
+                return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Operator stage acceptance is still pending." });
+            Assert.Contains("POLICY CLARIFICATION", r.Prompt);
+            Assert.Contains("do not claim it happened", r.Prompt);
+            return Task.FromResult(new AgentResult { Approved = true, Summary = "Development browser and API checked; operator stage acceptance pending." });
+        };
+        await f.Orchestrator.PlanAsync("proj1");
+        var result = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(2, qaCalls);
+        Assert.Equal(approveAfterClarification ? ProjectStatus.Completed : ProjectStatus.Blocked, result.Status);
+        Assert.Equal(1, Assert.Single(result.Plan!.Tasks).Attempts);
+        Assert.Equal(approveAfterClarification ? 1 : 0, f.Agents.Calls.Count(r => r.Role == AgentRole.Reviewer));
     }
 
     [Fact]
@@ -585,7 +763,8 @@ internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner
             ? new("pwsh", ["-NoProfile", "-File", "scripts/test.ps1"])
             : new("bash", ["scripts/test.sh"])],
         LaunchVerification = [new("node", [DeploymentValidator.LaunchHarnessFile], TimeoutSeconds: 60)],
-        Services = [new("backend", new("node", ["test-double-service.js"]), "http://127.0.0.1:18099/")]
+        Services = [new("backend", new("node", ["test-double-service.js"]), "http://127.0.0.1:18099/")],
+        StageServices = [new("backend", new("node", ["test-double-service.js"]), "http://127.0.0.1:18100/")]
     };
 }
 

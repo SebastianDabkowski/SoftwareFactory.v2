@@ -171,6 +171,36 @@ public sealed class CodeQualityTests
         Assert.DoesNotContain(CodeQualityEngine.ReportPath, WorkspaceManager.Hashes(root).Keys);
     }
 
+    [Theory]
+    [InlineData(0, "clean")]
+    [InlineData(1, "findings")]
+    [InlineData(2, "error")]
+    public async Task SnykCodeScansCSharpAndKeepsResultsSeparateFromDependencies(int codeExit, string expected)
+    {
+        using var fixture = new Fixture();
+        var root = fixture.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/backend/Api.cs"), "public class Api { }");
+        fixture.Commands.OnRun = (command, _) =>
+        {
+            var json = command.Arguments.FirstOrDefault(a => a.StartsWith("--json-file-output="));
+            if (json is not null) { File.WriteAllText(json["--json-file-output=".Length..], "{\"ok\":true,\"vulnerabilities\":[]}"); return new(0, ""); }
+            var sarif = command.Arguments.FirstOrDefault(a => a.StartsWith("--sarif-file-output="));
+            if (sarif is not null)
+            {
+                Assert.Contains("code", command.Arguments); Assert.Contains("test", command.Arguments);
+                if (codeExit == 1) File.WriteAllText(sarif["--sarif-file-output=".Length..], "{\"runs\":[{\"results\":[{\"ruleId\":\"CS001\",\"level\":\"error\",\"message\":{\"text\":\"Issue\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/backend/Api.cs\"},\"region\":{\"startLine\":5}}}]}]}]}");
+                return new(codeExit, "RAW_SNYK_OUTPUT");
+            }
+            return new(0, "");
+        };
+        var options = new FactoryOptions { CodeQuality = new() { Enabled = true, SnykMode = SnykMode.Report, SnykExecutable = "dotnet" } };
+        var report = await new CodeQualityEngine(options, fixture.Commands).AnalyzeAsync(root, [], true);
+        Assert.Equal(expected, report.SnykCode.Status);
+        Assert.Equal("clean", report.Snyk.Status);
+        if (codeExit == 1) { var issue = Assert.Single(report.SnykCode.Findings!); Assert.Equal("src/backend/Api.cs", issue.File); Assert.Equal(5, issue.Line); }
+        Assert.DoesNotContain("RAW_SNYK_OUTPUT", Json.Serialize(report));
+    }
+
     [Fact]
     public async Task IntermediateSprintWritesAcceptedTaskReportWithoutRunningSnyk()
     {

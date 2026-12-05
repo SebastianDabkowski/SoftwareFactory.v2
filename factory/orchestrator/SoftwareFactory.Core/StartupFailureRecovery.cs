@@ -24,6 +24,7 @@ public static class StartupFailureRecovery
         {
             Verification = state.Deployment.Plan.Verification, LaunchVerification = state.Deployment.Plan.LaunchVerification,
             Postgres = state.Deployment.Plan.Postgres,
+            ProbeBootstrap = state.Deployment.Plan.ProbeBootstrap,
             Services = state.Deployment.Plan.Services.Select(s => s with { StartupTimeoutSeconds = Math.Min(5, s.StartupTimeoutSeconds) }).ToList()
         };
         var diagnostic = "Short diagnostic unavailable.";
@@ -33,7 +34,9 @@ public static class StartupFailureRecovery
             await journal.AppendAsync("startup.recovery.probe.started", "deployment", "orchestrator", new { command });
             using var data = new ApplicationDataDirectory();
             await using var postgres = await DockerPostgresLease.StartAsync(diagnosticPlan.Postgres, store.ProjectPath(state.Name), commands, ct);
-            var result = await commands.RunAsync(command, store.ProjectPath(state.Name), ct, ApplicationDataDirectory.ForProbe(data.Path, postgres));
+            var environment = ApplicationDataDirectory.ForProbe(data.Path, postgres, diagnosticPlan.ProbeBootstrap, out var password);
+            var result = await commands.RunAsync(command, store.ProjectPath(state.Name), ct, environment);
+            if (password is not null) result = result with { Output = result.Output.Replace(password, "[REDACTED]", StringComparison.Ordinal) };
             if (postgres is not null) result = result with { Output = postgres.Redact(result.Output) };
             diagnostic = $"Current host diagnostic exit={result.ExitCode}:\n" + (result.Output.Length > 8000 ? result.Output[^8000..] : result.Output);
             state.Deployment.Execution.Checks.Add(new(command, result.ExitCode, diagnostic, store.ProjectPath(state.Name), DateTimeOffset.UtcNow));

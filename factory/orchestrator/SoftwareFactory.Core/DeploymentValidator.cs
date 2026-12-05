@@ -5,14 +5,26 @@ public static class DeploymentValidator
     public const string LaunchHarnessFile = "scripts/verify-launch.mjs";
     public static readonly string[] RequiredFiles = ["scripts/start.ps1", "scripts/test.ps1", "scripts/start.sh", "scripts/test.sh", "docs/run.md"];
 
-    public static void Validate(LocalDeployment plan)
+    public static void Validate(LocalDeployment plan) => ValidateCore(plan, preview: false);
+
+    public static void ValidatePreview(LocalDeployment plan) => ValidateCore(plan, preview: true);
+
+    private static void ValidateCore(LocalDeployment plan, bool preview)
     {
         ValidatePostgres(plan.Postgres);
-        PlanValidator.ValidateCommands(plan.Verification);
+        if (plan.ProbeBootstrap is { } bootstrap)
+        {
+            var bootstrapNames = new[] { bootstrap.LoginEnvironment, bootstrap.PasswordEnvironment, bootstrap.DataDirectoryEnvironment }.Where(n => n is not null).ToArray();
+            if (bootstrap.LoginEnvironment is null || bootstrap.PasswordEnvironment is null || bootstrapNames.Length < 2 || bootstrapNames.Any(n => n is not { Length: > 3 and <= 100 } ||
+                !(n == ApplicationDataDirectory.EnvironmentKey && n == bootstrap.DataDirectoryEnvironment) && !System.Text.RegularExpressions.Regex.IsMatch(n, @"\A[A-Za-z][A-Za-z0-9]*__[A-Za-z][A-Za-z0-9_]*\z"))
+                || bootstrapNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() != bootstrapNames.Length)
+                throw new InvalidDataException("Probe bootstrap requires distinct application-scoped environment names, e.g. App__BootstrapLogin.");
+        }
+        if (!preview) PlanValidator.ValidateCommands(plan.Verification);
         if (plan.LaunchVerification is null) throw new InvalidDataException("launchVerification cannot be null.");
         if (plan.LaunchVerification.Count > 0) PlanValidator.ValidateCommands(plan.LaunchVerification);
         var windows = OperatingSystem.IsWindows();
-        if (!plan.Verification.Any(c => IsTestWrapper(c, windows)))
+        if (!preview && !plan.Verification.Any(c => IsTestWrapper(c, windows)))
             throw new InvalidDataException($"Deployment verification must execute scripts/test.{(windows ? "ps1" : "sh")} from project root.");
         if (plan.Services is not { Count: > 0 and <= 5 }) throw new InvalidDataException("Deployment needs 1-5 foreground services.");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -37,6 +49,24 @@ public static class DeploymentValidator
                     throw new InvalidDataException("proxyHealthUrl must be a distinct URL on the same loopback origin as healthUrl.");
             }
         }
+    }
+
+    public static LocalDeployment StagePlan(LocalDeployment deployment)
+    {
+        if (deployment.StageServices is not { Count: > 0 })
+            throw new InvalidDataException("Stage deployment plan is missing; the Deployer must prepare stageServices.");
+        if (deployment.StagePreparation is null) throw new InvalidDataException("stagePreparation cannot be null.");
+        if (deployment.StagePreparation.Count > 0) PlanValidator.ValidateCommands(deployment.StagePreparation);
+        var plan = new LocalDeployment
+        {
+            Verification = deployment.Verification, LaunchVerification = deployment.LaunchVerification,
+            Services = deployment.StageServices, StagePreparation = deployment.StagePreparation, Postgres = deployment.Postgres, ProbeBootstrap = deployment.ProbeBootstrap
+        };
+        Validate(plan);
+        var devPorts = deployment.Services.Select(s => HealthUri(s.HealthUrl).Port).ToHashSet();
+        if (plan.Services.Any(s => devPorts.Contains(HealthUri(s.HealthUrl).Port)))
+            throw new InvalidDataException("Stage services must use different ports from development services.");
+        return plan;
     }
 
     internal static bool IsTestWrapper(CommandSpec command, bool windows)

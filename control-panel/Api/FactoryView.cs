@@ -13,7 +13,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         new(AgentRole.Reviewer, "Reviewer", "Niezależny przegląd kodu"),
         new(AgentRole.Deployer, "Deployer", "Przygotowanie uruchomienia aplikacji"),
         new(AgentRole.LogAnalyst, "LogAnalyst", "Analiza logów działającej aplikacji"),
-        new(AgentRole.CodeQuality, "CodeQuality", "Analiza jakości kodu, kompilacji, testów i zależności")
+        new(AgentRole.CodeQuality, "CodeQuality", "Analiza jakości kodu, kompilacji, testów i zależności"),
+        new(AgentRole.SelfFix, "Self Fix", "Diagnoza i naprawa błędów fabryki")
     ];
 
     public async Task<object> OverviewAsync(bool controlsEnabled, CommandQueue queue, CancellationToken ct)
@@ -51,6 +52,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         return new
         {
             sampledAt = now, controlsEnabled, projects, unavailable, jobs = queue.Recent(),
+            selfFix = ReadSelfFixStatus(),
             agents = Roles.Select(role => new
             {
                 role.Id, role.Name, role.Description,
@@ -60,6 +62,25 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             })
         };
     }
+
+    private static SelfFixStatus? ReadSelfFixStatus()
+    {
+        var path = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATUS_PATH")
+            ?? "/var/lib/softwarefactory-self-fix/status.json";
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length > 8192) return null;
+            return JsonSerializer.Deserialize<SelfFixStatus>(stream, Json.Options);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private sealed record SelfFixStatus(string Phase, string Mode, DateTimeOffset UpdatedAt, DateTimeOffset? CheckedAt,
+        DateTimeOffset? NextCheckAt, string? Outcome, string? Project, string? Sprint, string? Task, string? Category);
 
     public async Task<object> ProjectAsync(string name, CancellationToken ct)
     {
@@ -73,10 +94,24 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         { feedbackError = "Nie można teraz odczytać skrzynki zgłoszeń. Sprawdź plik docs/feedback.md."; }
         var usage = await usageReader.ReadAsync(state, ct);
         var board = ProjectBoard.Build(state, submissions, usage.Tasks, usage.Bugs);
+        StageRuntimeState? stage = null;
+        try { stage = new StageRuntimeStateStore(store).Read(name); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        var stageAlive = stage is not null && RuntimeControl.SupervisorAlive(stage.Runtime);
+        string? publicAppOrigin = null;
+        try
+        {
+            var options = Json.Parse<FactoryOptions>(await File.ReadAllTextAsync(FactoryStore.SafePath(store.Root, "factory.json"), ct));
+            publicAppOrigin = QaPublicAddress.Create(options.PublicAppOrigin, Environment.GetEnvironmentVariable("FACTORY_PUBLIC_ORIGIN"), name).GetLeftPart(UriPartial.Authority);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or System.Text.Json.JsonException) { }
         return new
         {
             project = Summarize(state, usage.Total, usage.Partial), goal = state.Goal, error = FactoryDiagnostics.Clip(state.Error), blockers, feedbackError, state.CodeQuality,
             qualityOverview = ProjectQualityOverview.Read(store.ProjectPath(name), state.CodeQuality),
+            publicAppOrigin, stagePlanError = FactoryDiagnostics.Clip(state.StagePlanError),
+            stageRuntime = stage is null ? null : new { stage.Runtime.Status, alive = stageAlive, stage.Runtime.Version, stage.Runtime.Error },
+            stagePlan = state.Deployment.Plan?.StageServices?.Select(s => new { s.Name, executable = s.Command.FileName, s.Command.WorkingDirectory, s.HealthUrl, s.ProxyHealthUrl }),
             testReport = ProjectTestReport.Build(state),
             usage = new { usage.Total, usage.Other, usage.Partial },
             board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions,

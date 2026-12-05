@@ -7,7 +7,7 @@ internal sealed record ProjectQualityOverview(int Projects, int Classes, int Met
     IReadOnlyList<QualityMetric> Metrics, IReadOnlyList<QualityHotspot> Hotspots,
     int Checks, int FailedChecks, int ChecksWithCases, string VerificationScope, IReadOnlyList<QualityVerification> TestDetails,
     string? SnykDetail, int? SnykFindings, IReadOnlyList<SnykFinding> SnykExamples,
-    SnykSeverityCounts? SnykSeverityTotals, IReadOnlyList<SnykScannedProject> SnykProjects, IReadOnlyList<string> GateErrors, string? AgentSummary)
+    SnykSeverityCounts? SnykSeverityTotals, IReadOnlyList<SnykScannedProject> SnykProjects, SnykCodeReport? SnykCode, IReadOnlyList<string> GateErrors, string? AgentSummary)
 {
     public static ProjectQualityOverview? Read(string projectRoot, CodeQualityReference? reference)
     {
@@ -41,7 +41,7 @@ internal sealed record ProjectQualityOverview(int Projects, int Classes, int Met
                 Clip(snyk?.Detail, 600), snyk is { Status: "clean" or "findings" } ? snyk.FindingCount : null,
                 snyk?.Findings?.OfType<SnykFinding>().Take(5).ToArray() ?? [], severity,
                 severity is null ? [] : snyk?.ScannedProjects?.OfType<SnykScannedProject>().Where(p => p.Severity is not null && !string.IsNullOrWhiteSpace(p.Name)).ToArray() ?? [],
-                (snapshot.GateErrors ?? []).Take(5).Select(e => Clip(e, 600) ?? "").ToArray(), Clip(snapshot.AgentSummary, 2400));
+                snapshot.SnykCode, (snapshot.GateErrors ?? []).Take(5).Select(e => Clip(e, 600) ?? "").ToArray(), Clip(snapshot.AgentSummary, 2400));
 
             QualityMetric Metric(string id, IEnumerable<int> values) => new(id, values.Select(v => (int?)v).Max(), counts.GetValueOrDefault(id));
         }
@@ -54,5 +54,5 @@ internal sealed record ProjectQualityOverview(int Projects, int Classes, int Met
     // Reading a projection keeps old reports compatible and avoids returning any source or raw tool output.
     private sealed record Snapshot(DateTimeOffset At, QualityProject[]? Projects, QualityClass[]? Classes, QualityMethod[]? Methods,
         QualityDependency[]? Dependencies, QualityFinding[]? Findings, QualityVerification[]? Verification, int? CompilerWarnings,
-        SnykReport? Snyk, string[]? GateErrors, string? AgentSummary);
+        SnykReport? Snyk, SnykCodeReport? SnykCode, string[]? GateErrors, string? AgentSummary);
 }

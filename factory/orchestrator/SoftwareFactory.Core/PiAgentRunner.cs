@@ -52,6 +52,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         bool accepted = false, settled = false;
         var usageSequence = 0;
         var retries429 = 0;
+        var responseRetries = 0;
         var watch = Stopwatch.StartNew();
         var waitingTime = TimeSpan.Zero;
         try
@@ -164,6 +165,32 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                         await SendAsync(new { id = commandId, type = "prompt", message = "The previous model response failed due to rate limiting (HTTP 429). Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary." });
                         continue;
                     }
+                    if (accepted && finalError is null && !string.IsNullOrWhiteSpace(finalText) && !repair)
+                    {
+                        try { ValidateResult(ParseResult(finalText), request.Role, request.TaskId); }
+                        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
+                        {
+                            // A syntactically valid but wrong-shaped response is often an unfinished
+                            // progress update. Continue the SAME session; never invent its meaning.
+                            if (IsJsonObject(finalText) && responseRetries < 2)
+                            {
+                                responseRetries++;
+                                await journal.AppendAsync("agent.response.retry", request.TaskId, request.Role.ToString(),
+                                    new { retry = responseRetries, maxRetries = 2, error = ex.Message }, request.InvocationId);
+                                commandId = Guid.NewGuid().ToString("N");
+                                accepted = false;
+                                finalText = null;
+                                await SendAsync(new { id = commandId, type = "prompt", message =
+                                    "Your previous response did not match the required agent result schema. Continue the SAME task and workspace; "
+                                    + "do not repeat completed work. If your work or verification is unfinished, finish it before responding. "
+                                    + "Return exactly one JSON object with status complete, blocked or needsInput (needsVerification only for Deployer deployment), "
+                                    + "summary as a string, approved as a boolean, and messages as an array of objects {to,body} with a valid team role; "
+                                    + "use messages:[] if you are not requesting a teammate's input. Never put progress text in messages as strings. "
+                                    + "Use blocked for unresolved blockers; do not invent facts, evidence or approvals." });
+                                continue;
+                            }
+                        }
+                    }
                     settled = true;
                     break;
                 }
@@ -171,7 +198,17 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             if (!accepted || !settled) throw new IOException("Pi exited before accepting and settling the prompt. See pi.stderr history.");
             if (finalError is not null) throw new InvalidOperationException(finalError);
             if (string.IsNullOrWhiteSpace(finalText)) throw new InvalidDataException("Pi returned no final assistant text.");
-            try { return ParseResult(finalText); }
+            try
+            {
+                var result = ParseResult(finalText);
+                ValidateResult(result, request.Role, request.TaskId);
+                return result;
+            }
+            catch (Exception ex) when (!repair && responseRetries > 0 && IsJsonObject(finalText)
+                && ex is System.Text.Json.JsonException or InvalidDataException)
+            {
+                throw new InvalidDataException($"Agent response still does not match the required schema after {responseRetries} retries: {ex.Message}", ex);
+            }
             catch (Exception ex) when (!repair && ex is System.Text.Json.JsonException or InvalidDataException)
             {
                 await journal.AppendAsync("agent.json_repair", request.TaskId, request.Role.ToString(),
@@ -252,6 +289,28 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, totalTokens, costUsd, costFromProvider
             }, request.InvocationId);
         }
+    }
+
+    private static void ValidateResult(AgentResult result, AgentRole role, string taskId)
+    {
+        if (result.Status is not ("complete" or "blocked" or "needsInput" or "needsVerification"))
+            throw new InvalidDataException($"Invalid agent status: {result.Status}.");
+        if (result.Summary is null || result.Messages is null || result.Messages.Count > 8
+            || result.Messages.Any(m => m is null || !Enum.IsDefined(m.To) || m.To == role || string.IsNullOrWhiteSpace(m.Body) || m.Body.Length > 32000))
+            throw new InvalidDataException("Invalid agent messages: use an array of {to,body} objects or an empty array.");
+        if (result.Status == "needsInput" && result.Messages.Count == 0
+            || result.Status == "needsVerification" && (role != AgentRole.Deployer || taskId != "deployment" || result.Deployment is null || result.Messages.Count != 0))
+            throw new InvalidDataException("Agent status does not match its messages or deployment handoff.");
+    }
+
+    private static bool IsJsonObject(string text)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(ExtractFirstJsonObject(text));
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object;
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException) { return false; }
     }
 
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;

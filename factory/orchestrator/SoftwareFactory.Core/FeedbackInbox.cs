@@ -48,9 +48,16 @@ public sealed class FeedbackInbox(FactoryStore store)
 
     private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
-    public PanelSubmission Submit(string project, string? kind, string? title, string? description, string? mimeType, byte[]? image)
+    public PanelSubmission Submit(string project, string? kind, string? title, string? description, string? mimeType, byte[]? image,
+        string? replyTo = null, string? replyContext = null)
     {
         var item = PanelFeedback.Create(kind, title, description, mimeType, image);
+        if (replyTo is not null)
+        {
+            FactoryStore.ValidateId(replyTo);
+            if (replyContext is { Length: > 6000 }) throw new ArgumentException("Kontekst komentarza jest zbyt długi.");
+            item = item with { ReplyTo = replyTo, ReplyContext = replyContext };
+        }
         var state = store.Load(project);
         EnsureFile(project);
         using var file = Open(PathFor(project), FileAccess.ReadWrite);

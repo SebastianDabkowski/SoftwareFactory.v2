@@ -60,6 +60,7 @@ builder.Services.AddSingleton<ServerMetrics>();
 builder.Services.AddSingleton<ScopeApproval>();
 builder.Services.AddSingleton<WorkspaceCleanup>();
 builder.Services.AddSingleton(sp => new CommandQueue(cli, sp.GetRequiredService<FactoryStore>(), sp.GetRequiredService<ILogger<CommandQueue>>()));
+builder.Services.AddHostedService(sp => new InterruptedRunMonitor(sp.GetRequiredService<FactoryStore>(), sp.GetRequiredService<CommandQueue>(), cli is not null && Environment.GetEnvironmentVariable("FACTORY_AUTO_RECOVERY") != "0", sp.GetRequiredService<ILogger<InterruptedRunMonitor>>()));
 var app = builder.Build();
 app.UseExceptionHandler(config => config.Run(context => Results.Problem(statusCode: 500, title: "Błąd panelu. Sprawdź logi serwera.").ExecuteAsync(context)));
 app.Use(async (context, next) =>
@@ -118,6 +119,21 @@ api.MapGet("/projects/{name}", async (string name, FactoryView view, Cancellatio
     catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
 });
 
+api.MapGet("/projects/{name}/stage-admin", (string name, HttpContext context, FactoryStore store) =>
+{
+    if (PanelAuth.Current(context)?.Account.IsAdmin != true) return Error(403, "Wymagane jest konto administratora.");
+    if (!ValidId(name)) return Error(400, "Nieprawidłowa nazwa projektu.");
+    try
+    {
+        var state = store.Load(name);
+        if (state.Deployment.Plan?.ProbeBootstrap is null) return Error(404, "Projekt nie deklaruje automatycznego konta administratora.");
+        var credentials = new StageAdminCredentialStore(store).Read(name);
+        return credentials is null ? Error(404, "Dane zostaną wygenerowane przy uruchomieniu aplikacji.") : Results.Ok(credentials);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Security.Cryptography.CryptographicException)
+    { return Error(409, "Nie można odczytać danych konta testowego."); }
+});
+
 api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
 {
     if (RequireControls() is { } rejected) return rejected;
@@ -150,6 +166,35 @@ api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request
     catch (InvalidDataException) { return Error(409, "Nie można zapisać zgłoszenia. Sprawdź stan projektu i plik docs/feedback.md."); }
     catch (IOException e) { return Error(409, e.Message.StartsWith("Skrzynka", StringComparison.Ordinal) || e.Message.StartsWith("Zmieniono", StringComparison.Ordinal)
         ? e.Message : "Nie zapisano zgłoszenia. Sprawdź plik docs/feedback.md lub spróbuj ponownie."); }
+});
+
+api.MapPost("/projects/{name}/tickets/{ticket}/comments", async (string name, string ticket, HttpRequest request, FactoryStore store, CancellationToken ct) =>
+{
+    if (RequireControls() is { } rejected) return rejected;
+    if (!ValidId(name) || !ValidId(ticket)) return Error(400, "Nieprawidłowy identyfikator projektu lub zadania.");
+    if (request.ContentLength > 16 * 1024) return Error(413, "Komentarz jest zbyt długi.");
+    try
+    {
+        var body = await request.ReadFromJsonAsync<TicketCommentRequest>(ct);
+        var text = body?.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 3000) return Error(400, "Podaj komentarz do 3000 znaków.");
+        var state = store.Load(name);
+        var inbox = new FeedbackInbox(store);
+        var entries = inbox.Submissions(state);
+        var board = ProjectBoard.Build(state, entries, new Dictionary<string, UsageTotals>(), new Dictionary<string, UsageTotals>());
+        var card = board.Cards.SingleOrDefault(item => item.Id == ticket);
+        if (card is null) return Error(404, "Nie znaleziono zadania lub błędu.");
+        var original = board.Submissions.FirstOrDefault(item => card.SubmissionIds.Contains(item.Id));
+        var question = original?.Outcome == FeedbackOutcome.NeedsClarification ? original.Reason : null;
+        var context = $"{card.Title}\n{card.Description ?? original?.Description}\nPytanie agenta: {question}";
+        if (context.Length > 6000) context = context[..6000];
+        var item = inbox.Submit(name, card.Kind, card.Title.Length > 140 ? card.Title[..140] : card.Title, text, null, null, card.Id, context);
+        return Results.Json(new { item.Id }, statusCode: StatusCodes.Status201Created);
+    }
+    catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane komentarza."); }
+    catch (ArgumentException e) { return Error(400, e.Message); }
+    catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+    { return Error(409, "Nie udało się zapisać komentarza. Spróbuj ponownie."); }
 });
 
 api.MapGet("/projects/{name}/workspaces/cleanup", (string name, WorkspaceCleanup cleanup, CommandQueue queue, CancellationToken ct) =>
@@ -228,8 +273,8 @@ api.MapPost("/projects/{name}/actions", async (string name, HttpRequest request,
     ActionRequest? body;
     try { body = await request.ReadFromJsonAsync<ActionRequest>(ct); }
     catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
-    if (body?.Action is not ("start" or "retry" or "launch" or "stop" or "quality")) return Error(400, "Nieznana operacja.");
-    if (body.Action != "stop" && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu i użycie modeli.");
+    if (body?.Action is not ("start" or "retry" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality")) return Error(400, "Nieznana operacja.");
+    if (body.Action is not ("stop" or "stage-stop") && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu i użycie modeli.");
     if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) return Error(404, "Nie znaleziono projektu.");
     return Accepted(queue.Submit(name, body.Action));
 });
@@ -296,4 +341,5 @@ internal sealed record ScopeRequest(string? RequestId, bool ConfirmScope);
 internal sealed record CreateRequest(string? Name, string? Goal, bool StartAfterCreate, bool ConfirmExecution);
 internal sealed record ActionRequest(string? Action, bool ConfirmExecution);
 internal sealed record FeedbackRequest(string? Kind, string? Title, string? Description, ScreenshotRequest? Screenshot, bool ConfirmImageSharing);
+internal sealed record TicketCommentRequest(string? Text);
 internal sealed record ScreenshotRequest(string? MimeType, string? Data);

@@ -11,6 +11,72 @@ public sealed class DeploymentHandoffTests
         new FactoryOptions { MaxSprints = sprints }, f.Agents, f.Commands);
 
     [Fact]
+    public async Task DirectProbeGetsIsolatedBootstrapWithoutLeakingThePassword()
+    {
+        using var f = new Fixture();
+        var passwords = new List<string>();
+        f.Agents.OnRun = request =>
+        {
+            var result = f.Agents.Default(request);
+            if (request.Role == AgentRole.Deployer)
+                result.Deployment!.ProbeBootstrap = new("Crm__BootstrapAdminLogin", "Crm__BootstrapAdminPassword", "Crm__DataDirectory");
+            return Task.FromResult(result);
+        };
+        f.Commands.OnRunWithEnvironment = (command, env) =>
+        {
+            if (!ServiceLaunchProbeTests.IsServiceProbe(command)) return new(0, "pass");
+            Assert.NotNull(env);
+            Assert.Equal("factory-probe-admin", env["Crm__BootstrapAdminLogin"]);
+            Assert.Equal(env["FACTORY_DATA_DIR"], env["Crm__DataDirectory"]);
+            Assert.True(Directory.Exists(env["FACTORY_DATA_DIR"]));
+            passwords.Add(env["Crm__BootstrapAdminPassword"]);
+            return new(0, "probe output " + passwords[^1]);
+        };
+        var result = await Factory(f).StartAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(2, passwords.Count);
+        Assert.NotEqual(passwords[0], passwords[1]);
+        var journal = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Contains("[REDACTED]", journal);
+        Assert.All(passwords, password => Assert.DoesNotContain(password, journal));
+    }
+
+    [Fact]
+    public void ProbeBootstrapRejectsProcessWideEnvironmentVariables()
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.ProbeBootstrap = new("PATH", "Crm__Password");
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+    }
+
+    [Fact]
+    public void ProbeBootstrapAcceptsFactoryDataDirectoryOnlyAsDataDirectory()
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.ProbeBootstrap = new("Crm__BootstrapAdminLogin", "Crm__BootstrapAdminPassword", "FACTORY_DATA_DIR");
+        DeploymentValidator.Validate(plan);
+        plan.ProbeBootstrap = new("FACTORY_DATA_DIR", "Crm__BootstrapAdminPassword");
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+        plan.ProbeBootstrap = new("Crm__BootstrapAdminLogin", "Crm__BootstrapAdminPassword", "PATH");
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+    }
+
+    [Fact]
+    public async Task RepeatedDirectProbeExceptionStopsAutomaticRetriesAndRetainsOneBug()
+    {
+        using var f = new Fixture();
+        f.Commands.OnRun = (command, _) => ServiceLaunchProbeTests.IsServiceProbe(command)
+            ? new(1, "FACTORY_DIRECT_SERVICES_PROBE\nUnhandled exception. Crm.BootstrapException: Missing bootstrap credentials\n")
+            : new(0, "pass");
+        var result = await Factory(f, sprints: 5).StartAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
+        Assert.Equal(2, result.Deployment.Attempts);
+        Assert.Contains("Powtarzający się błąd", result.Error);
+        Assert.Equal(2, Assert.Single(result.Bugs).Occurrences);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "deployment-recovery");
+    }
+
+    [Fact]
     public async Task ExplicitHandoffRunsHostWrapperProbesBeforeReviewerAndAgainAfterIntegration()
     {
         using var f = new Fixture();
@@ -106,8 +172,16 @@ public sealed class DeploymentHandoffTests
         bool blocked = true;
         f.Agents.OnRun = request =>
         {
+            if (request.Role == AgentRole.Architect && request.TaskId == "deployment-recovery")
+            {
+                Assert.Contains("Deployer blocked", request.Prompt);
+                return Task.FromResult(new AgentResult { Summary = "Use isolated startup configuration and verify readiness." });
+            }
             if (request.Role == AgentRole.Deployer && !blocked)
+            {
                 Assert.Equal("retained candidate", File.ReadAllText(FactoryStore.SafePath(request.WorkingDirectory, "scripts/retain-marker.txt")));
+                Assert.Contains("Use isolated startup configuration and verify readiness.", request.Prompt);
+            }
             var result = f.Agents.Default(request);
             if (request.Role == AgentRole.Deployer && blocked)
             {
@@ -137,6 +211,8 @@ public sealed class DeploymentHandoffTests
         blocked = false;
         var recovered = await factory.StartAsync("proj1", true, retryFailed: true);
         Assert.Equal(ProjectStatus.Completed, recovered.Status);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "deployment-recovery");
+        Assert.Contains("deployment.architect.decision", File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")));
         Assert.Equal("retained candidate", File.ReadAllText(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "scripts/retain-marker.txt")));
     }
 

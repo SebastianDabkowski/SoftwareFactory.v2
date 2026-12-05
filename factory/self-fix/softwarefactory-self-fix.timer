@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Software Factory sprint errors once a minute
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+Unit=softwarefactory-self-fix.service
+
+[Install]
+WantedBy=timers.target

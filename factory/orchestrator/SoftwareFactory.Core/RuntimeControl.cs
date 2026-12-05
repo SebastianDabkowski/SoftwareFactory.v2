@@ -48,7 +48,7 @@ public static class RuntimeControl
             if (state.Status != ProjectStatus.Completed || state.Deployment.Status != WorkStatus.Done || state.Deployment.Plan is null)
                 throw new InvalidOperationException("Application is not prepared. Run start first.");
             DeploymentValidator.Validate(state.Deployment.Plan);
-            startupSeconds = state.Deployment.Plan.Services.Sum(s => s.StartupTimeoutSeconds) + 30
+            startupSeconds = state.Deployment.Plan.Services.Sum(s => s.StartupTimeoutSeconds) + 80
                 + (state.Deployment.Plan.Postgres is null ? 0 : DockerPostgresLease.StartupBudgetSeconds);
         }
         var session = Guid.NewGuid().ToString("N");

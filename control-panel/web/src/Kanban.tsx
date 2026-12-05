@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BoardCard, BoardColumn, Submission } from './api';
+import { postJson, type BoardCard, type BoardColumn, type Submission } from './api';
 import { UsageBreakdown, UsageSummary } from './UsagePanel';
 
 const columns: { id: BoardColumn; title: string }[] = [
@@ -18,8 +18,8 @@ function duration(start: string | null | undefined, end: string | null | undefin
   return [hours, minutes, seconds].map(value => String(value).padStart(2, '0')).join(':');
 }
 
-export function Kanban({ project, cards, submissions, feedbackError }: {
-  project: string; cards: BoardCard[]; submissions: Submission[]; feedbackError: string | null;
+export function Kanban({ project, cards, submissions, feedbackError, canComment, onCommentSaved }: {
+  project: string; cards: BoardCard[]; submissions: Submission[]; feedbackError: string | null; canComment: boolean; onCommentSaved: () => void;
 }) {
   const [selected, setSelected] = useState<BoardCard>();
   const [now, setNow] = useState(() => Date.now());
@@ -42,7 +42,7 @@ export function Kanban({ project, cards, submissions, feedbackError }: {
         return <section key={column.id} className="kanban-column" aria-labelledby={`kanban-${column.id}`}>
           <div className="kanban-column-head"><h3 id={`kanban-${column.id}`}>{column.title}</h3><span className="count" aria-label={`${items.length} kart`}>{items.length}</span></div>
           {items.length ? <ul className="kanban-list" tabIndex={0} aria-label={`Karty: ${column.title}`}>
-            {items.map(card => <li key={`${card.kind}:${card.id}`} className={`kanban-card ${card.kind}`}>
+            {items.map(card => <li key={`${card.kind}:${card.id}`} className={`kanban-card ${card.kind}${card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply) ? ' needs-answer' : ''}`}>
               <div className="kanban-card-meta"><span className="mono">{card.number}</span><span className="kanban-kind">{card.kind === 'bug' ? 'Błąd' : 'Zadanie'}</span></div>
               <h4>{card.title || card.number}</h4>
               <p className="kanban-card-sprint">Sprint: {card.sprintId ?? '—'}</p>
@@ -51,6 +51,7 @@ export function Kanban({ project, cards, submissions, feedbackError }: {
                 Czas sesji: {duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</p>
               {card.usage && <p className="kanban-card-usage">{card.kind === 'bug' && <span>Przypisane do błędu · </span>}<UsageSummary usage={card.usage} /></p>}
               {!!card.comments?.length && <p className="kanban-card-sprint">Komentarze: {card.comments.length}</p>}
+              {(card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply)) && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true">●</span> Wymaga odpowiedzi</p>}
               {card.note && <p className="kanban-card-note">{card.note}</p>}
               <div className="kanban-card-foot"><span>Autor: <strong>{card.author}</strong></span>
                 <button type="button" className="text-button" aria-label={`Więcej o ${card.number}`} onClick={() => setSelected(card)}>Więcej</button></div>
@@ -61,12 +62,26 @@ export function Kanban({ project, cards, submissions, feedbackError }: {
     </div></div>
     {active && <CardDialog project={project} card={active} reports={active.submissionIds.flatMap(id => {
       const item = byId.get(id); return item ? [item] : [];
-    })} now={now} close={() => setSelected(undefined)} />}
+    })} now={now} canComment={canComment} onCommentSaved={onCommentSaved} close={() => setSelected(undefined)} />}
   </section>;
 }
 
-function CardDialog({ project, card, reports, now, close }: { project: string; card: BoardCard; reports: Submission[]; now: number; close: () => void }) {
+function CardDialog({ project, card, reports, now, close, canComment, onCommentSaved }: { project: string; card: BoardCard; reports: Submission[]; now: number; close: () => void; canComment: boolean; onCommentSaved: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const [message, setMessage] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const questions = reports.filter(item => item.outcome === 'needsClarification' && item.reason);
+  const awaitingReply = card.needsReply || questions.some(item => item.awaitingReply);
+  async function sendComment(event: React.FormEvent) {
+    event.preventDefault(); setSaving(true); setError(''); setSaved(false);
+    try {
+      await postJson(`/projects/${encodeURIComponent(project)}/tickets/${encodeURIComponent(card.id)}/comments`, { text: message });
+      setMessage(''); setSaved(true); onCommentSaved();
+    } catch (problem) { setError(problem instanceof Error ? problem.message : 'Nie udało się zapisać komentarza.'); }
+    finally { setSaving(false); }
+  }
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
   return <dialog ref={ref} className="kanban-dialog" aria-labelledby="kanban-card-title" onCancel={event => { event.preventDefault(); close(); }}>
     <div className="dialog-head"><div><p className="eyebrow">{card.number} · {card.kind === 'bug' ? 'BŁĄD' : 'ZADANIE'}</p>
@@ -74,8 +89,12 @@ function CardDialog({ project, card, reports, now, close }: { project: string; c
       <button type="button" className="icon-button" aria-label="Zamknij szczegóły" onClick={close}>×</button></div>
     <dl className="kanban-card-fields"><div><dt>Etap</dt><dd>{columns.find(column => column.id === card.column)?.title}</dd></div>
       <div><dt>Sprint</dt><dd>{card.sprintId ?? 'Nie przypisano'}</dd></div><div><dt>Autor</dt><dd>{card.author}</dd></div></dl>
+    {awaitingReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true">●</span> Wymaga odpowiedzi</p>}
     {card.note && <p className="muted">{card.note}</p>}
-    <section><h3>Czas {card.kind === 'bug' ? 'błędu' : 'zadania'}</h3>
+    <div className="ticket-overview"><dl className="kanban-card-fields"><div><dt>Łączny czas</dt><dd>{duration(card.startTask, card.endTask, now)}</dd></div>
+      <div><dt>Ostatnia sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div></dl>
+      <div><strong>Zużycie tokenów i koszt</strong>{card.usage ? <UsageSummary usage={card.usage} /> : <p className="muted">Brak danych</p>}</div></div>
+    <details><summary>Szczegóły czasu</summary>
       {card.startTask ? <><p>Łączny czas: <strong>{duration(card.startTask, card.endTask, now)}</strong><br />
         Ostatnia sesja: <strong>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</strong></p>
         <p className="muted">Pierwsze rozpoczęcie: {preciseDate(card.startTask)}<br />
@@ -83,24 +102,30 @@ function CardDialog({ project, card, reports, now, close }: { project: string; c
           Koniec sesji: {card.sessionEnd ? preciseDate(card.sessionEnd) : '—'}<br />
           Zatrzymanie lub zakończenie: {card.endTask ? preciseDate(card.endTask) : '—'}</p></>
         : <p className="muted">Brak zapisanej daty rozpoczęcia.</p>}
-    </section>
-    {card.description && <section><h3>Opis</h3><p className="prose">{card.description}</p></section>}
-    {card.acceptanceCriteria.length > 0 && <section><h3>Kryteria akceptacji</h3><ul>{card.acceptanceCriteria.map((item, i) => <li key={i}>{item}</li>)}</ul></section>}
-    {card.dependencies.length > 0 && <section><h3>Zależności</h3><p>{card.dependencies.join(', ')}</p></section>}
-    {card.relatedIds.length > 0 && <section><h3>Powiązane pozycje</h3><p>{card.relatedIds.join(', ')}</p></section>}
+    </details>
+    {card.description && <details open><summary>Opis</summary><p className="prose">{card.description}</p></details>}
+    {card.acceptanceCriteria.length > 0 && <details open><summary>Kryteria akceptacji</summary><ul>{card.acceptanceCriteria.map((item, i) => <li key={i}>{item}</li>)}</ul></details>}
+    {card.dependencies.length > 0 && <details><summary>Zależności</summary><p>{card.dependencies.join(', ')}</p></details>}
+    {card.relatedIds.length > 0 && <details><summary>Powiązane pozycje</summary><p>{card.relatedIds.join(', ')}</p></details>}
     {card.error && <section><h3>Ostatni zapisany błąd</h3><pre className="diagnostic-output">{card.error}</pre></section>}
-    <section aria-label="Komentarze agentów"><h3>Komentarze agentów {card.comments?.length ? `(${card.comments.length})` : ''}</h3>
+    <details open={awaitingReply || undefined} aria-label="Komentarze"><summary>Komentarze ({(card.comments?.length ?? 0) + questions.length})</summary>
+      {questions.map(question => <div key={question.id} className="ticket-question"><strong>Architekt · pytanie</strong><p className="prose">{question.reason}</p></div>)}
       {card.comments?.length ? <ol className="ticket-comments">{card.comments.map(comment => <li key={comment.id}>
         <div className="ticket-comment-head"><strong>{comment.author === 'Qa' ? 'QA' : comment.author === 'FrontendDeveloper' ? 'Frontend Developer' : comment.author}</strong>
-          <span className={`ticket-comment-status ${comment.kind}`}>{comment.kind === 'approved' ? 'Zaakceptowane' : comment.kind === 'changesRequested' ? 'Do poprawy' : comment.kind === 'blocked' ? 'Zablokowane' : 'Informacja'}</span></div>
+          <span className={`ticket-comment-status ${comment.kind}`}>{comment.kind === 'approved' ? 'Zaakceptowane' : comment.kind === 'changesRequested' ? 'Do poprawy' : comment.kind === 'blocked' ? 'Zablokowane' : comment.kind === 'question' ? 'Pytanie' : 'Informacja'}</span></div>
         <p className="muted">{comment.at ? preciseDate(comment.at) : 'Wcześniejszy feedback · brak daty'}{comment.attempt ? ` · Próba ${comment.attempt}` : ''}</p>
         <p className="prose">{comment.body}</p>
       </li>)}</ol> : <p className="muted">Brak komentarzy agentów.</p>}
-    </section>
-    <section><h3>Zużycie tokenów i koszt {card.kind === 'bug' ? 'błędu' : 'zadania'}</h3>
+      {canComment && <form className="ticket-comment-form" onSubmit={sendComment}><label htmlFor="ticket-comment">Dodaj komentarz lub odpowiedź</label>
+        <textarea id="ticket-comment" value={message} onChange={event => setMessage(event.target.value)} maxLength={3000} required rows={5} />
+        <p className="muted">Komentarz zostanie przekazany agentom przy kolejnym sprincie.</p>
+        {error && <p role="alert">{error}</p>}{saved && <p role="status">Komentarz zapisany.</p>}
+        <button className="button primary" type="submit" disabled={saving || !message.trim()}>{saving ? 'Zapisywanie…' : 'Dodaj komentarz'}</button></form>}
+    </details>
+    <details><summary>Szczegóły zużycia tokenów i kosztu</summary>
       {card.kind === 'bug' && <p className="muted">Uwzględniono zapisy Pi z pracy, w której ten błąd był jedynym aktywnym błędem zadania. Wspólne i wcześniejsze koszty mogą nie być ujęte.</p>}
       {card.usage ? <UsageBreakdown usage={card.usage} /> : <p className="muted">Brak zapisanych danych przypisanych do {card.kind === 'bug' ? 'tego błędu' : 'tego zadania'}.</p>}
-    </section>
+    </details>
     {card.codeQuality && <section><h3>Jakość kodu</h3>
       <p>Pomiar: {date(card.codeQuality.at)} · Roslyn: {card.codeQuality.cSharpStatus ?? 'brak statusu'} · Przekroczenia progów: {card.codeQuality.findings} · Błędy kompilatora: {card.codeQuality.compilerErrors}</p>
       {card.codeQuality.highlights.length > 0 && <ul>{card.codeQuality.highlights.map((entry, i) => <li key={i}>{entry}</li>)}</ul>}

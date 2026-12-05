@@ -38,10 +38,10 @@ async function freePort() {
   return port;
 }
 
-async function openPanel(controls = true) {
+async function openPanel(controls = true, cliOverride = cliDll, autoRecovery = false) {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
-  const env = { ...process.env, FACTORY_ROOT: root, FACTORY_CLI_DLL: cliDll, FACTORY_PANEL_PORT: String(port) };
+  const env = { ...process.env, FACTORY_ROOT: root, FACTORY_CLI_DLL: cliOverride, FACTORY_PANEL_PORT: String(port), FACTORY_AUTO_RECOVERY: autoRecovery ? '1' : '0' };
   delete env.FACTORY_CONTROL_TOKEN;
   delete env.SNYK_TOKEN; // Test credential isolation; do not inherit a real operator's token.
   if (!controls) delete env.FACTORY_CLI_DLL;
@@ -239,7 +239,7 @@ after(async () => {
 });
 
 test('projects and reports require login, invites are single-use, admin can revoke access, and password change revokes sessions', async () => {
-  for (const path of ['/overview', '/projects/sample-app', '/projects/sample-app/code-quality', '/projects/sample-app/tasks/task-050/code-quality', '/admin/accounts', '/settings/snyk', '/admin/agent-models']) {
+  for (const path of ['/overview', '/projects/sample-app', '/projects/sample-app/stage-admin', '/projects/sample-app/code-quality', '/projects/sample-app/tasks/task-050/code-quality', '/admin/accounts', '/settings/snyk', '/admin/agent-models', '/admin/public-origin']) {
     assert.equal((await rawFetch(api + '/api' + path, { headers: { 'X-Factory-Token': 'discarded-legacy-token' } })).status, 401);
   }
   assert.deepEqual(await (await rawFetch(api + '/api/auth/session')).json(), { account: null });
@@ -261,10 +261,13 @@ test('projects and reports require login, invites are single-use, admin can revo
   assert.deepEqual((await race[index].json()).account, { username, isAdmin: false, enabled: true });
   const readAs = (path, session = cookie) => rawFetch(api + '/api' + path, { headers: { Cookie: session } });
   assert.equal((await readAs('/projects/sample-app/code-quality')).status, 200);
+  assert.equal((await readAs('/projects/sample-app/stage-admin')).status, 403);
   assert.equal((await readAs('/admin/accounts')).status, 403);
   assert.equal((await post('/admin/invite', {}, cookie)).status, 403);
   assert.equal((await post('/settings/snyk', { token: 'not-saved' }, cookie)).status, 403);
   assert.equal((await readAs('/admin/agent-models')).status, 403);
+  assert.equal((await readAs('/admin/public-origin')).status, 403);
+  assert.equal((await post('/admin/public-origin', {}, cookie)).status, 403);
   assert.equal((await post('/admin/agent-models/defaults', {}, cookie)).status, 403);
   assert.equal((await post('/projects/sample-app/actions', { action: 'quality', confirmExecution: false }, cookie)).status, 400); // reached normal command validation
   const state = await readFile(join(root, '.secrets', 'panel-accounts.json'), 'utf8');
@@ -594,6 +597,50 @@ test('agent model settings update factory defaults and role overrides without lo
     assert.deepEqual(frontend.profile, { provider: defaults.provider, model: defaults.model, reasoning: defaults.thinking, roleOverride: false });
     assert.equal(frontend.lastRun.model, 'previous-react-model');
   } finally { await writeFile(path, original); }
+});
+
+test('admin manages the Self Fix model and GitHub publishing independently', async () => {
+  const route = '/admin/agent-models';
+  const file = join(root, 'factory.json');
+  const original = await readFile(file, 'utf8');
+  try {
+    const before = await (await fetch(api + '/api' + route)).json();
+    assert.equal(before.selfFixGitHubSync, false);
+    assert.ok(before.roles.some(role => role.id === 'selffix'));
+    const profile = { provider: 'fix-provider', model: 'fix-model', thinking: 'high' };
+    const model = await post(`${route}/selffix`, { revision: before.revision, ...profile });
+    assert.equal(model.status, 200);
+    const saved = await model.json();
+    assert.equal((await post(`${route}/self-fix-github`, { revision: before.revision, enabled: true })).status, 409);
+    assert.equal((await post(`${route}/self-fix-github`, { revision: saved.revision, enabled: true }, '')).status, 401);
+    const sync = await post(`${route}/self-fix-github`, { revision: saved.revision, enabled: true });
+    assert.equal(sync.status, 200);
+    const updated = await sync.json();
+    assert.equal(updated.selfFixGitHubSync, true);
+    assert.deepEqual(updated.roles.find(role => role.id === 'selffix').overrides, profile);
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(stored.selfFixGitHubSync, true);
+    assert.deepEqual(stored.agentProfiles.selfFix, profile);
+  } finally { await writeFile(file, original); }
+});
+
+test('admin configures a validated public origin without overwriting other settings', async () => {
+  const route = '/admin/public-origin';
+  const initial = await (await fetch(api + '/api' + route)).json();
+  assert.equal(initial.origin, null);
+  assert.equal((await post(route, { revision: initial.revision, origin: 'https://factory.example.com/app/' })).status, 400);
+  assert.equal((await post(route, { revision: initial.revision, origin: 'http://example.com' })).status, 400);
+  const saved = await post(route, { revision: initial.revision, origin: 'https://factory.example.com/' });
+  assert.equal(saved.status, 200);
+  const result = await saved.json();
+  assert.equal(result.origin, 'https://factory.example.com');
+  assert.equal(result.source, 'settings');
+  assert.equal((await post(route, { revision: initial.revision, origin: 'https://other.example.com' })).status, 409);
+  const config = JSON.parse(await readFile(join(root, 'factory.json'), 'utf8'));
+  assert.equal(config.publicAppOrigin, 'https://factory.example.com');
+  assert.ok(config.nodeExecutable);
+  const detail = await (await fetch(api + '/api/projects/sample-app')).json();
+  assert.equal(detail.publicAppOrigin, 'https://factory.example.com');
 });
 
 test('Snyk settings requires admin authorization, never echoes the token, and supports replacement/removal', async () => {
@@ -962,6 +1009,45 @@ test('overview shows CPU, RAM and disk on desktop and mobile', { skip: process.e
   } finally { await browser.close(); }
 });
 
+test('interrupted sprint waits 30 seconds, preserves workspace and schedules one retry', async () => {
+  const stub = join(root, 'stub-cli');
+  await mkdir(stub, { recursive: true });
+  await writeFile(join(stub, 'stub.csproj'), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>SoftwareFactory.Cli</AssemblyName></PropertyGroup></Project>');
+  await writeFile(join(stub, 'Program.cs'), 'System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("FACTORY_TEST_RETRY_MARKER")!, string.Join(" ", args));');
+  execFileSync('dotnet', ['build', join(stub, 'stub.csproj'), '-o', join(stub, 'out'), '--nologo'], { stdio: 'pipe', env: { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1' } });
+  const name = 'interrupted-monitor';
+  const project = join(root, 'projects', name);
+  const history = join(project, '.factory', 'history');
+  const attempt = 'attempt-01-1234567890abcdef1234567890abcdef';
+  const workspace = join(root, 'workspaces', name, 'task-101', attempt);
+  await mkdir(history, { recursive: true });
+  await mkdir(join(workspace, 'src', 'task-101'), { recursive: true });
+  await writeFile(join(workspace, 'src', 'task-101', 'work.txt'), 'unfinished work');
+  await writeFile(workspace + '.baseline.json', '{}');
+  const start = new Date(Date.now() - 120000).toISOString();
+  const activity = new Date(Date.now() - 60000).toISOString();
+  await writeFile(join(project, '.factory', 'state.json'), JSON.stringify({
+    name, goal: 'test', status: 'running', activeSprintId: 'sprint-0001',
+    plan: { architecture: 'test', tasks: [{ id: 'task-101', status: 'running', attempts: 1, ownedPaths: ['src/task-101'], startTask: start, sessionStart: start }] },
+    sprints: [{ id: 'sprint-0001', number: 1, status: 'running', taskIds: ['task-101'] }],
+  }));
+  await writeFile(join(history, 'events.jsonl'), JSON.stringify({ at: activity, kind: 'pi.event', taskId: 'task-101', sprintId: 'sprint-0001', data: {} }) + '\n');
+  const marker = join(stub, 'invoked.txt');
+  process.env.FACTORY_TEST_RETRY_MARKER = marker;
+  try {
+    await openPanel(true, join(stub, 'out', 'SoftwareFactory.Cli.dll'), true);
+    await delay(25000);
+    assert.equal(await readFile(marker, 'utf8').then(() => true, () => false), false);
+    await until(() => readFile(marker, 'utf8'), text => text.includes('--retry-failed') && text.includes(name), 20000);
+    const saved = JSON.parse(await readFile(join(project, '.factory', 'state.json'), 'utf8'));
+    assert.equal(saved.sprints[0].status, 'interrupted');
+    assert.equal(saved.plan.tasks[0].status, 'failed');
+    assert.equal(Date.parse(saved.plan.tasks[0].sessionEnd), Date.parse(activity));
+    assert.equal(saved.plan.tasks[0].reworkWorkspace, attempt);
+    assert.equal(saved.autoResumePending, false);
+  } finally { delete process.env.FACTORY_TEST_RETRY_MARKER; }
+});
+
 test('retry status changes to running when the sprint starts and returns after failure', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
@@ -1277,7 +1363,8 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const taskDialog = page.getByRole('dialog', { name: 'Eksport danych' });
       await taskDialog.getByText('Formularz eksportu', { exact: true }).waitFor();
       await taskDialog.getByRole('heading', { name: 'Jakość kodu', exact: true }).waitFor();
-      await taskDialog.getByRole('heading', { name: 'Zużycie tokenów i koszt zadania' }).waitFor();
+      await taskDialog.getByText('Zużycie tokenów i koszt', { exact: true }).waitFor();
+      await taskDialog.getByText('Szczegóły zużycia tokenów i kosztu', { exact: true }).click();
       await taskDialog.locator('.usage-totals').getByText(/0,025\s+USD/).waitFor();
       await taskDialog.locator('.usage-details').getByText('Wejście', { exact: true }).waitFor();
       assert.match(await taskDialog.getByRole('link', { name: 'Otwórz raport jakości zadania' }).getAttribute('href'), /task-050\/code-quality$/);
@@ -1392,6 +1479,65 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.deepEqual(errors, []);
       await page.close();
     }
+  } finally { await browser.close(); }
+});
+
+test('comments are saved on the ticket and included in feedback', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage();
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    await page.getByRole('button', { name: 'Więcej o task-050' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Eksport danych' });
+    await dialog.getByText('Komentarze (0)', { exact: true }).click();
+    await dialog.getByLabel('Dodaj komentarz lub odpowiedź').fill('Proszę sprawdzić eksport ponownie.');
+    await dialog.getByRole('button', { name: 'Dodaj komentarz' }).click();
+    await dialog.getByRole('status').filter({ hasText: 'Komentarz zapisany' }).waitFor();
+    await until(async () => (await (await fetch(api + '/api/projects/sample-app')).json()).board.cards
+      .find(card => card.id === 'task-050')?.comments, comments => comments?.some(comment => comment.body === 'Proszę sprawdzić eksport ponownie.'));
+    const feedback = await readFile(join(root, 'projects/sample-app/docs/feedback.md'), 'utf8');
+    const stored = JSON.parse(feedback.split('\n').find(line => line.startsWith('- [Panel] ')).slice(10));
+    assert.equal(stored.replyTo, 'task-050');
+    assert.equal(stored.description, 'Proszę sprawdzić eksport ponownie.');
+    await page.reload();
+    await page.getByRole('button', { name: 'Więcej o task-050' }).click();
+    await page.getByRole('dialog', { name: 'Eksport danych' }).getByText('Komentarze (1)', { exact: true }).click();
+    await page.getByRole('dialog', { name: 'Eksport danych' }).getByText('Proszę sprawdzić eksport ponownie.').waitFor();
+  } finally { await browser.close(); }
+});
+
+test('clarification is shown and an answer remains linked', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const submitted = await post('/projects/sample-app/feedback', { kind: 'task', title: 'Wybór integracji', description: 'Potrzebna integracja' });
+  assert.equal(submitted.status, 201);
+  const submission = await submitted.json();
+  const statePath = join(root, 'projects/sample-app/.factory/state.json');
+  const state = JSON.parse(await readFile(statePath, 'utf8'));
+  state.feedback = { consumedPrefix: '', receipts: [{ id: 'feedback-0001', notes: [{ id: 'note-001', text: 'Potrzebna integracja', submission }],
+    decisions: [{ noteId: 'note-001', outcome: 'needsClarification', reason: 'Który wariant wybrać?', taskIds: [] }] }] };
+  await writeFile(statePath, JSON.stringify(state));
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage();
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    const card = page.locator('.kanban-card').filter({ hasText: 'Wybór integracji' });
+    await card.getByText('Wymaga odpowiedzi').waitFor();
+    await card.getByRole('button', { name: /Więcej/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Wybór integracji' });
+    await dialog.getByText('Który wariant wybrać?').first().waitFor();
+    await dialog.getByLabel('Dodaj komentarz lub odpowiedź').fill('Wybieram wariant HTTPS.');
+    await dialog.getByRole('button', { name: 'Dodaj komentarz' }).click();
+    await until(async () => (await (await fetch(api + '/api/projects/sample-app')).json()).submissions
+      .find(item => item.id === submission.id), entry => entry && entry.awaitingReply === false);
+    await page.reload();
+    const updated = page.locator('.kanban-card').filter({ hasText: 'Wybór integracji' });
+    await updated.getByText('Odpowiedź oczekuje na analizę').waitFor();
+    assert.equal(await updated.getByText('Wymaga odpowiedzi').count(), 0);
+    await updated.getByRole('button', { name: /Więcej/ }).click();
+    const after = page.getByRole('dialog', { name: 'Wybór integracji' });
+    await after.getByText(/Komentarze \(2\)/).click();
+    await after.getByText('Wybieram wariant HTTPS.').waitFor();
   } finally { await browser.close(); }
 });
 

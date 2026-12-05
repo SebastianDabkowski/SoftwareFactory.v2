@@ -2,7 +2,11 @@ using System.Text.Json;
 
 namespace SoftwareFactory.Core;
 
-public sealed record PanelSubmission(string Id, string Kind, string Title, string Description, DateTimeOffset CreatedAt, string? ImageMimeType);
+public sealed record PanelSubmission(string Id, string Kind, string Title, string Description, DateTimeOffset CreatedAt, string? ImageMimeType)
+{
+    public string? ReplyTo { get; init; }
+    public string? ReplyContext { get; init; }
+}
 public sealed record FeedbackImageReference(string SubmissionId, string Path, string MimeType);
 
 /// <summary>Panel entries are ordinary feedback notes. Image bytes live only in private project data.</summary>
@@ -37,7 +41,9 @@ public static class PanelFeedback
         catch (JsonException) { return null; }
     }
 
-    internal static string Text(PanelSubmission item) => $"{(item.Kind == "bug" ? "Błąd" : "Nowe zadanie")} [zgłoszenie {item.Id}]: {item.Title}\n{item.Description}"
+    internal static string Text(PanelSubmission item) => (item.ReplyTo is null
+        ? $"{(item.Kind == "bug" ? "Błąd" : "Nowe zadanie")} [zgłoszenie {item.Id}]: {item.Title}\n{item.Description}"
+        : $"Komentarz właściciela do {item.ReplyTo}: {item.Title}\nKontekst: {item.ReplyContext}\nOdpowiedź: {item.Description}")
         + (item.ImageMimeType is null ? "" : "\nZgłoszenie zawiera zrzut ekranu.");
 
     internal static string ImagePath(FactoryStore store, string project, string id, string mimeType)

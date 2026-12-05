@@ -5,21 +5,14 @@ public sealed partial class FactoryOrchestrator
     private async Task<ProjectState> RunSprintsAsync(string project, bool retryInterrupted, EventJournal journal, CancellationToken ct)
     {
         var state = store.Load(project);
-        foreach (var task in state.Plan!.Tasks.Where(t => t.Status == WorkStatus.Running))
+        if (state.Plan!.Tasks.Any(t => t.Status == WorkStatus.Running) || state.Sprints.Any(s => s.Status == SprintStatus.Running))
         {
-            task.Status = WorkStatus.Failed;
-            task.StopTiming(DateTimeOffset.UtcNow);
-            await new BugTracker(store, journal).TransitionAsync(state, task.Id, BugStatus.Open);
-            task.Execution.Phase = null;
-            task.FailureKind = FailureKind.Interrupted;
-            task.Error = "Interrupted execution; use --retry-failed after inspecting history.";
+            var safe = await InterruptedRunRecovery.MarkAsync(store, state, journal);
+            state.AutoResumePending = false; // This process owns any requested retry.
+            store.Save(state);
+            if (!retryInterrupted) throw new InvalidOperationException("An interrupted sprint requires explicit --retry-failed.");
+            if (!safe) return state; // Never replay an unsafe or conflicting workspace.
         }
-        var interruptedSprints = state.Sprints.Where(s => s.Status == SprintStatus.Running).ToList();
-        foreach (var interrupted in interruptedSprints)
-            SprintPlanner.Finish(state, interrupted, SprintStatus.Interrupted, "Previous process stopped before this sprint settled.");
-        store.Save(state);
-        if (interruptedSprints.Count > 0 && !retryInterrupted)
-            throw new InvalidOperationException("An interrupted sprint requires explicit --retry-failed; it will not be automatically replayed.");
         if (DeploymentRegressionRecovery.TryRoute(store, state) is { } recoveredRegression)
         {
             state.Error = recoveredRegression.Summary;
@@ -76,12 +69,21 @@ public sealed partial class FactoryOrchestrator
             var readyQa = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.DependsOn.All(done.Contains)
                     && HasQaDockerResumeCheckpoint(project, t))
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
+            var readyInterrupted = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.FailureKind == FailureKind.Interrupted
+                    && t.DependsOn.All(done.Contains)).Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var (proposal, feedbackId) = readyQa.Count > 0
                 ? (new SprintProposal
                 {
                     TaskIds = readyQa,
                     Goal = $"Wznowienie QA na zachowanych kandydatach po naprawie Dockera: {string.Join(", ", readyQa)}.",
                     DemoSteps = ["Powtórz zablokowane testy i zweryfikuj kryteria akceptacji zadań."]
+                }, null)
+                : readyInterrupted.Count > 0
+                ? (new SprintProposal
+                {
+                    TaskIds = readyInterrupted,
+                    Goal = $"Wznowienie przerwanej pracy: {string.Join(", ", readyInterrupted)}.",
+                    DemoSteps = ["Kontynuuj zachowane zmiany i ponów wymagane testy oraz ocenę."]
                 }, null)
                 : await RefineSprintAsync(state, journal, ct);
             var selected = proposal.TaskIds;
@@ -189,6 +191,13 @@ public sealed partial class FactoryOrchestrator
                 state.Error = ex.Message;
                 store.Save(state);
                 await journal.AppendAsync("sprint.needsrework", "sprint", "orchestrator", sprint);
+                if (phase == "deployment" && state.Bugs.Any(b => BugTracker.IsRepeatedDeploymentFailure(b, ex.Message)))
+                {
+                    state.Error = "Powtarzający się błąd wdrożenia nie został usunięty. Sprawdź istniejący błąd oraz decyzję architekta przed wznowieniem.";
+                    store.Save(state);
+                    await journal.AppendAsync("deployment.repeated_failure.stopped", "deployment", "orchestrator", new { error = ex.Message });
+                    return state;
+                }
             }
             catch (Exception ex)
             {

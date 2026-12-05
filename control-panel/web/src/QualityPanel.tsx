@@ -54,6 +54,11 @@ export function QualityPanel({ project, reference, overview, canRefresh, refresh
               <li key={i}><strong>{spot.complexity}</strong> · {spot.name}<br /><code>{spot.file}:{spot.line}</code></li>)}</ul></details>}
           </> : roslyn !== 'notApplicable' && <p className="muted">The saved report has no detailed metrics.</p>}
         </article>
+        <article className="quality-card"><h3>Snyk Code · kod źródłowy</h3>
+          <Status label={snykLabels[overview?.snykCode?.status ?? ''] ?? 'Brak wyników'} tone={overview?.snykCode?.status === 'clean' ? 'green' : ['findings', 'error', 'unavailable'].includes(overview?.snykCode?.status ?? '') ? 'amber' : 'gray'} />
+          {overview?.snykCode?.detail && <p>{overview.snykCode.detail}</p>}
+          {overview?.snykCode?.findings && <ul>{overview.snykCode.findings.slice(0, 5).map((item, i) => <li key={i}><strong>{item.severity} · {item.id}</strong>{item.file && <> · {item.file}{item.line && `:${item.line}`}</>}: {item.message}</li>)}</ul>}
+        </article>
         <article className="quality-card"><h3>Snyk · zależności</h3>
           <Status label={snykLabels[snyk] ?? 'Brak statusu'} tone={snyk === 'clean' ? 'green' : ['findings', 'error', 'unavailable'].includes(snyk) ? 'amber' : 'gray'} />
           {overview?.snykDetail && <p>{overview.snykDetail}</p>}

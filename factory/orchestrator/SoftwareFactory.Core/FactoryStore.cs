@@ -57,6 +57,15 @@ public sealed partial class FactoryStore(string root)
         catch (IOException ex) { throw new IOException($"Project '{name}' is locked by another factory process. If its application is running, use factory stop {name} before starting a correction sprint.", ex); }
     }
 
+    /// <summary>Separate exclusive lease for the stage supervisor; it does not protect project state writes.</summary>
+    public FileStream LockStageRuntime(string name)
+    {
+        var path = SafePath(ProjectPath(name), ".factory/stage-runtime.lock");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException ex) { throw new IOException($"The stage runtime for project '{name}' is already locked.", ex); }
+    }
+
     public const string GoalTemplate = """
         # Cel projektu
 

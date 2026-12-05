@@ -75,6 +75,9 @@ public sealed record SnykReport(string Status, int? ExitCode, string Detail, int
     };
 }
 
+public sealed record SnykCodeFinding(string Id, string Severity, string Message, string? File = null, int? Line = null);
+public sealed record SnykCodeReport(string Status, int? ExitCode, string Detail, int FindingCount = 0, IReadOnlyList<SnykCodeFinding>? Findings = null);
+
 public sealed class CodeQualityReport
 {
     public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
@@ -89,6 +92,7 @@ public sealed class CodeQualityReport
     public List<QualityFinding> Findings { get; } = [];
     public List<QualityVerification> Verification { get; } = [];
     public List<string> GateErrors { get; } = [];
+    public SnykCodeReport SnykCode { get; set; } = new("notRun", null, "Nie uruchomiono skanowania kodu.");
     public SnykReport Snyk { get; set; } = new("notRun", null, "Nie uruchomiono skanera.");
     public string? AgentSummary { get; set; }
     public int CompilerErrors => Diagnostics.Count(d => d.Severity == "error");

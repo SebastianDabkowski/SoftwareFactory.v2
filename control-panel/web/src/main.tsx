@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { approveScope, cleanWorkspaces, command, previewWorkspaceCleanup, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type Sprint } from './api';
+import { approveScope, cleanWorkspaces, command, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
 import { Kanban } from './Kanban';
 import { QualityPanel } from './QualityPanel';
 import { TestReportPanel } from './TestReportPanel';
@@ -27,7 +27,7 @@ const labels: Record<string, string> = {
   stopped: 'Zatrzymana', starting: 'Rozruch', failed: 'Niepowodzenie', pending: 'Oczekuje', done: 'Gotowe',
   needsRework: 'Do poprawy', interrupted: 'Przerwany', unconfirmed: 'Niepotwierdzona', succeeded: 'Zakończono',
 };
-const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', launch: 'Uruchom aplikację', stop: 'Zatrzymaj aplikację', quality: 'Odśwież analizę jakości' };
+const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Uruchom stage', 'stage-stop': 'Zatrzymaj stage', quality: 'Odśwież analizę jakości' };
 const date = (value: string | null) => value ? new Date(value).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 const time = (value: string) => new Date(value).toLocaleTimeString('pl-PL');
 const href = (name: string) => `#/projects/${encodeURIComponent(name)}`;
@@ -43,17 +43,13 @@ function ProcessBadge({ project, retrying = false }: { project: Project; retryin
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
   if (retrying && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
+  if (project.status === 'blocked' && project.latestSprint?.status === 'interrupted') return <Badge status="interrupted" text="Przerwany" />;
   return project.status === 'running' && project.lock !== 'held'
     ? <Badge status="unconfirmed" text="Niepotwierdzony" /> : <Badge status={project.status} />;
 }
 function RuntimeBadge({ project }: { project: Project }) {
   const status = runtimeStatus(project.runtime);
   return <Badge status={status} text={status === 'running' ? 'Działa' : undefined} />;
-}
-function SupervisorBadge({ project }: { project: Project }) {
-  if (project.runtime.supervisorAlive) return <Badge status="running" text="Działa" />;
-  if (runtimeStatus(project.runtime) === 'unconfirmed') return <Badge status="unconfirmed" text="Niepotwierdzony" />;
-  return <Badge status="stopped" text="Nie działa" />;
 }
 function Notice({ children }: { children: ReactNode }) { return <p className="notice" role="status">{children}</p>; }
 
@@ -86,10 +82,13 @@ function usePolling<T>(path: string | null) {
   return { value: snapshot.path === path ? snapshot.value : undefined, error: snapshot.path === path ? snapshot.error : undefined, refresh };
 }
 
+const selfFixHistoryPath = '#/self-fix/history';
+
 const nav = [
   { path: '#/', label: 'Przegląd', icon: 'overview' },
   { path: '#/projects', label: 'Projekty', icon: 'projects' },
   { path: '#/agents', label: 'Agenty', icon: 'agents' },
+  { path: selfFixHistoryPath, label: 'Historia Self Fix', icon: 'clock' },
   { path: '#/settings', label: 'Ustawienia', icon: 'settings' },
 ] as const;
 function useRoute() {
@@ -100,7 +99,7 @@ function useRoute() {
     return () => window.removeEventListener('hashchange', change);
   }, []);
   const match = /^#\/projects\/([a-z0-9_-]+)$/i.exec(hash);
-  return { page: hash === '#/settings' ? 'settings' : hash === '#/agents' ? 'agents' : hash === '#/projects' || match ? 'projects' : 'overview', name: match?.[1] };
+  return { page: hash === selfFixHistoryPath ? 'selfFixHistory' : hash === '#/settings' ? 'settings' : hash === '#/agents' ? 'agents' : hash === '#/projects' || match ? 'projects' : 'overview', name: match?.[1] };
 }
 
 function App({ account, logout }: { account: Account; logout: () => Promise<void> }) {
@@ -128,7 +127,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     if (observedJob) setSubmittedJob(undefined);
   }, [observedJob]);
   const active = data?.agents.reduce((sum, role) => sum + role.invocations.length, 0) ?? 0;
-  const stage = name ? 'Szczegóły projektu' : page === 'settings' ? 'Ustawienia' : page === 'agents' ? 'Agenty' : page === 'projects' ? 'Projekty' : 'Przegląd';
+  const stage = name ? 'Szczegóły projektu' : page === 'selfFixHistory' ? 'Historia Self Fix' : page === 'settings' ? 'Ustawienia' : page === 'agents' ? 'Agenty' : page === 'projects' ? 'Projekty' : 'Przegląd';
   const create = () => setModal({ action: 'create' });
   return <div className="app-shell">
     <a className="skip" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>Przejdź do treści</a>
@@ -136,7 +135,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
       <a className="brand" href="#/"><span className="brand-icon"><Icon name="logo" /></span><span>SoftwareFactory<small>PANEL OPERACYJNY</small></span></a>
       <nav aria-label="Nawigacja główna">
         <p className="nav-label">OBSZAR ROBOCZY</p>
-        {nav.map(item => <a key={item.icon} href={item.path} aria-current={page === item.icon ? 'page' : undefined}><Icon name={item.icon} size={18} />{item.label}</a>)}
+        {nav.map(item => <a key={item.icon} href={item.path} aria-current={(item.path === selfFixHistoryPath ? page === 'selfFixHistory' : page === item.icon) ? 'page' : undefined}><Icon name={item.icon} size={18} />{item.label}</a>)}
       </nav>
       <div className="sidebar-footer"><span className="version">V2</span><span>Konsola fabryki<small>ŚRODOWISKO LOKALNE</small></span></div>
     </aside>
@@ -157,6 +156,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
           {detail.error && <Notice>{detail.error}</Notice>}
           {detail.value ? <ProjectPage key={name} data={detail.value} publicPath={publicApps[name]} isAdmin={account.isAdmin} enabled={data?.controlsEnabled === true && !overview.error && !detail.error}
             jobs={jobs.filter(job => job.project === name)} open={action => setModal({ action, name })}
+            onNameSaved={() => {
+              setMessage('Zapisano nazwę projektu.');
+              detail.refresh.current(); overview.refresh.current();
+            }}
             onFeedbackSaved={() => {
               setMessage('Zapisano zgłoszenie. Fabryka przekaże je agentom w kolejnym sprincie. Zapis nie uruchomił agentów.');
               detail.refresh.current();
@@ -166,7 +169,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
               detail.refresh.current(); overview.refresh.current();
             }} />
             : !detail.error && <p className="empty">Wczytuję projekt…</p>}
-        </> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
+        </> : page === 'selfFixHistory' ? <SelfFixHistoryPage /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
           <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p>
             <h1>{page === 'overview' ? 'Centrum operacyjne' : stage}</h1>
             <p className="subtitle">{page === 'agents' ? 'Role fabryki i zaobserwowana aktywność w projektach.' : 'Stan projektów, sprintów i aplikacji w jednym miejscu.'}</p>
@@ -183,6 +186,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
               <Metric icon="runtime" label="Aplikacje działające" count={data.projects.filter(p => runtimeStatus(p.runtime) === 'running').length} caption="z działającym supervisorem" />
             </div>}
             {page === 'overview' && <ServerStatus metrics={server.value} error={server.error} />}
+            {page !== 'projects' && <SelfFixActivity status={data.selfFix} historyCount={data.selfFixHistoryCount} />}
             {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} />}
             {page !== 'projects' && <Agents agents={data.agents} />}
             {page !== 'agents' && <Jobs jobs={data.jobs.slice(0, 10)} />}
@@ -201,6 +205,81 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
 
 function Metric({ icon, label, count, caption }: { icon: IconName; label: string; count: number; caption: string }) {
   return <div className="metric"><div className="metric-head"><span className="tile-icon"><Icon name={icon} size={18} /></span><span>{label}</span></div><strong>{count}</strong><small>{caption}</small></div>;
+}
+
+const selfFixPhases: Record<string, string> = {
+  waiting: 'Czeka na kolejne sprawdzenie', checking: 'Sprawdza sprinty', preparing: 'Przygotowuje analizę',
+  diagnosing: 'Diagnozuje blokadę', planning: 'Planuje naprawę', repairing: 'Przygotowuje poprawkę',
+  retrying: 'Ponawia naprawę za 30 sekund', blocked: 'Naprawa zatrzymana — wymaga sprawdzenia', awaitingSync: 'Poprawka czeka na synchronizację',
+  verifying: 'Weryfikuje poprawkę', publishing: 'Synchronizuje z GitHubem', deploying: 'Wdraża poprawkę',
+  resuming: 'Wznawia sprint', forwarding: 'Przekazuje feedback Developerowi',
+};
+const selfFixWorkingPhases = new Set(['preparing', 'diagnosing', 'planning', 'repairing', 'verifying', 'retrying', 'publishing', 'deploying', 'resuming', 'forwarding']);
+const selfFixOutcomes: Record<string, string> = {
+  noIssues: 'Brak zablokowanych sprintów do analizy', detected: 'Wykryto zablokowany sprint',
+  noChange: 'Analiza zakończona bez zmiany kodu', verified: 'Poprawka przeszła weryfikację',
+  failed: 'Przebieg zakończył się błędem', awaitingSync: 'Poprawka zweryfikowana, czeka na synchronizację',
+  resumed: 'Poprawka wdrożona, sprint wznowiony', superseded: 'Sprint zmienił stan przed publikacją',
+  handedOff: 'Feedback przekazany Developerowi, wznowienie zlecone',
+  alreadyForwarded: 'Zadanie wykorzystało automatyczne wznowienie z feedbackiem',
+};
+
+function SelfFixActivity({ status, historyCount }: { status?: SelfFixStatus | null; historyCount?: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const next = status?.nextCheckAt ? Date.parse(status.nextCheckAt) : null;
+  const seconds = next === null ? null : Math.max(0, Math.ceil((next - now) / 1000));
+  const stale = status && (next === null ? now - Date.parse(status.updatedAt) > 51 * 60_000 : now - next > 15_000);
+  const working = status && !stale && selfFixWorkingPhases.has(status.phase);
+  return <section className="panel server-status" aria-labelledby="self-fix-activity">
+    <div className="section-head"><div><h2 id="self-fix-activity">Self Fix</h2>
+      <p>{!status ? 'Brak odczytu z usługi Self Fix' : status.mode === 'monitor' ? 'Monitorowanie sprintów' : 'Automatyczne naprawy fabryki'}</p>
+    </div><a className="button" href={selfFixHistoryPath} aria-label={historyCount === undefined ? "Historia napraw Self Fix" : `Historia napraw Self Fix, ${selfFixEntryCount(historyCount)}`}>
+      <Icon name="clock" size={16} />{historyCount === undefined ? 'Historia' : selfFixEntryCount(historyCount)}
+    </a></div>
+    {status && <div className="server-metrics">
+      <article className="server-metric"><h3>Stan</h3><p role="status">
+        <span className={`badge self-fix-badge ${working ? 'orange' : 'gray'}`}><span className="dot" />
+          {stale ? 'Brak świeżego odczytu' : selfFixPhases[status.phase] ?? 'Brak danych'}
+        </span>
+      </p></article>
+      <article className="server-metric"><h3>{working ? 'Bieżący sprint' : 'Ostatni wynik'}</h3>
+        <p>{status.outcome ? selfFixOutcomes[status.outcome] ?? 'Brak danych' : 'Przebieg w toku'}</p>
+        <small>{[status.project, status.sprint, status.task, status.checkedAt && time(status.checkedAt)].filter(Boolean).join(' · ')}</small>
+      </article>
+      <article className="server-metric"><h3>Kolejne sprawdzenie</h3>
+        <p>{stale ? 'Termin niepotwierdzony' : seconds === null ? 'Minutę po zakończeniu przebiegu' : seconds === 0 ? 'Za chwilę' : `Za ${seconds} s`}</p>
+      </article>
+    </div>}
+  </section>;
+}
+
+function selfFixEntryCount(count: number) {
+  const forms: Record<string, string> = { one: 'wpis', few: 'wpisy', many: 'wpisów', other: 'wpisu' };
+  return `${count} ${forms[new Intl.PluralRules('pl-PL').select(count)]}`;
+}
+
+function SelfFixHistoryPage() {
+  const history = usePolling<SelfFixHistoryEntry[]>('/self-fix/history');
+  return <>
+    <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p><h1>Historia Self Fix</h1>
+      <p className="subtitle">Diagnozy, decyzje i pliki fabryki zmienione podczas napraw.</p></div></div>
+    {history.error && <Notice>{history.error}</Notice>}
+    <section className="panel server-status" aria-label="Zapisane działania Self Fix">
+      {!history.value ? !history.error && <p className="empty">Wczytuję historię…</p> :
+        history.value.length === 0 ? <p className="empty">Nie ma jeszcze zapisanych decyzji.</p> :
+          <ol className="self-fix-history">{history.value.map((entry, index) => <li key={`${entry.at}/${entry.project}/${entry.task}/${index}`}>
+            <strong>{entry.project} · {entry.sprint}{entry.task === 'sprint' ? '' : ` · ${entry.task}`}</strong>
+            <small> · <time dateTime={entry.at}>{date(entry.at)}</time></small>
+            <p>{selfFixOutcomes[entry.outcome] ?? entry.outcome}. {entry.summary}</p>
+            {entry.files.length > 0 && <><small>Zmienione pliki</small>
+              <ul>{entry.files.map(file => <li key={file}><code>{file}</code></li>)}</ul></>}
+          </li>)}</ol>}
+    </section>
+  </>;
 }
 
 type Capacity = { percent: number; usedBytes: number; totalBytes: number };
@@ -227,7 +306,9 @@ function ServerStatus({ metrics, error }: { metrics?: ServerMetrics; error?: str
 
 function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
   const [query, setQuery] = useState('');
-  const visible = projects.filter(project => project.name.toLowerCase().includes(query.toLowerCase().trim()));
+  const search = query.trim().toLowerCase();
+  const visible = projects.filter(project =>
+    project.displayName?.toLowerCase().includes(search) || project.name.toLowerCase().includes(search));
   return <section className="panel" aria-labelledby="project-list">
     <div className="section-head"><div><h2 id="project-list">Projekty</h2><p>Kliknij nazwę, aby zobaczyć szczegóły projektu.</p>
       <p className="project-table-mobile-hint">Przewiń tabelę w bok, aby zobaczyć wszystkie kolumny.</p></div>
@@ -235,7 +316,7 @@ function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
     {visible.length ? <div className="table-scroll project-table-scroll" role="region" aria-label="Tabela projektów" tabIndex={0}><table className="project-table">
       <thead><tr><th scope="col">Projekt</th><th scope="col">Stan procesu</th><th scope="col">Zadania / błędy / sprinty</th><th scope="col">Tokeny / koszt wg Pi</th><th scope="col">Aplikacja</th><th scope="col">Wersja</th></tr></thead>
       <tbody>{visible.map(project => <tr key={project.name}>
-        <td><a className="project-link" href={href(project.name)}><span className="tile-icon"><Icon name="projects" size={16} /></span>{project.name}<span className="go"><Icon name="arrow" size={15} /></span></a></td>
+        <td><a className="project-link" href={href(project.name)}><span className="tile-icon"><Icon name="projects" size={16} /></span><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
         <td><ProcessBadge project={project} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
         <td className="project-counts" title="Unikalne zadania z planu i historii sprintów; błędy z rejestru projektu, w tym rozwiązane; wszystkie zapisane sprinty.">
           <strong>{project.taskCount} / {project.bugCount} / {project.sprintCount}</strong>
@@ -282,27 +363,65 @@ function Agents({ agents }: { agents: Agent[] }) {
   </section>;
 }
 
-function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeApproved, onFeedbackSaved }: {
+function TestAdminCredentials({ project, environment }: { project: string; environment: 'dev' | 'stage' }) {
+  const [credentials, setCredentials] = useState<{ login: string; password: string }>();
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+  async function toggle() {
+    setError(''); setMessage('');
+    if (credentials) { setCredentials(undefined); return; }
+    setLoading(true);
+    try { setCredentials(await request<{ login: string; password: string }>(`/projects/${encodeURIComponent(project)}/stage-admin`)); }
+    catch (err) { setError(errorText(err)); }
+    finally { setLoading(false); }
+  }
+  async function copy(value: string, label: string) {
+    setError(''); setMessage('');
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Schowek nie jest dostępny w tej przeglądarce.');
+      await navigator.clipboard.writeText(value);
+      setMessage(`Skopiowano ${label.toLowerCase()} do schowka.`);
+    } catch { setError(`Nie udało się skopiować ${label.toLowerCase()}. Możesz zaznaczyć wartość i skopiować ją ręcznie.`); }
+  }
+  return <div className="runtime-links test-credentials">
+    <button className="button" type="button" onClick={toggle} disabled={loading}>
+      {loading ? 'Wczytuję…' : credentials ? 'Ukryj dane logowania' : `Pokaż dane logowania ${environment === 'dev' ? 'dev' : 'stage'}`}
+    </button>
+    {credentials && <div className="credential-values">
+      <div><span>Login: <strong>{credentials.login}</strong></span><button className="button" type="button" onClick={() => copy(credentials.login, 'Login')}>Kopiuj login</button></div>
+      <div><span>Hasło: <strong>{credentials.password}</strong></span><button className="button" type="button" onClick={() => copy(credentials.password, 'Hasło')}>Kopiuj hasło</button></div>
+      <p className="muted">Dane przekazane przy pierwszym uruchomieniu. Jeśli konto istniało wcześniej, mogą nie umożliwić logowania.</p>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {message && <p role="status">{message}</p>}
+  </div>;
+}
+
+function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeApproved, onFeedbackSaved, onNameSaved }: {
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action) => void;
-  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void;
+  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void;
 }) {
   const { project, sprints, board, blockers = [], bugs = [], submissions = [] } = data;
   const activeSprint = sprints.find(sprint => sprint.id === project.activeSprintId);
   const displayedSprint = activeSprint ?? project.latestSprint;
   const busy = jobs.some(job => job.status === 'running');
   const publicBase = typeof publicPath === 'string' && /^\/app\/[a-zA-Z0-9_-]+\/$/.test(publicPath) ? publicPath : undefined;
+  const appOrigin = data.publicAppOrigin || window.location.origin;
   const [scopeTask, setScopeTask] = useState<string>();
   const [feedbackMode, setFeedbackMode] = useState<'general' | 'bug'>();
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   return <>
-    <div className="page-head"><div><p className="eyebrow">PROJEKT / V2</p><h1>{project.name}</h1><p className="subtitle">Aktualizacja stanu: {date(project.updatedAt)}</p></div>
+    <div className="page-head"><div className="project-heading"><p className="eyebrow">PROJEKT / V2</p><h1>{project.displayName ?? project.name}</h1><p className="subtitle">Aktualizacja stanu: {date(project.updatedAt)}</p></div>
       <div className="project-head-actions"><ProcessBadge project={project} retrying={jobs.some(job => job.action === 'retry' && job.status === 'running')} />
+        {isAdmin && <button type="button" className="button" disabled={!enabled} onClick={() => setRenameOpen(true)}>Zmień nazwę</button>}
         <button type="button" className="button primary" disabled={!enabled} onClick={() => setFeedbackMode('general')}><Icon name="plus" size={17} />Dodaj zgłoszenie</button></div>
     </div>
     <section className="panel inset" aria-labelledby="project-controls"><h2 id="project-controls">Sterowanie</h2>
-      <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : '„Zatrzymaj aplikację” dotyczy supervisora, nie trwającego sprintu.'}</p>
-      {enabled ? <div className="buttons">{(['start', 'retry', 'launch', 'stop'] as const).map(action => <button className={`button ${action === 'start' ? 'primary' : ''}`} key={action}
-        disabled={busy || (action === 'stop' ? !project.runtime.supervisorAlive || project.runtime.status === 'stopped' : project.lock !== 'free' || (action === 'launch' && !project.canLaunch))}
+      <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : 'Sterowanie sprintem i obsługa prób.'}</p>
+      {enabled ? <div className="buttons">{(['start', 'retry'] as const).map(action => <button className={`button ${action === 'start' ? 'primary' : ''}`} key={action}
+        disabled={busy || project.lock !== 'free' || project.status === 'running'}
         onClick={() => open(action)}>{actions[action]}</button>)}
         <button type="button" className="button" disabled={busy || project.lock !== 'free'} onClick={() => setCleanupOpen(true)}>Wyczyść stare próby</button>
       </div> : <p className="mode"><Icon name="lock" size={16} /> Operacje niedostępne.</p>}
@@ -336,24 +455,35 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
         <div><dt>Rozwiązane błędy</dt><dd>{board.bugs.completed}</dd></div>
         <div><dt>Blokada projektu</dt><dd>{project.lock === 'held' ? 'Zajęta' : project.lock === 'free' ? 'Wolna' : 'Nieznana'}</dd></div>
       </dl></section>
-      <section className="panel inset"><h2>Aplikacja</h2><dl>
-        <div><dt>Stan</dt><dd><RuntimeBadge project={project} /></dd></div><div><dt>Supervisor</dt><dd><SupervisorBadge project={project} /></dd></div>
-        <div><dt>Wersja sesji</dt><dd>{project.runtime.version ?? '—'}</dd></div>
-      </dl>{(project.runtime.links?.length ?? 0) > 0 && <div className="runtime-links">
-        <p className="muted">{publicBase ? 'Publiczne adresy HTTPS aplikacji.' : 'Adresy lokalne hosta. Przy dostępie z VPS przekieruj także porty aplikacji.'}</p>
-        <ul>{project.runtime.links.map(link => {
-          const publicUrl = publicBase && (link.kind === 'application' || link.kind === 'api')
-            ? new URL(link.kind === 'api' ? publicBase.slice(0, -1) + new URL(link.url).pathname : publicBase, window.location.origin).href
-            : link.url;
-          return <li key={link.url}>
-          <strong>{link.kind === 'application' ? 'Aplikacja' : link.kind === 'api' ? 'API' : link.name || 'Usługa'}:</strong>{' '}
-          <a href={publicUrl} target="_blank" rel="noopener noreferrer">{publicUrl}</a>
-        </li>; })}</ul>
-      </div>}
-      {project.runtime.error && <p className="notice">{project.runtime.error}</p>}</section>
+      <section className="panel inset"><h2>Środowiska aplikacji</h2>
+        <div className="environment-list">
+          {([
+            { key: 'dev', name: 'Dev', description: 'Środowisko dla agentów i QA do pracy oraz testowania zmian.', path: `/app/${encodeURIComponent(project.name)}/dev/`, running: project.runtime.supervisorAlive && project.runtime.status === 'running', start: 'launch' as Action, stop: 'stop' as Action, available: true },
+            { key: 'stage', name: 'Stage', description: 'Środowisko do późniejszego odbioru przez operatora po zakończeniu QA.', path: `/app/${encodeURIComponent(project.name)}/stage/`, running: data.stageRuntime?.alive && data.stageRuntime.status === 'running', start: 'stage-launch' as Action, stop: 'stage-stop' as Action, available: true },
+            { key: 'production', name: 'Prod', description: 'Środowisko produkcyjne dla użytkowników i rzeczywistych danych.', path: `/app/${encodeURIComponent(project.name)}/`, running: false, start: undefined, stop: undefined, available: false },
+          ]).map(env => <details key={env.key} className="environment-row">
+            <summary><strong>{env.name}</strong><a href={new URL(env.path, appOrigin).href} target="_blank" rel="noopener noreferrer" onClick={event => event.stopPropagation()}>{new URL(env.path, appOrigin).href}</a></summary>
+            <div className="environment-content"><p>{env.description}</p>
+              <p className="muted">{env.available ? env.running ? env.key === 'stage' ? 'Działa · do sprawdzenia przez operatora' : 'Działa' : 'Nie działa' : 'Sterowanie produkcją nie jest jeszcze dostępne.'}</p>
+              <div className="buttons"><button type="button" className="button" disabled={!enabled || busy || !env.available || !!env.running || project.lock !== 'free' || !project.canLaunch} onClick={() => env.start && open(env.start)}>Uruchom</button>
+                <button type="button" className="button" disabled={!enabled || busy || !env.available || !env.running} onClick={() => env.stop && open(env.stop)}>Zatrzymaj</button></div>
+              {(env.key === 'dev' || env.key === 'stage') && isAdmin && <TestAdminCredentials project={project.name} environment={env.key} />}
+            </div>
+          </details>)}
+        </div>
+      </section>
     </div>
+    <details className="panel inset goal"><summary className="section-toggle">Plan wdrożenia stage</summary>
+      <p>Stan stage: <strong>{data.stageRuntime?.alive && data.stageRuntime.status === 'running' ? 'Uruchomiona' : data.stageRuntime?.status === 'failed' ? 'Błąd uruchomienia' : data.stageRuntime?.status === 'starting' && data.stageRuntime.alive ? 'Uruchamianie' : 'Nie działa'}</strong>{data.stageRuntime?.version && <> · wersja {data.stageRuntime.version}</>}</p>
+      {data.stagePlanError && <p className="notice">Nie udało się przygotować planu stage: {data.stagePlanError}</p>}
+      {data.stageRuntime?.error && <p className="notice">{data.stageRuntime.error}</p>}
+      {data.stageRuntime?.alive && data.stageRuntime.status === 'running' && publicBase && <p><a href={new URL(`${publicBase}stage/`, appOrigin).href} target="_blank" rel="noopener noreferrer">Otwórz aplikację stage</a></p>}
+      {data.stagePlan?.length ? <><p className="muted">Plan przygotowany przez wdrożeniowca. Adresy służą do kontroli usług na serwerze.</p>
+        <ul>{data.stagePlan.map(service => <li key={service.name}><strong>{service.name}</strong> · {service.executable} · katalog: {service.workingDirectory} · kontrola: {service.healthUrl}{service.proxyHealthUrl && <> · kontrola proxy: {service.proxyHealthUrl}</>}</li>)}</ul></>
+        : <p className="muted">Brak planu stage. Wdrożeniowiec przygotuje go podczas kolejnego przygotowania wdrożenia.</p>}
+    </details>
     <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
-    <Kanban project={project.name} cards={board.cards} submissions={submissions} feedbackError={data.feedbackError} />
+    <Kanban project={project.name} cards={board.cards} submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
     <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
       canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
       canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
@@ -363,12 +493,42 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
       {sprints.length ? sprints.map(sprint => <SprintRow key={sprint.id} sprint={sprint} project={project.name} bugs={bugs} />) : <p className="empty">Brak zapisanych sprintów dla tego projektu.</p>}
     </details>
     <Jobs jobs={jobs.slice(0, 10)} />
+    {renameOpen && <ProjectNameDialog project={project} close={() => setRenameOpen(false)}
+      saved={() => { setRenameOpen(false); onNameSaved(); }} />}
     {scopeTask && <ScopeDialog project={project.name} task={scopeTask} close={() => setScopeTask(undefined)}
       approved={scope => { setScopeTask(undefined); onScopeApproved(scope); }} />}
     {cleanupOpen && <CleanupDialog project={project.name} close={() => setCleanupOpen(false)} />}
     {feedbackMode && <FeedbackDialog project={project.name} bugOnly={feedbackMode === 'bug'} close={() => setFeedbackMode(undefined)}
       saved={() => { setFeedbackMode(undefined); onFeedbackSaved(); }} />}
   </>;
+}
+
+function ProjectNameDialog({ project, close, saved }: { project: Project; close: () => void; saved: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const currentName = project.displayName ?? project.name;
+  const [value, setValue] = useState(currentName);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = value.trim();
+    if (busy || !name || name === currentName) return;
+    setBusy(true); setError('');
+    try { await renameProject(project.name, name); saved(); }
+    catch (err) { setError(errorText(err)); setBusy(false); }
+  }
+  return <dialog ref={ref} aria-labelledby="project-name-title" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+    <form onSubmit={send}>
+      <header className="dialog-head"><h2 id="project-name-title">Zmień nazwę projektu</h2></header>
+      <label className="field">Nazwa wyświetlana<input autoFocus required maxLength={100} disabled={busy}
+        value={value} onChange={event => setValue(event.target.value)} /></label>
+      <p className="muted">Identyfikator używany w adresach i przez Fabrykę: <code>{project.name}</code>.</p>
+      {error && <p className="notice" role="alert">{error}</p>}
+      <footer><button type="button" className="button" onClick={close} disabled={busy}>Anuluj</button>
+        <button className="button primary" disabled={busy || !value.trim() || value.trim() === currentName}>{busy ? 'Zapisuję…' : 'Zapisz nazwę'}</button></footer>
+    </form>
+  </dialog>;
 }
 
 function formatBytes(bytes: number) {
@@ -610,7 +770,7 @@ function CommandDialog({ action, name, close, submitted }: { action: Action; nam
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [startAfterCreate, setStartAfterCreate] = useState(false);
-  const needsConsent = action !== 'stop' && (action !== 'create' || startAfterCreate);
+  const needsConsent = action !== 'stop' && action !== 'stage-stop' && (action !== 'create' || startAfterCreate);
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -631,7 +791,7 @@ function CommandDialog({ action, name, close, submitted }: { action: Action; nam
       {needsConsent && <label className="consent"><input type="checkbox" name="consent" required /> <span>{action === 'quality'
         ? 'Zezwalam na analizę projektu przez MSBuild, skan zależności Snyk i użycie agenta, zgodnie z ustawieniami fabryki. Analiza nie uruchamia aplikacji ani nie ponawia testów.'
         : 'Zezwalam na wykonywanie zaufanego kodu, użycie modeli (koszty) i uruchomienie usług na hoście. Fabryka nie jest sandboxem.'}</span></label>}
-      {action === 'stop' && <p className="muted">Polecenie zgłosi zatrzymanie bieżącej sesji aplikacji. Nie przerwie sprintu.</p>}
+      {(action === 'stop' || action === 'stage-stop') && <p className="muted">Polecenie zgłosi zatrzymanie bieżącej sesji aplikacji. Nie przerwie sprintu.</p>}
       {error && <p className="notice" role="alert">{error}</p>}
       <footer><button type="button" className="button" onClick={close} disabled={busy}>Anuluj</button><button className="button primary" disabled={busy}>{busy ? 'Wysyłam…' : action === 'create' ? (startAfterCreate ? 'Utwórz i uruchom' : 'Utwórz projekt') : 'Potwierdź'}</button></footer>
     </form>

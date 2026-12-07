@@ -9,6 +9,57 @@ namespace SoftwareFactory.Tests;
 public sealed class LocalApplicationHostTests
 {
     [Fact]
+    public async Task StageAdminIsReusedAndNeverWrittenToRuntimeLogs()
+    {
+        using var f = new Fixture();
+        var port = FreePort();
+        Prepare(f, port);
+        var root = f.Store.ProjectPath("proj1");
+        var script = FactoryStore.SafePath(root, "src/stage-server.mjs");
+        FactoryStore.AtomicWrite(script, "import http from 'node:http'; console.log(process.env.App__Password); http.createServer((q,s)=>s.end(JSON.stringify({login:process.env.App__Login,dir:process.env.App__DataDirectory}))).listen(Number(process.argv[2]),'127.0.0.1');");
+        var state = f.Store.Load("proj1");
+        state.Deployment.Plan!.ProbeBootstrap = new("App__Login", "App__Password", "App__DataDirectory");
+        state.Deployment.Plan.Services = [new("backend", new("node", [script, port.ToString()]), $"http://127.0.0.1:{port}/", 5)];
+        f.Store.Save(state);
+        var credentials = new StageAdminCredentialStore(f.Store);
+        Assert.Null(credentials.Read("proj1"));
+        await WhileRunningAsync(f, async () =>
+        {
+            using var http = new HttpClient();
+            using var response = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{port}/"));
+            Assert.Equal("factory-stage-admin", response.RootElement.GetProperty("login").GetString());
+            Assert.Equal(Path.Combine(root, ".factory", "data"), response.RootElement.GetProperty("dir").GetString());
+        });
+        var first = credentials.Read("proj1");
+        Assert.NotNull(first);
+        await WhileRunningAsync(f, () => Task.CompletedTask);
+        Assert.Equal(first, credentials.Read("proj1"));
+        var history = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.DoesNotContain(first.Password, history);
+        Assert.Contains("[REDACTED]", history);
+    }
+    [Fact]
+    public async Task MountedFrontendReceivesPublicPathAndBackendOrigin()
+    {
+        using var f = new Fixture();
+        var port = FreePort(); var backendPort = FreePort(); while (backendPort == port) backendPort = FreePort();
+        Prepare(f, port);
+        var root = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "vite.config.ts"), "process.env.VITE_BASE_PATH");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/mounted.mjs"), "import http from 'node:http'; http.createServer((q,s)=>s.end(process.env.VITE_BASE_PATH+'|'+process.env.CRM_API_PROXY_TARGET)).listen(Number(process.argv[2]),'127.0.0.1');");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/backend.mjs"), "import http from 'node:http'; http.createServer((q,s)=>s.end('ok')).listen(Number(process.argv[2]),'127.0.0.1');");
+        var state = f.Store.Load("proj1");
+        state.Deployment.Plan!.Services = [new("backend", new("node", ["src/backend.mjs", backendPort.ToString()]), $"http://127.0.0.1:{backendPort}/", 5), new("frontend", new("node", ["src/mounted.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 5)];
+        f.Store.Save(state);
+        await WhileRunningAsync(f, async () =>
+        {
+            using var http = new HttpClient();
+            Assert.Equal($"/app/proj1/dev/|http://127.0.0.1:{backendPort}", await http.GetStringAsync($"http://127.0.0.1:{port}/app/proj1/dev/"));
+            Assert.Equal("/app/proj1/dev/", f.Store.Load("proj1").Runtime.PublicBasePath);
+        });
+    }
+
+    [Fact]
     public async Task StartsRealHttpServiceChecksHealthAndCleansUpOnCancellation()
     {
         using var f = new Fixture();

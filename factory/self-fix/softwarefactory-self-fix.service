@@ -1,0 +1,20 @@
+[Unit]
+Description=Software Factory sprint error monitor and Self Fix
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=factory
+Group=factory
+UMask=0077
+Environment=HOME=/home/factory
+Environment=PATH=/home/factory/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SELF_FIX_FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
+EnvironmentFile=-/etc/softwarefactory-self-fix.env
+StateDirectory=softwarefactory-self-fix
+ExecStart=/usr/bin/python3 /opt/softwarefactory/self-fix/self-fix.py
+TimeoutStartSec=50min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only

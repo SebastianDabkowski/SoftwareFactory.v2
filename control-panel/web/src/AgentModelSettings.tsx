@@ -54,6 +54,21 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
     finally { setBusy(false); }
   }
 
+  async function saveSync() {
+    if (!settings || busy) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const updated = await postJson<AgentModelConfiguration>(`${path}/self-fix-github`, {
+        revision: settings.revision, enabled: !settings.selfFixGitHubSync,
+      });
+      setSettings(updated);
+      setMessage(updated.selfFixGitHubSync ? 'Włączono synchronizację zweryfikowanych poprawek.' : 'Wstrzymano synchronizację z GitHubem.');
+    } catch (err) { setError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+
   return <section className="panel inset settings-panel" aria-labelledby="agent-model-settings-title">
     <h2 id="agent-model-settings-title">Modele agentów</h2>
     <p className="muted">Ustaw dostawcę, model i poziom rozumowania dla całej fabryki lub wybranej roli.</p>
@@ -86,6 +101,13 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
       </label>
       <div className="buttons"><button className="button primary" type="submit" disabled={busy || !changed}>{busy ? 'Zapisuję…' : 'Zapisz ustawienia modeli'}</button></div>
     </form> : !error && <p>Wczytuję konfigurację modeli…</p>}
+    {settings && role?.id === 'selffix' && <div className="settings-form">
+      <h3>Synchronizacja z GitHubem</h3>
+      <p className="muted">Self Fix publikuje poprawkę po przejściu weryfikacji. Synchronizacja wymaga skonfigurowanego repozytorium i usługi Self Fix na VPS.</p>
+      <div className="buttons"><button className="button" type="button" disabled={busy} onClick={saveSync}>
+        {settings.selfFixGitHubSync ? 'Wstrzymaj synchronizację' : 'Włącz synchronizację'}
+      </button></div>
+    </div>}
     {error && <div className="notice"><p role="alert">{error}</p><button className="button" type="button" onClick={loadAgain} disabled={busy}>Wczytaj ponownie</button></div>}
     {message && <p className="notice" role="status">{message}</p>}
   </section>;

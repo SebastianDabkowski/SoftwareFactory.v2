@@ -15,12 +15,14 @@ internal sealed record RuntimePostgresStorage(string Volume, int MajorVersion, s
     internal string Mount => $"type=volume,source={Volume},target={(MajorVersion >= 18 ? "/var/lib/postgresql" : "/var/lib/postgresql/data")}";
     public override string ToString() => $"{Volume} (PostgreSQL {MajorVersion})";
 
-    public static async Task<RuntimePostgresStorage> GetAsync(FactoryStore store, string project, LocalPostgres spec, ICommandRunner commands, CancellationToken ct)
+    public static async Task<RuntimePostgresStorage> GetAsync(FactoryStore store, string project, LocalPostgres spec, ICommandRunner commands, CancellationToken ct, FactoryEnvironment environment = FactoryEnvironment.Dev)
     {
         var root = store.ProjectPath(project);
         var directory = FactoryStore.SafePath(store.Root, ".secrets/postgres");
-        var path = FactoryStore.SafePath(store.Root, $".secrets/postgres/{project}.bin");
-        var entropy = Encoding.UTF8.GetBytes("SoftwareFactory.v2/Postgres/" + project.ToUpperInvariant());
+        if (environment is not (FactoryEnvironment.Dev or FactoryEnvironment.Stage)) throw new ArgumentOutOfRangeException(nameof(environment));
+        var suffix = environment == FactoryEnvironment.Stage ? ".stage" : "";
+        var path = FactoryStore.SafePath(store.Root, $".secrets/postgres/{project}{suffix}.bin");
+        var entropy = Encoding.UTF8.GetBytes("SoftwareFactory.v2/Postgres/" + project.ToUpperInvariant() + (environment == FactoryEnvironment.Stage ? "/STAGE" : ""));
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
         else
         {
@@ -37,7 +39,7 @@ internal sealed record RuntimePostgresStorage(string Volume, int MajorVersion, s
             return storage;
         }
 
-        var identity = OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root;
+        var identity = (OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root) + (environment == FactoryEnvironment.Stage ? "/stage" : "");
         var volume = Prefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..32].ToLowerInvariant();
         var previous = await InspectAsync(volume);
         if (previous.ExitCode == 0)

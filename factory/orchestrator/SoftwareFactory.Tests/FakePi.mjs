@@ -1,6 +1,6 @@
 // Protocol test double: no provider, credentials or LLM calls.
 let buffer = '';
-let rateMode = null, rateAttempts = 0;
+let rateMode = null, rateAttempts = 0, schemaMode = null, schemaAttempts = 0;
 process.stdin.setEncoding('utf8');
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const arg = (key, fallback) => process.argv.includes(key) ? process.argv[process.argv.indexOf(key) + 1] : fallback;
@@ -36,6 +36,16 @@ process.stdin.on('data', chunk => {
       send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'error' : 'stop',
         errorMessage:limited ? '429: {"code":"RateLimitReached"}' : undefined,
         content:limited ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Continued after rate limit',approved:true,messages:[]})}]}});
+      send({type:'agent_settled',aborted:false});
+      continue;
+    }
+    if (command.message === 'invalid-schema' || command.message === 'schema-exhausted' || command.message.startsWith('Your previous response did not match the required agent result schema.')) {
+      if (command.message === 'invalid-schema' || command.message === 'schema-exhausted') schemaMode = command.message;
+      schemaAttempts++;
+      const response = schemaMode === 'invalid-schema' && schemaAttempts > 1
+        ? {status:'complete', summary:'Completed the original work', approved:true, messages:[]}
+        : {status:'done', messages:['All 22 browser checks pass. Let me inspect the screenshots.']};
+      send({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:JSON.stringify(response)}]}});
       send({type:'agent_settled',aborted:false});
       continue;
     }

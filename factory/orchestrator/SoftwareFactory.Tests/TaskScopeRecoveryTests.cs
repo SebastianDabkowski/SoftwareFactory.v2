@@ -109,7 +109,7 @@ public sealed class TaskScopeRecoveryTests
             }
             return Task.FromResult(f.Agents.Default(r));
         };
-        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxAttempts = 2 }, f.Agents, f.Commands);
+        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxAttempts = 2, ProjectWideTaskAccess = false }, f.Agents, f.Commands);
         var result = await factory.RunAsync("proj1", true);
         Assert.Equal(ProjectStatus.Completed, result.Status);
         Assert.Equal("updated", Read(root, Contract));
@@ -308,6 +308,7 @@ public sealed class TaskScopeRecoveryTests
     [InlineData("src/other/Program.cs")]
     public async Task ExistingProjectFileCanBeGrantedToNewWorkWithoutPriorOwnershipOrBug(string path)
     {
+        var sharedBrowser = path.StartsWith("tests/browser/", StringComparison.Ordinal);
         using var f = new Fixture();
         Seed(f);
         const string spec = "tests/browser/post-images.spec.ts";
@@ -333,7 +334,7 @@ public sealed class TaskScopeRecoveryTests
                     return Task.FromResult(new AgentResult { Status = "blocked", Summary = "An existing file is needed to integrate new work.",
                         ScopeRequest = new([path], "Wire this exact file into the new increment without weakening existing checks.") });
                 }
-                Assert.Contains("Host granted exact files", r.Prompt);
+                Assert.Contains(sharedBrowser ? "ALREADY in your ownedPaths" : "Host granted exact files", r.Prompt);
                 Assert.Equal("new regression", Read(r.WorkingDirectory, spec));
                 FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, path), "existing coverage + new regression");
             }
@@ -345,7 +346,12 @@ public sealed class TaskScopeRecoveryTests
         Assert.Equal(ProjectStatus.Completed, result.Status);
         Assert.Empty(result.Bugs);
         Assert.Equal(2, developments);
-        Assert.Equal(path, Assert.Single(result.Plan!.Tasks[1].AutoGrantedPaths));
+        if (sharedBrowser)
+        {
+            Assert.Contains("tests/browser", result.Plan!.Tasks[1].OwnedPaths);
+            Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == TaskId);
+        }
+        else Assert.Equal(path, Assert.Single(result.Plan!.Tasks[1].AutoGrantedPaths));
         Assert.Equal("existing coverage + new regression", Read(project, path));
     }
 
@@ -375,7 +381,7 @@ public sealed class TaskScopeRecoveryTests
         state.Plan!.Tasks.Add(other);
         f.Store.Save(state);
         f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.Developer ? Block(Contract) : f.Agents.Default(r));
-        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxTasksPerSprint = 1, MaxAttempts = 1, PregrantProjectFiles = false }, f.Agents, f.Commands);
+        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxTasksPerSprint = 1, MaxAttempts = 1, PregrantProjectFiles = false, ProjectWideTaskAccess = false }, f.Agents, f.Commands);
         state = await factory.StartAsync("proj1", true);
         AssertBlocked(state);
         Assert.Contains("overlaps unfinished task task-103", state.Plan!.Tasks[1].Error);
@@ -465,7 +471,7 @@ public sealed class TaskScopeRecoveryTests
                 Assert.Equal("fixed projection", Read(r.WorkingDirectory, Source));
             return Task.FromResult(f.Agents.Default(r));
         };
-        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxTasksPerSprint = 1, MaxAttempts = 1, PregrantProjectFiles = false }, f.Agents, f.Commands);
+        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxTasksPerSprint = 1, MaxAttempts = 1, PregrantProjectFiles = false, ProjectWideTaskAccess = false }, f.Agents, f.Commands);
         state = await factory.StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Completed, state.Status);
         Assert.Equal(new[] { SprintStatus.NeedsRework, SprintStatus.Completed, SprintStatus.Completed }, state.Sprints.Select(s => s.Status));
@@ -565,7 +571,7 @@ public sealed class TaskScopeRecoveryTests
                 ? new AgentResult { Summary = "Need to change concurrently owned file.", ScopeRequest = new([Source], "Fix the projection here.") }
                 : f.Agents.Default(r);
         };
-        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxParallelDevelopers = 2, MaxAttempts = 1, PregrantProjectFiles = false }, f.Agents, f.Commands,
+        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxParallelDevelopers = 2, MaxAttempts = 1, PregrantProjectFiles = false, ProjectWideTaskAccess = false }, f.Agents, f.Commands,
             activity => { if (activity.Contains("task.scope.")) scopeSettled.TrySetResult(); });
         state = await factory.StartAsync("proj1", true);
         Assert.Equal(SprintStatus.Blocked, Assert.Single(state.Sprints).Status);
@@ -608,7 +614,7 @@ public sealed class TaskScopeRecoveryTests
         Status = "blocked", Summary = "The existing file is needed for this bug fix.",
         ScopeRequest = new([path], "Update the shared contract to match the rest of the task.")
     };
-    private static FactoryOrchestrator Factory(Fixture f, int attempts) => new(f.Store, new FactoryOptions { MaxAttempts = attempts, PregrantProjectFiles = false }, f.Agents, f.Commands);
+    private static FactoryOrchestrator Factory(Fixture f, int attempts) => new(f.Store, new FactoryOptions { MaxAttempts = attempts, PregrantProjectFiles = false, ProjectWideTaskAccess = false }, f.Agents, f.Commands);
     private static string History(Fixture f) => Read(f.Store.HistoryPath("proj1"), "events.jsonl");
     private static string Read(string root, string path) => File.ReadAllText(FactoryStore.SafePath(root, path));
 }

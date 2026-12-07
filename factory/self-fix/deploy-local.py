@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Activate a verified local CLI and hand its sprint back to the panel."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+REV = re.compile(r"[a-f0-9]{40,64}")
+SOURCE = re.compile(r"(?:factory/agents/[a-z][a-z0-9-]*\.md|factory/orchestrator/"
+                    r"SoftwareFactory\.(?:Core|Cli|Tests)/[A-Za-z0-9_/.-]+\.cs)")
+
+
+def write_atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(data)
+            file.flush()
+            os.fchmod(file.fileno(), mode)
+            os.fsync(file.fileno())
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def normalized(data):
+    return data.replace(b"\r\n", b"\n")
+
+
+def main():
+    directory, base, commit, project, sprint, task, attempts = sys.argv[1:]
+    if not all(ID.fullmatch(x) for x in (project, sprint, task)) or not all(REV.fullmatch(x) for x in (base, commit)):
+        raise ValueError("Invalid repair coordinates")
+    attempts = int(attempts)
+    cache = Path(os.environ["STATE_DIRECTORY"])
+    root = Path(os.environ["SELF_FIX_FACTORY_ROOT"]).resolve()
+    checkout = Path(directory)
+    requests = cache / "resume"
+    requests.mkdir(exist_ok=True)
+    identity = hashlib.sha256(f"{project}/{sprint}/{task}/{attempts}".encode()).hexdigest()
+    request = requests / f"{identity}.json"
+    receipt = request.with_suffix(".done")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", directory, *args])
+
+    if git("rev-parse", "HEAD").decode().strip() != commit:
+        raise ValueError("The verified commit is not checked out")
+    state = json.loads((root / "projects" / project / ".factory/state.json").read_text(encoding="utf-8"))
+    sprints = state.get("sprints") or []
+    if state.get("status") != "blocked" or state.get("activeSprintId") or not sprints or sprints[-1]["id"] != sprint or sprints[-1]["status"] != "blocked":
+        print("superseded", flush=True)
+        return
+    failed = [t for t in (state.get("plan") or {}).get("tasks", [])
+              if t.get("status") == "failed" and t["id"] in (sprints[-1].get("taskIds") or [])]
+    matches = (attempts == 0 and not failed) if task == "sprint" else any(
+        t["id"] == task and t.get("attempts", 0) == attempts for t in failed)
+    if not matches:
+        raise ValueError("The selected task no longer matches the blocked attempt")
+    if not request.exists() and not receipt.exists():
+        rows = git("diff", "--name-status", "-z", "--no-renames", base, commit).split(b"\0")[:-1]
+        if not rows or len(rows) % 2 or len(rows) > 12:
+            raise ValueError("Unexpected number of repair files")
+        changes = []
+        for raw_kind, raw_name in zip(rows[::2], rows[1::2]):
+            kind, name = raw_kind.decode(), raw_name.decode()
+            target = root.parent / name
+            if (kind not in ("A", "M") or not SOURCE.fullmatch(name) or ".." in Path(name).parts
+                    or target != target.resolve() or not (checkout / name).is_file()
+                    or not git("ls-tree", commit, "--", name).startswith(b"100644 ")):
+                raise ValueError("Unapproved source path or type")
+            original = target.read_bytes() if target.exists() else None
+            expected = git("show", f"{base}:{name}") if kind == "M" else None
+            new = git("show", f"{commit}:{name}")
+            matches_base = (original is None and expected is None) or (
+                original is not None and expected is not None and normalized(original) == normalized(expected))
+            if original != new and not matches_base:
+                raise ValueError(f"Live source changed since verification: {name}")
+            if original != new:
+                mode = stat.S_IMODE(target.stat().st_mode) if original is not None else 0o644
+                changes.append((target, original, new, mode))
+
+        bundle_root = cache / "releases"
+        bundle_root.mkdir(exist_ok=True)
+        bundle = bundle_root / commit
+        if not bundle.exists():
+            cli = Path(subprocess.check_output(["node", str(checkout / "factory/cli-bootstrap.mjs")],
+                                              cwd=checkout, text=True, timeout=360).strip())
+            if not cli.is_file() or not cli.resolve().is_relative_to(checkout.resolve()):
+                raise ValueError("CLI build did not return a bundle")
+            staging = Path(tempfile.mkdtemp(prefix=".release-", dir=bundle_root))
+            try:
+                shutil.copytree(cli.parent, staging, dirs_exist_ok=True)
+                staging.rename(bundle)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
+        applied = []
+        try:
+            for target, original, new, mode in changes:
+                if (target.read_bytes() if target.exists() else None) != original:
+                    raise ValueError(f"Live source changed during build: {target.name}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(target, new, mode)
+                applied.append((target, original, mode))
+            write_atomic(request, json.dumps({"revision": commit, "project": project,
+                                              "sprint": sprint, "task": task, "attempts": attempts}).encode())
+        except Exception:
+            for target, original, mode in reversed(applied):
+                if original is None:
+                    target.unlink()
+                else:
+                    write_atomic(target, original, mode)
+            raise
+    print("prepared", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Local deployment failed: {error}", file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { createRouter, isQaSupervisorCommand } from './router.mjs';
+
+const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+const close = server => new Promise(resolve => server.close(resolve));
+
+test('routes active project frontend and API; rejects stopped and untrusted targets', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-'));
+  const front = http.createServer((req, res) => res.end('frontend:' + req.url));
+  const api = http.createServer((req, res) => res.end('backend:' + req.url));
+  const frontPort = await listen(front), apiPort = await listen(api);
+  const server = createRouter({ root, isAlive: async () => true });
+  const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+  const dir = path.join(root, 'projects', 'CRM-v1', '.factory');
+  await mkdir(dir, { recursive: true });
+  const state = { name: 'CRM-v1', runtime: { status: 'running', urls: [`http://127.0.0.1:${frontPort}/`, `http://127.0.0.1:${apiPort}/api/health`] },
+    deployment: { plan: { services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${frontPort}/` },
+      { name: 'backend', healthUrl: `http://127.0.0.1:${apiPort}/api/health` }] } } };
+  const save = () => writeFile(path.join(dir, 'state.json'), JSON.stringify(state));
+  try {
+    await save();
+    assert.equal((await fetch(base + '/app/CRM-v1/foo?q=1')).status, 503);
+    assert.equal((await fetch(base + '/app/CRM-v1/api/tasks')).status, 503);
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/foo?q=1')).text(), 'frontend:/foo?q=1');
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/api/tasks')).text(), 'backend:/api/tasks');
+    state.runtime.publicBasePath = '/app/CRM-v1/dev/'; await save();
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/foo')).text(), 'frontend:/app/CRM-v1/dev/foo');
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/api/tasks')).text(), 'backend:/api/tasks');
+    delete state.runtime.publicBasePath; await save();
+    const preview = { project: 'CRM-v1', runtime: { status: 'running', sessionId: 'a'.repeat(32), urls: [`http://127.0.0.1:${apiPort}/`] },
+      services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${apiPort}/` }], preserveBasePath: true };
+    await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(preview));
+    const previewResponse = await fetch(base + '/app/CRM-v1/dev/test');
+    assert.equal(await previewResponse.text(), 'backend:/app/CRM-v1/dev/test');
+    assert.equal(previewResponse.headers.get('x-factory-qa-session'), 'a'.repeat(32));
+    assert.equal((await fetch(base + '/app/CRM-v1/')).status, 503);
+    await rm(path.join(dir, 'qa-runtime.json'));
+
+    assert.equal((await fetch(base + '/app/CRM-v1/stage/')).status, 503);
+    const stage = { project: 'CRM-v1', runtime: { status: 'running', urls: [`http://127.0.0.1:${apiPort}/`] },
+      services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${apiPort}/` }] };
+    const saveStage = () => writeFile(path.join(dir, 'stage-runtime.json'), JSON.stringify(stage));
+    await saveStage();
+    assert.equal(await (await fetch(base + '/app/CRM-v1/stage/')).text(), 'backend:/');
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/')).text(), 'frontend:/');
+    stage.runtime.status = 'stopped'; await saveStage();
+    assert.equal((await fetch(base + '/app/CRM-v1/stage/')).status, 503);
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/')).text(), 'frontend:/');
+    assert.deepEqual(await (await fetch(base + '/app/apps.json')).json(), { 'CRM-v1': '/app/CRM-v1/' });
+    const production = { project: 'CRM-v1', runtime: { status: 'running', urls: [`http://127.0.0.1:${frontPort}/`] }, services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${frontPort}/` }] };
+    await writeFile(path.join(dir, 'production-runtime.json'), JSON.stringify(production));
+    assert.equal(await (await fetch(base + '/app/CRM-v1/')).text(), 'frontend:/');
+    assert.deepEqual(await (await fetch(base + '/app/apps.json')).json(), { 'CRM-v1': '/app/CRM-v1/' });
+    assert.equal((await fetch(base + '/app/CRM-v1', { redirect: 'manual' })).headers.get('location'), '/app/CRM-v1/');
+    state.runtime.status = 'stopped'; await save();
+    assert.equal(await (await fetch(base + '/app/CRM-v1/')).text(), 'frontend:/');
+    state.runtime.status = 'running'; state.deployment.plan.services[0].healthUrl = 'http://example.com/';
+    state.runtime.urls = ['http://example.com/']; await save();
+    assert.equal((await fetch(base + '/app/CRM-v1/dev/')).status, 503);
+  } finally { await Promise.all([close(server), close(front), close(api)]); await rm(root, { recursive: true, force: true }); }
+});
+
+
+test('proxies the Vite WebSocket only to the active dev frontend', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-ws-'));
+  const front = http.createServer((req, res) => res.writeHead(200).end('http'));
+  let receivedPath;
+  front.on('upgrade', (req, socket) => {
+    receivedPath = req.url;
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n`);
+    socket.write(Buffer.from([0x81, 0x02, 0x6f, 0x6b]));
+    setTimeout(() => socket.destroy(), 100);
+    socket.on('error', () => {});
+  });
+  const frontPort = await listen(front);
+  const server = createRouter({ root, isAlive: async () => true });
+  const port = await listen(server);
+  const dir = path.join(root, 'projects', 'CRM-v1', '.factory');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'state.json'), JSON.stringify({ name: 'CRM-v1', runtime: { status: 'running', urls: [] }, deployment: { plan: { services: [] } } }));
+  const preview = { project: 'CRM-v1', runtime: { status: 'running', urls: [`http://127.0.0.1:${frontPort}/`] },
+    services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${frontPort}/` }], preserveBasePath: true };
+  await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(preview));
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/app/CRM-v1/dev/?token=abc`, 'vite-hmr');
+    const message = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket timed out')), 5000);
+      ws.onmessage = event => { clearTimeout(timer); resolve(event.data); };
+      ws.onerror = () => { clearTimeout(timer); reject(new Error('WebSocket handshake failed')); };
+    });
+    assert.equal(message, 'ok');
+    assert.equal(receivedPath, '/app/CRM-v1/dev/?token=abc');
+    if (ws.readyState !== WebSocket.CLOSED) await new Promise(resolve => ws.addEventListener('close', resolve, { once: true }));
+    const blocked = new WebSocket(`ws://127.0.0.1:${port}/app/CRM-v1/stage/`);
+    await new Promise(resolve => { blocked.onerror = resolve; });
+  } finally { await Promise.all([close(server), close(front)]); await rm(root, { recursive: true, force: true }); }
+});
+
+test('QA router accepts immutable Self Fix releases and rejects unrelated commands', () => {
+  const root = path.resolve('example', 'factory');
+  const standard = path.join(path.dirname(root), '.artifacts', 'factory-cli', 'a'.repeat(64), 'SoftwareFactory.Cli.dll');
+  const repairs = path.join(process.env.FACTORY_SELF_FIX_STATE || '/var/lib/softwarefactory-self-fix', 'releases');
+  const repaired = path.resolve(repairs, 'b'.repeat(40), 'SoftwareFactory.Cli.dll');
+  const command = bundle => ['dotnet', bundle, 'start', 'ToDo', '--root', root, '--retry-failed'];
+  assert.equal(isQaSupervisorCommand(root, 'ToDo', command(standard)), true);
+  assert.equal(isQaSupervisorCommand(root, 'ToDo', command(repaired)), true);
+  assert.equal(isQaSupervisorCommand(root, 'Heyreach', command(repaired)), false);
+  assert.equal(isQaSupervisorCommand(root, 'ToDo', command(path.join(root, 'SoftwareFactory.Cli.dll'))), false);
+});

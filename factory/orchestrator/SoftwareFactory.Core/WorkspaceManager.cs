@@ -72,6 +72,42 @@ public sealed class WorkspaceManager(FactoryStore store)
         return candidates.SingleOrDefault();
     }
 
+    public string? FindSafeInterruptedAttempt(ProjectState state, WorkItem task)
+    {
+        var project = state.Name;
+        var attempt = FindAttempt(project, task.Id, task.Attempts)
+            ?? throw new IOException($"Missing workspace for interrupted {task.Id} attempt {task.Attempts}.");
+        var taskRoot = store.WorkspacePath(project, task.Id);
+        var baseline = Json.Parse<Dictionary<string, string>>(File.ReadAllText(FactoryStore.SafePath(taskRoot, attempt + ".baseline.json")));
+        var workspace = new WorkspaceSnapshot(FactoryStore.SafePath(taskRoot, attempt), new(baseline, StringComparer.OrdinalIgnoreCase));
+        if (OperatingSystem.IsLinux())
+        {
+            var prefix = Path.TrimEndingDirectorySeparator(workspace.Root) + Path.DirectorySeparatorChar;
+            foreach (var proc in Directory.EnumerateDirectories("/proc").Where(path => int.TryParse(Path.GetFileName(path), out _)))
+            {
+                try
+                {
+                    var cwd = Directory.ResolveLinkTarget(Path.Combine(proc, "cwd"), true)?.FullName;
+                    if (cwd is not null && (cwd == workspace.Root || cwd.StartsWith(prefix, StringComparison.Ordinal)))
+                        throw new InvalidOperationException($"A process is still using the interrupted workspace for {task.Id}.");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        var changes = UnvalidatedChanges(workspace);
+        var current = Hashes(store.ProjectPath(project));
+        foreach (var change in changes)
+            if (current.GetValueOrDefault(change.Path) != change.OriginalHash)
+                throw new InvalidOperationException($"Rework conflict: {change.Path} changed in the accepted project. Inspect the interrupted workspace before retrying.");
+        var additional = changes.Where(change => !OwnsChange(task, change.Path)).Select(change => change.Path).ToList();
+        foreach (var path in additional)
+            if (!TaskScopeRecovery.CanRecoverFile(state, task, path)) throw new UnownedPathException(task.Id, path);
+        task.OwnedPaths.AddRange(additional);
+        task.AutoGrantedPaths.AddRange(additional);
+        task.PreGrantedPaths.AddRange(additional);
+        return changes.Count == 0 ? null : attempt;
+    }
+
     public static Dictionary<string, string> Hashes(string root)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -100,10 +136,30 @@ public sealed class WorkspaceManager(FactoryStore store)
         return result;
     }
 
-    public static List<FileChange> Changes(WorkspaceSnapshot workspace, WorkItem task)
+    public static List<FileChange> Changes(WorkspaceSnapshot workspace, WorkItem task, IEnumerable<WorkItem>? completedTasks = null)
+    {
+        var changes = UnvalidatedChanges(workspace);
+        var completedOwners = (completedTasks ?? []).Where(t => t.Status == WorkStatus.Done).ToList();
+        foreach (var change in changes)
+            if (!OwnsChange(task, change.Path) && !completedOwners.Any(owner => OwnsChange(owner, change.Path)))
+                throw new UnownedPathException(task.Id, change.Path);
+        return changes;
+    }
+
+    private static bool OwnsChange(WorkItem owner, string path)
+    {
+        if (owner.ProjectWideAccess) return true;
+        var hiddenBrowserFile = path.StartsWith("tests/browser/", StringComparison.OrdinalIgnoreCase)
+            && path.Split('/').Skip(2).Any(part => part.StartsWith('.'))
+            && owner.PreGrantedPaths.Contains("tests/browser", StringComparer.OrdinalIgnoreCase);
+        return owner.OwnedPaths.Any(p => (!hiddenBrowserFile || !p.Equals("tests/browser", StringComparison.OrdinalIgnoreCase))
+            && (path.Equals(p, StringComparison.OrdinalIgnoreCase) || path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static List<FileChange> UnvalidatedChanges(WorkspaceSnapshot workspace)
     {
         var current = Hashes(workspace.Root);
-        var changes = workspace.BaseHashes.Keys.Union(current.Keys, StringComparer.OrdinalIgnoreCase)
+        return workspace.BaseHashes.Keys.Union(current.Keys, StringComparer.OrdinalIgnoreCase)
             // Old snapshots may predate runtime-artifact exclusions. Never interpret those
             // files as source deletions or resurrect local databases during rework.
             .Where(path => !FactoryMetadata.IsSprintCommunicationPath(path) && !path.Split('/').SkipLast(1).Any(IgnoredDirectories.Contains)
@@ -111,17 +167,12 @@ public sealed class WorkspaceManager(FactoryStore store)
                 && !path.StartsWith("docs/sprints/", StringComparison.OrdinalIgnoreCase))
             .Select(path => new FileChange(path, workspace.BaseHashes.GetValueOrDefault(path), current.GetValueOrDefault(path)))
             .Where(c => c.OriginalHash != c.NewHash).ToList();
-        foreach (var change in changes)
-            if (!task.OwnedPaths.Any(p => change.Path.Equals(p, StringComparison.OrdinalIgnoreCase)
-                || change.Path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase)))
-                throw new UnownedPathException(task.Id, change.Path);
-        return changes;
     }
 
     public async Task IntegrateAsync(string project, WorkItem task, WorkspaceSnapshot workspace,
-        Func<Task> verifyAndSave, CancellationToken ct)
+        Func<Task> verifyAndSave, CancellationToken ct, IEnumerable<WorkItem>? completedTasks = null)
     {
-        var changes = Changes(workspace, task);
+        var changes = Changes(workspace, task, completedTasks);
         if (changes.Count == 0) throw new InvalidOperationException($"{task.Id} produced no source changes.");
         var root = store.ProjectPath(project);
         var current = Hashes(root);

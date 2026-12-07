@@ -7,6 +7,23 @@ namespace SoftwareFactory.Tests;
 public sealed class BugTicketTests
 {
     [Fact]
+    public async Task RepeatedDirectProbeExceptionReusesOpenTicket()
+    {
+        using var f = new Fixture();
+        var state = f.Store.Load("proj1");
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var tracker = new BugTracker(f.Store, journal);
+        var task = new WorkItem { Id = "deployment", Title = "Deploy", Attempts = 1 };
+        var first = await tracker.ReportAsync(state, task, null, "FACTORY_DIRECT_SERVICES_PROBE\nrun 1\nUnhandled exception. Crm.BootstrapException: Missing configuration\n");
+        task.Attempts = 2;
+        var second = await tracker.ReportAsync(state, task, null, "FACTORY_DIRECT_SERVICES_PROBE\nrun 2\nUnhandled exception. Crm.BootstrapException: Missing configuration\n");
+        Assert.Equal(first.Id, second.Id);
+        Assert.Equal(2, second.Occurrences);
+        Assert.Single(state.Bugs);
+        await tracker.ReportAsync(state, task, null, "FACTORY_DIRECT_SERVICES_PROBE\nUnhandled exception. Other.Exception: Missing configuration\n");
+        Assert.Equal(2, state.Bugs.Count);
+    }
+    [Fact]
     public async Task QaRejectionCreatesBugAndPreservesTestsForIncrementalFix()
     {
         using var f = new Fixture();
@@ -152,7 +169,7 @@ public sealed class BugTicketTests
         var task = f.Plan.Tasks[0];
         var old = manager.Create("proj1", task);
         FactoryStore.AtomicWrite(FactoryStore.SafePath(old.Root, "docs/goal.md"), "invalid change");
-        Assert.Throws<InvalidOperationException>(() => manager.Create("proj1", task, Path.GetFileName(old.Root)));
+        Assert.Throws<UnownedPathException>(() => manager.Create("proj1", task, Path.GetFileName(old.Root)));
     }
 
     [Fact]

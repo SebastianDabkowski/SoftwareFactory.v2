@@ -19,6 +19,8 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
             report.GateErrors.Add("Roslyn: wymagana jest pełna analiza C#; szczegóły ograniczeń są w raporcie.");
         report.Snyk = scanDependencies ? await SnykCodeQuality.ScanAsync(root, options, commands, credentials, ct)
             : new("notRun", null, "Snyk jest uruchamiany po końcowej weryfikacji projektu, nie po każdym zadaniu.");
+        report.SnykCode = scanDependencies ? await SnykSourceCodeQuality.ScanAsync(root, options, commands, credentials, ct)
+            : new("notRun", null, "Skan kodu uruchamiany po końcowej weryfikacji.");
         if (scanDependencies && options.CodeQuality.SnykMode == SnykMode.Required && report.Snyk.Status != "clean")
             report.GateErrors.Add($"Snyk wymagany: wynik {report.Snyk.Status}. {report.Snyk.Detail}");
         return report;
@@ -94,6 +96,9 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
         AppendFindings(b, report.Findings);
         AppendDiagnostics(b, report.Diagnostics);
         AppendTests(b, report.Verification);
+        b.AppendLine($"\n## Snyk Code — kod źródłowy\n\n**{report.SnykCode.Status}**: {Safe(report.SnykCode.Detail)}");
+        foreach (var finding in report.SnykCode.Findings ?? [])
+            b.AppendLine($"- {Safe(finding.Severity)} · {Safe(finding.Id)} · {Safe(finding.File ?? "brak ścieżki")}:{finding.Line?.ToString() ?? "—"}: {Safe(finding.Message)}");
         b.AppendLine($"\n## Snyk — zależności\n\n**{report.Snyk.Status}**: {Safe(report.Snyk.Detail)}");
         if (report.Snyk.GetCompleteSeverityTotals() is { } totals)
         {

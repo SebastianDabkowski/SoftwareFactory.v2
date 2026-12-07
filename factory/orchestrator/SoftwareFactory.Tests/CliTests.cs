@@ -7,6 +7,69 @@ namespace SoftwareFactory.Tests;
 public sealed class CliTests
 {
     [Fact]
+    public async Task StagePrepareCreatesReadableReleaseAndRequiresExecutionConsentForRun()
+    {
+        using var f = new Fixture();
+        Assert.Equal(0, (await InvokeAsync(f.Store.Root, "init", "--root", f.Store.Root)).ExitCode);
+        var root = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/app.txt"), "accepted");
+        var state = f.Store.Load("proj1");
+        state.Plan = f.Plan;
+        foreach (var task in state.Plan.Tasks) task.Status = WorkStatus.Done;
+        state.Status = ProjectStatus.Completed;
+        state.Deployment.Status = WorkStatus.Done;
+        state.Deployment.Plan = FakeAgents.TestDeployment();
+        state.ApplicationVersion.Fingerprint = SprintReports.SourceFingerprint(root);
+        f.Store.Save(state);
+        var prepared = await InvokeAsync(f.Store.Root, "stage-prepare", "proj1", "--root", f.Store.Root);
+        Assert.Equal(0, prepared.ExitCode);
+        var releaseId = Path.GetFileName(Assert.Single(Directory.GetDirectories(FactoryStore.SafePath(root, ".factory/stage-releases"))));
+        Assert.Equal(releaseId, StageReleaseSnapshots.Read(f.Store, "proj1", releaseId).Id);
+        var denied = await InvokeAsync(f.Store.Root, "stage-run", "proj1", "--release", releaseId, "--root", f.Store.Root);
+        Assert.Equal(1, denied.ExitCode);
+        Assert.Contains("requires --allow-exec", denied.Output);
+    }
+    [Fact]
+    public async Task PublishStageStartsSnapshotAndReplacesOnlyItsOwnSession()
+    {
+        using var f = new Fixture();
+        Assert.Equal(0, (await InvokeAsync(f.Store.Root, "init", "--root", f.Store.Root)).ExitCode);
+        var root = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/server.mjs"), "import http from 'node:http'; http.createServer((q,s)=>s.end('stage')).listen(Number(process.argv[2]),'127.0.0.1');");
+        static int FreePort() { using var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0); socket.Start(); return ((System.Net.IPEndPoint)socket.LocalEndpoint).Port; }
+        var devPort = FreePort(); var stagePort = FreePort(); while (stagePort == devPort) stagePort = FreePort();
+        var state = f.Store.Load("proj1"); state.Plan = f.Plan;
+        foreach (var task in state.Plan.Tasks) task.Status = WorkStatus.Done;
+        state.Status = ProjectStatus.Completed; state.Deployment.Status = WorkStatus.Done;
+        state.Deployment.Plan = FakeAgents.TestDeployment();
+        state.Deployment.Plan.Services = [new("frontend", new("node", ["src/server.mjs", devPort.ToString()]), $"http://127.0.0.1:{devPort}/", 5)];
+        state.Deployment.Plan.StageServices = [new("frontend", new("node", ["src/server.mjs", stagePort.ToString()]), $"http://127.0.0.1:{stagePort}/", 5)];
+        state.ApplicationVersion.Fingerprint = SprintReports.SourceFingerprint(root); f.Store.Save(state);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            var first = await StageRuntimeControl.PublishAsync(f.Store, "proj1", CliAssemblyPath(), deadline.Token);
+            using var http = new HttpClient();
+            Assert.Equal("stage", await http.GetStringAsync($"http://127.0.0.1:{stagePort}/"));
+            var next = await StageRuntimeControl.PublishAsync(f.Store, "proj1", CliAssemblyPath(), deadline.Token);
+            Assert.NotEqual(first.SessionId, next.SessionId);
+            Assert.Equal("stage", await http.GetStringAsync($"http://127.0.0.1:{stagePort}/"));
+            await StageRuntimeControl.StopAsync(f.Store, "proj1", deadline.Token);
+            Assert.Equal(RuntimeStatus.Stopped, new StageRuntimeStateStore(f.Store).Read("proj1")!.Runtime.Status);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => StageRuntimeControl.StopAsync(f.Store, "proj1", deadline.Token));
+        }
+        finally
+        {
+            var runtime = new StageRuntimeStateStore(f.Store).Read("proj1")?.Runtime;
+            if (runtime?.SessionId is { } session && RuntimeControl.SupervisorAlive(runtime))
+            {
+                FactoryStore.AtomicWrite(RuntimeControl.StopPath(f.Store, "proj1", session), session);
+                await RuntimeSupervisorTests.WaitAsync(() => !RuntimeControl.SupervisorAlive(runtime));
+            }
+        }
+    }
+
+    [Fact]
     public async Task PositionalCreateGoalTemplateAndNonInteractiveStartWorkWithoutModelCalls()
     {
         using var f = new Fixture();

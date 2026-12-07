@@ -80,6 +80,8 @@ th { color: var(--muted); font-size: 11px; letter-spacing: .055em; text-transfor
 tr:hover td { background: #fbfcff; }
 .project-link { display: inline-flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 720; text-decoration: none; }
 .project-link:hover { color: var(--accent); text-decoration: underline; }
+.project-name { min-width: 0; overflow-wrap: anywhere; }
+.project-heading { min-width: 0; }
 .project-link .tile-icon { width: 29px; height: 29px; border-radius: 6px; }
 .go { display: inline-flex; color: var(--accent); }
 .mono, .sprint-num { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
@@ -88,6 +90,8 @@ tr:hover td { background: #fbfcff; }
 .badge.amber { background: #fef3dd; color: #7e4c12; }
 .badge.blue { background: #e8effe; color: #214da5; }
 .badge.gray { background: #edf1f6; color: #465771; }
+.badge.self-fix-badge { white-space: normal; }
+.badge.orange { background: #ffead9; color: #8a370a; }
 .agent-grid { padding: 0 20px 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); gap: 10px; }
 .agent { border: 1px solid var(--line); border-radius: 9px; padding: 13px; }
 .agent-identity { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
@@ -235,6 +239,8 @@ tr:hover td { background: #fbfcff; }
 .kanban-dialog section p { margin-top: 4px; }
 .kanban-dialog section ul { padding-left: 20px; }
 .ticket-comments { list-style: none; padding: 0; display: grid; gap: 10px; }
+.ticket-comment-form label { display: block; margin-bottom: 6px; }
+.ticket-comment-form textarea { display: block; box-sizing: border-box; width: 100%; min-height: 7em; resize: vertical; }
 .ticket-comments li { border: 1px solid #dce5f2; border-radius: 9px; padding: 10px 12px; background: #f8faff; }
 .ticket-comment-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .ticket-comment-status { font-size: 12px; font-weight: 700; border-radius: 999px; padding: 3px 8px; color: #35527c; background: #e8effb; }
@@ -243,6 +249,18 @@ tr:hover td { background: #fbfcff; }
 .kanban-card-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 9px; background: #f4f6fa; border-radius: 6px; font-size: 13px; }
 .kanban-card-fields dt { color: var(--muted); }
 .kanban-card-fields dd { margin: 2px 0 0; font-weight: 700; }
+.ticket-overview { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; margin: 10px 0; }
+.ticket-overview > * { flex: 1 1 220px; margin: 0; padding: 9px; border-radius: 6px; background: #f4f6fa; font-size: 13px; }
+.ticket-overview .usage-summary { display: flex; gap: 12px; margin-top: 5px; }
+.kanban-dialog details { margin-top: 14px; }
+.kanban-dialog details summary { cursor: pointer; font-weight: 700; }
+.kanban-dialog details p { margin-top: 6px; }
+.kanban-card.needs-answer { border-color: #db8a21; background: #fff6e8; }
+.answer-needed { color: #85430a; font-weight: 700; }
+.answer-indicator { display: inline-block; animation: answer-pulse 1.4s ease-in-out infinite; }
+.ticket-question { margin-top: 10px; padding: 10px 12px; background: #fff4df; border: 1px solid #e8ba72; border-radius: 8px; }
+@keyframes answer-pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .answer-indicator { animation: none; } }
 .kanban-report { border-top: 1px solid var(--line); padding-top: 10px; }
 .attachment { font-size: 13px; margin: 7px 0; overflow-wrap: anywhere; }
 .prose { overflow-wrap: anywhere; }
@@ -317,3 +335,20 @@ dialog footer { display: flex; justify-content: end; gap: 8px; margin-top: 14px;
   .agent-grid { padding: 0 13px 13px; }
   .sprint > summary, .sprint-content { padding-left: 12px; padding-right: 12px; }
 }
+.environment-list { display: grid; gap: .5rem; margin-top: 12px; }
+.environment-row { border: 1px solid #dce5f2; border-radius: 10px; min-width: 0; }
+.environment-row summary { cursor: pointer; padding: 12px; overflow-wrap: anywhere; }
+.environment-row summary strong { margin: 0 12px 0 4px; }
+.environment-row summary a { overflow-wrap: anywhere; }
+.environment-content { padding: 0 12px 12px 28px; }
+.environment-content p { margin: 6px 0; overflow-wrap: anywhere; }
+.environment-content .buttons { margin-top: 8px; }
+
+.credential-values { margin-top: 10px; }
+.credential-values > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.credential-values strong { overflow-wrap: anywhere; }
+
+
+.self-fix-history { padding-inline-start: 1.25rem; }
+.self-fix-history > li { margin-block: .65rem; overflow-wrap: anywhere; }
+.self-fix-history p { margin-block: .2rem; }

@@ -20,6 +20,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
         DeploymentValidator.ValidateFiles(store.ProjectPath(project));
         var session = FactoryStore.ValidateId(sessionId ?? Guid.NewGuid().ToString("N"));
         var options = runtimeOptions ?? new FactoryOptions { MaxLogAnalysesPerRun = 0 };
+        var publicBasePath = FrontendMount.SupportsBasePath(store.ProjectPath(project), plan.Services) ? FrontendMount.PathFor(project, "dev") : null;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
         var ct = lifetime.Token;
         using var journal = new EventJournal(store.HistoryPath(project)) { SprintId = state.Sprints.LastOrDefault(s => s.Status == SprintStatus.Completed)?.Id };
@@ -30,7 +31,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
         using var supervisor = Process.GetCurrentProcess();
         state.Runtime = new ApplicationRuntime
         {
-            SessionId = session, SupervisorProcessId = Environment.ProcessId, SupervisorStartedAt = supervisor.StartTime.ToUniversalTime(),
+            PublicBasePath = publicBasePath, SessionId = session, SupervisorProcessId = Environment.ProcessId, SupervisorStartedAt = supervisor.StartTime.ToUniversalTime(),
             Status = RuntimeStatus.Starting, Urls = plan.Services.Select(s => s.HealthUrl).ToList(), Version = state.ApplicationVersion.Version,
             LogMonitor = new() { Enabled = monitor is not null && options.MaxLogAnalysesPerRun > 0, Limit = options.MaxLogAnalysesPerRun }
         };
@@ -39,6 +40,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
         var stopWatcher = WatchStopAsync();
         Exception? failure = null;
         DockerPostgresLease? postgres = null;
+        StageAdminCredentials? stageAdmin = null;
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -46,6 +48,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
                 if (await PortInUseAsync(DeploymentValidator.HealthUri(service.HealthUrl), ct))
                     throw new IOException($"Port already occupied: {service.HealthUrl}. Stop the existing application first; factory will not kill an unrelated process.");
             var dataDirectory = ApplicationDataDirectory.ForRuntime(store, project);
+            if (plan.ProbeBootstrap is not null) stageAdmin = new StageAdminCredentialStore(store).GetOrCreate(project);
             postgres = await DockerPostgresLease.StartRuntimeAsync(plan.Postgres, store, project, new ProcessCommandRunner(), ct);
             if (postgres is not null)
                 await journal.AppendAsync("app.postgres.ready", "runtime", "orchestrator",
@@ -56,6 +59,18 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
                 var directory = FactoryStore.SafePath(store.ProjectPath(project), service.Command.WorkingDirectory);
                 var info = VerificationProcessScope.StartInfo(ProcessTools.FindExecutable(service.Command.FileName), service.Command.Arguments, directory);
                 info.Environment[ApplicationDataDirectory.EnvironmentKey] = dataDirectory;
+                if (publicBasePath is not null && FrontendMount.IsFrontend(service))
+                {
+                    info.Environment["VITE_BASE_PATH"] = publicBasePath; info.Environment["CRM_BASE_PATH"] = publicBasePath;
+                    var backend = plan.Services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+                    if (backend is not null) info.Environment["CRM_API_PROXY_TARGET"] = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
+                }
+                if (stageAdmin is not null && plan.ProbeBootstrap is { } bootstrap)
+                {
+                    info.Environment[bootstrap.LoginEnvironment] = stageAdmin.Login;
+                    info.Environment[bootstrap.PasswordEnvironment] = stageAdmin.Password;
+                    if (bootstrap.DataDirectoryEnvironment is { } dataName) info.Environment[dataName] = dataDirectory;
+                }
                 if (postgres is not null) foreach (var (key, value) in postgres.Environment) info.Environment[key] = value;
                 var scope = new VerificationProcessScope();
                 var process = new Process { StartInfo = info };
@@ -90,7 +105,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
                     if (monitor is not null) await monitor.PollAsync(state, ct);
                     try
                     {
-                        using var response = await http.GetAsync(child.Service.HealthUrl, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                        using var response = await http.GetAsync(FrontendMount.HealthUrl(child.Service, publicBasePath), HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                         ready = response.IsSuccessStatusCode;
                         lastProbe = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
                     }
@@ -108,6 +123,12 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
             state.Runtime.Status = RuntimeStatus.Running;
             SprintReports.ObserveRuntime(state);
             store.Save(state);
+            if (publicBasePath is not null)
+            {
+                await PublicEntryVerification.VerifyAsync(store, project, "dev", options, plan, ct);
+                ThrowIfExited();
+                await journal.AppendAsync("app.public_entry.verified", "runtime", "orchestrator", new { path = publicBasePath });
+            }
             RuntimeControl.Acknowledge(store, project, session, "running");
             await journal.AppendAsync("app.running", "runtime", "Deployer", state.Runtime);
             onActivity?.Invoke("Aplikacja dziala. Otworz adres frontendu powyzej. Ctrl+C w TYM oknie lub factory stop zatrzyma uslugi; terminal fabryki jest niezalezny.");
@@ -201,7 +222,8 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
         }
         async Task RecordAsync(string service, string stream, string text)
         {
-            var line = RuntimeLogArchive.Line(service, stream, postgres?.Redact(text) ?? text);
+            var safeText = stageAdmin is null ? text : text.Replace(stageAdmin.Password, "[REDACTED]", StringComparison.Ordinal);
+            var line = RuntimeLogArchive.Line(service, stream, postgres?.Redact(safeText) ?? safeText);
             await logGate.WaitAsync();
             try
             {

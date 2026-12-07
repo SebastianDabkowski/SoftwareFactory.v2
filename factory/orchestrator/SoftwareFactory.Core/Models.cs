@@ -16,7 +16,7 @@ public static class Json
         ?? throw new InvalidDataException($"Empty {typeof(T).Name}.");
 }
 
-public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper }
+public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper, SelfFix }
 public enum WorkStatus { Pending, Running, Done, Failed }
 public enum ProjectStatus { Created, Planned, Running, Completed, Blocked }
 
@@ -29,6 +29,8 @@ public sealed class ProjectState
     public BusinessStage Business { get; set; } = new();
     public DeploymentStage Deployment { get; set; } = new();
     public ApplicationRuntime Runtime { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StagePlanError { get; set; }
     public List<BugTicket> Bugs { get; set; } = [];
     public List<RetiredTask> RetiredTasks { get; set; } = [];
     public List<SprintRecord> Sprints { get; set; } = [];
@@ -39,6 +41,7 @@ public sealed class ProjectState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CodeQualityReference? CodeQuality { get; set; }
     public string? Error { get; set; }
+    public bool AutoResumePending { get; set; }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
@@ -58,6 +61,7 @@ public sealed class WorkItem
     public List<string> OwnedPaths { get; set; } = [];
     public List<string> AutoGrantedPaths { get; set; } = [];
     public List<string> PreGrantedPaths { get; set; } = [];
+    public bool ProjectWideAccess { get; set; }
     public List<string> AcceptanceCriteria { get; set; } = [];
     public List<CommandSpec> Verification { get; set; } = [];
     public WorkStatus Status { get; set; }
@@ -91,6 +95,8 @@ public sealed class BugTicket
     public string TaskId { get; set; } = "";
     public string Title { get; set; } = "";
     public string Description { get; set; } = "";
+    public int Occurrences { get; set; } = 1;
+    public int? LastOccurrenceAttempt { get; set; }
     public AgentRole? ReportedBy { get; set; } = AgentRole.Qa;
     public string? LogFingerprint { get; set; }
     public List<string> LogEvidenceIds { get; set; } = [];
@@ -206,8 +212,13 @@ public sealed class LocalDeployment
     public List<CommandSpec> Verification { get; set; } = [];
     public List<CommandSpec> LaunchVerification { get; set; } = [];
     public List<LocalService> Services { get; set; } = [];
+    public List<LocalService> StageServices { get; set; } = [];
+    public List<CommandSpec> StagePreparation { get; set; } = [];
     public LocalPostgres? Postgres { get; set; }
+    public LocalProbeBootstrap? ProbeBootstrap { get; set; }
 }
+
+public sealed record LocalProbeBootstrap(string LoginEnvironment, string PasswordEnvironment, string? DataDirectoryEnvironment = null);
 
 public sealed record LocalPostgres(string ConnectionStringEnv, int MajorVersion = 17);
 public sealed record LocalService(string Name, CommandSpec Command, string HealthUrl, int StartupTimeoutSeconds = 90)
@@ -218,6 +229,7 @@ public sealed record LocalService(string Name, CommandSpec Command, string Healt
 public enum RuntimeStatus { Stopped, Starting, Running, Failed }
 public sealed class ApplicationRuntime
 {
+    public string? PublicBasePath { get; set; }
     public string? SessionId { get; set; }
     public int? SupervisorProcessId { get; set; }
     public DateTimeOffset? SupervisorStartedAt { get; set; }
@@ -254,7 +266,9 @@ public sealed record AgentModelSettings(string? Provider, string? Model, string 
 
 public sealed class FactoryOptions
 {
+    public string? PublicAppOrigin { get; set; }
     public bool PregrantProjectFiles { get; set; } = true;
+    public bool ProjectWideTaskAccess { get; set; } = true;
     public int MaxParallelDevelopers { get; set; } = 2;
     public int MaxAttempts { get; set; } = 3;
     public int MaxQaRetries { get; set; }
@@ -273,6 +287,7 @@ public sealed class FactoryOptions
     public string? Model { get; set; }
     public string Thinking { get; set; } = "low";
     public Dictionary<AgentRole, AgentProfile> AgentProfiles { get; set; } = [];
+    public bool SelfFixGitHubSync { get; set; }
     public bool Context7Enabled { get; set; }
     public CodeQualityOptions CodeQuality { get; set; } = new();
 

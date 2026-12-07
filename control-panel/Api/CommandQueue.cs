@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using SoftwareFactory.Core;
 
-internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<CommandQueue> log)
+internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<CommandQueue> log, string? selfFixDirectory = null)
 {
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Job> _jobs = [];
@@ -13,7 +13,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         lock (_gate) return _jobs.Values.OrderByDescending(j => j.StartedAt).ToArray();
     }
 
-    public Job? Submit(string project, string action, string? goal = null)
+    public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null)
     {
         if (cliDll is null) throw new InvalidOperationException("Commands are disabled.");
         lock (_gate)
@@ -21,17 +21,37 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             var running = _jobs.Values.Where(j => j.Status == "running").ToArray();
             if (running.Length >= MaxParallel || running.Any(j => string.Equals(j.Project, project, StringComparison.OrdinalIgnoreCase)))
                 return null;
+            var executable = ResolveCli(selfFixRevision);
             var job = new Job(Guid.NewGuid(), project, action, action == "createAndStart" ? "create" : action,
                 "running", DateTimeOffset.UtcNow, null, null);
             _jobs[job.Id] = job;
             foreach (var old in _jobs.Values.Where(j => j.FinishedAt is not null).OrderByDescending(j => j.FinishedAt).Skip(MaxHistory).ToArray())
                 _jobs.Remove(old.Id);
-            _ = Task.Run(() => ExecuteAsync(job, goal));
+            _ = Task.Run(() => ExecuteAsync(job, goal, executable));
             return job;
         }
     }
 
-    private async Task ExecuteAsync(Job job, string? goal)
+    private string ResolveCli(string? revision)
+    {
+        if (selfFixDirectory is null)
+        {
+            if (revision is not null) throw new InvalidDataException("Self Fix CLI releases are disabled.");
+            return cliDll!;
+        }
+
+        var marker = FactoryStore.SafePath(selfFixDirectory, "active-revision");
+        if (revision is null && File.Exists(marker)) revision = File.ReadAllText(marker);
+        if (revision is null) return cliDll!;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(revision, @"\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z"))
+            throw new InvalidDataException("Invalid Self Fix CLI revision.");
+        var path = FactoryStore.SafePath(selfFixDirectory, $"releases/{revision}/SoftwareFactory.Cli.dll");
+        if (!File.Exists(path)) throw new InvalidDataException("Self Fix CLI release is missing.");
+        FactoryStore.AtomicWrite(marker, revision);
+        return path;
+    }
+
+    private async Task ExecuteAsync(Job job, string? goal, string executable)
     {
         int? code = null;
         try
@@ -42,12 +62,12 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
                 code = linuxExit;
                 return;
             }
-            code = await RunCliAsync(job, job.Step, goal);
+            code = await RunCliAsync(job, job.Step, goal, executable);
             if (job.Action == "createAndStart" && code == 0)
             {
                 lock (_gate) _jobs[job.Id] = job with { Step = "start" };
                 code = null;
-                code = await RunCliAsync(job, "start", null);
+                code = await RunCliAsync(job, "start", null, executable);
             }
         }
         catch (Exception ex) { log.LogError(ex, "Factory command failed to run (job {JobId})", job.Id); }
@@ -58,7 +78,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         }
     }
 
-    private async Task<int> RunCliAsync(Job job, string step, string? goal)
+    private async Task<int> RunCliAsync(Job job, string step, string? goal, string executable)
     {
         DirectoryInfo? temp = null;
         try
@@ -72,8 +92,8 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
                 }
             };
             var args = process.StartInfo.ArgumentList;
-            foreach (var arg in new[] { cliDll!, command, job.Project, "--root", store.Root }) args.Add(arg);
-            if (step is "start" or "retry" or "launch" or "quality") args.Add("--allow-exec");
+            foreach (var arg in new[] { executable, command, job.Project, "--root", store.Root }) args.Add(arg);
+            if (step is "start" or "retry" or "launch" or "stage-launch" or "quality") args.Add("--allow-exec");
             if (step == "retry") args.Add("--retry-failed");
             if (step == "create")
             {

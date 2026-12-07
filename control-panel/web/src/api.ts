@@ -1,7 +1,7 @@
 export type SprintSummary = { id: string; number: number; status: string; kind: string };
 export type Runtime = { status: string; supervisorAlive: boolean; version: string | null; urls: string[]; links: { kind: string; name: string | null; url: string }[]; error: string | null };
 export type Project = {
-  name: string; status: string; updatedAt: string; sprintCount: number; activeSprintId: string | null;
+  name: string; displayName?: string; status: string; updatedAt: string; sprintCount: number; activeSprintId: string | null;
   latestSprint: SprintSummary | null; version: string | null; openBugs: number;
   taskCount: number; bugCount: number; usage: UsageTotals; usagePartial: boolean;
   canLaunch: boolean; lock: 'free' | 'held' | 'unknown'; runtime: Runtime;
@@ -41,6 +41,7 @@ export type QualityOverview = {
   checks: number; failedChecks: number; checksWithCases: number; verificationScope: string;
   testDetails: { scope: string; command: string; workingDirectory: string; exitCode: number; at: string;
     cases: TestCaseCounts | null }[];
+  snykCode?: { status: string; detail: string; findingCount: number; findings?: { id: string; severity: string; message: string; file?: string | null; line?: number | null }[] | null } | null;
   snykDetail: string | null; snykFindings: number | null;
   snykSeverityTotals: SnykSeverityCounts | null;
   snykProjects: { name: string; manifest: string | null; severity: SnykSeverityCounts }[];
@@ -61,13 +62,17 @@ export type BoardCard = { id: string; number: string; kind: FeedbackKind; title:
   acceptanceCriteria: string[]; dependencies: string[]; relatedIds: string[]; submissionIds: string[];
   codeQuality?: CodeQuality | null; usage: UsageTotals | null;
   startTask?: string | null; endTask?: string | null; sessionStart?: string | null; sessionEnd?: string | null;
-  comments?: TicketComment[] | null };
+  comments?: TicketComment[] | null; needsReply?: boolean };
 export type BoardCounts = { open: number; total: number; completed: number };
 export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: BoardCounts };
 export type Submission = { id: string; kind: FeedbackKind; title: string; description: string; createdAt: string; hasScreenshot: boolean;
-  outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean };
+  outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean; awaitingReply?: boolean };
 export type ProjectDetail = { project: Project; goal: string; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
+  publicAppOrigin?: string | null;
+  stagePlanError?: string | null;
+  stageRuntime?: { status: string; alive: boolean; version: string | null; error: string | null } | null;
+  stagePlan?: { name: string; executable: string; workingDirectory: string; healthUrl: string; proxyHealthUrl?: string | null }[] | null;
   testReport: TestReport | null; usage: UsageReport };
 export type Invocation = { id: string; project: string; taskId: string | null; sprintId: string | null; startedAt: string | null; lastAt: string };
 export type Agent = { id: string; name: string; description: string; hasDefinition: boolean; invocations: Invocation[];
@@ -75,11 +80,18 @@ export type Agent = { id: string; name: string; description: string; hasDefiniti
   lastRun: { provider: string; model: string; reasoning: string | null; at: string } | null;
 };
 export type AgentProfile = { provider: string | null; model: string | null; thinking: string | null };
-export type AgentModelConfiguration = { revision: string; defaults: AgentProfile; reasoningLevels: string[];
+export type AgentModelConfiguration = { revision: string; defaults: AgentProfile; reasoningLevels: string[]; selfFixGitHubSync: boolean;
   roles: { id: string; name: string; overrides: AgentProfile }[] };
-export type Action = 'create' | 'start' | 'retry' | 'launch' | 'stop' | 'quality';
+export type Action = 'create' | 'start' | 'retry' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality';
 export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null };
-export type Overview = { sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[]; agents: Agent[]; jobs: Job[] };
+export type SelfFixStatus = {
+  phase: string; mode: string; updatedAt: string; checkedAt: string | null; nextCheckAt: string | null;
+  outcome: string | null; project: string | null; sprint: string | null; task: string | null; category: string | null;
+};
+export type SelfFixHistoryEntry = {
+  at: string; project: string; sprint: string; task: string; attempts: number; outcome: string; summary: string; files: string[];
+};
+export type Overview = { sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[]; agents: Agent[]; jobs: Job[]; selfFix?: SelfFixStatus | null; selfFixHistoryCount?: number };
 
 export type Account = { username: string; isAdmin: boolean; enabled: boolean };
 export type Session = { account: Account | null };
@@ -99,6 +111,10 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 
 export function postJson<T>(path: string, body: object = {}) {
   return request<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Factory-Request': '1' }, body: JSON.stringify(body) });
+}
+
+export function renameProject(project: string, displayName: string) {
+  return postJson<{ displayName: string }>(`/projects/${encodeURIComponent(project)}/display-name`, { displayName });
 }
 
 export function command(action: Action, name: string, goal: string, confirmExecution: boolean, startAfterCreate = false) {

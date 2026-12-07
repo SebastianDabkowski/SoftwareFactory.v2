@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { request, updateSnykSettings, type Account, type SnykSettings } from './api';
 import { AccountSettings, ManageAccounts } from './AccountSettings';
 import { AgentModelSettings } from './AgentModelSettings';
+import { PublicOriginSettings } from './PublicOriginSettings';
 
 const sources = {
   factory: 'Token zapisany dla fabryki',
@@ -16,7 +17,7 @@ export function SettingsPage({ account, onModelsSaved }: { account: Account; onM
   return <>
     <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p><h1>Ustawienia</h1>
       <p className="subtitle">Konto i ustawienia fabryki.</p></div></div>
-    {account.isAdmin && <AgentModelSettings onSaved={onModelsSaved} />}
+    {account.isAdmin && <><PublicOriginSettings /><AgentModelSettings onSaved={onModelsSaved} /></>}
     <AccountSettings account={account} />
     {account.isAdmin && <><ManageAccounts /><SnykSettingsPanel /></>}
   </>;

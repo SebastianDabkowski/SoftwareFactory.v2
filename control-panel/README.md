@@ -119,6 +119,7 @@ Panel i fabryka powinny działać na tym samym hoście i na lokalnym systemie pl
 
    ```ini
    FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
+   FACTORY_PUBLIC_ORIGIN=https://factory.example.com  # publiczny origin aplikacji, bez /app i końcowej ścieżki
    FACTORY_PANEL_PORT=5097
    # Opcjonalne; bez CLI projekty dostępne tylko do odczytu po zalogowaniu.
    # FACTORY_CLI_DLL=/opt/softwarefactory/SoftwareFactory.v2/.artifacts/factory-cli/<hash>/SoftwareFactory.Cli.dll

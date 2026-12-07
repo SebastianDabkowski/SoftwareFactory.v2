@@ -16,7 +16,7 @@ internal static class FactoryCli
             if (args.Length == 0 || args[0] is "help" or "--help" or "-h") { Help(); return 0; }
             var command = args[0];
             var hasProjectArgument = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal)
-                && command is "create" or "start" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "runtime-host";
+                && command is "create" or "start" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
             var flags = Parse(args.Skip(hasProjectArgument ? 2 : 1).ToArray());
             if (hasProjectArgument && !flags.TryAdd("project", args[1])) throw new ArgumentException("Project specified twice.");
             var allowed = command switch
@@ -29,6 +29,10 @@ internal static class FactoryCli
                 "start" => ["root", "project", "allow-exec", "retry-failed", "parallel", "max-sprints", "tasks-per-sprint", "foreground", "no-log-agent", "log-reviews"],
                 "launch" => ["root", "project", "allow-exec", "foreground", "no-log-agent", "log-reviews"],
                 "runtime-host" => ["root", "project", "session", "watch-logs", "allow-exec", "log-reviews"],
+                "stage-prepare" => ["root", "project"],
+                "stage-launch" => ["root", "project", "allow-exec"],
+                "stage-stop" => ["root", "project"],
+                "stage-run" => ["root", "project", "release", "session", "allow-exec"],
                 "stop" => ["root", "project"],
                 "logs" => ["root", "project", "tail"],
                 "analyze-logs" or "quality" => ["root", "project", "allow-exec"],
@@ -128,7 +132,29 @@ internal static class FactoryCli
                     var started = await CreateOrchestrator().StartAsync(startProject, consent, flags.ContainsKey("retry-failed"), ct);
                     PrintStatus(started);
                     if (started.Status != ProjectStatus.Completed) return 2;
-                    await LaunchApplicationAsync(startProject);
+                    if (AutomaticLaunchGuard.BlockReason(store, startProject) is { } launchBlock)
+                    {
+                        Console.WriteLine("Automatyczne uruchomienie pominięte. " + launchBlock);
+                        break;
+                    }
+                    var stageFailed = false;
+                    try
+                    {
+                        Console.WriteLine("Przygotowuję i uruchamiam zaakceptowaną wersję stage...");
+                        await CreateOrchestrator().EnsureStagePlanAsync(startProject, consent, ct);
+                        var stageAck = await StageRuntimeControl.PublishAsync(store, startProject, typeof(FactoryCli).Assembly.Location, ct);
+                        Console.WriteLine($"Stage gotowe: PID {stageAck.ProcessId}, sesja {stageAck.SessionId}.");
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        stageFailed = true;
+                        Console.Error.WriteLine("Nie udało się przygotować lub uruchomić stage: " + ex.Message);
+                    }
+                    if (!RuntimeControl.SupervisorAlive(store.Load(startProject).Runtime))
+                        await LaunchApplicationAsync(startProject);
+                    else Console.WriteLine("Środowisko development już działa.");
+                    if (stageFailed) return 2;
                     break;
                 case "launch":
                     var launchProject = ResolveProject(flags, store);
@@ -141,6 +167,63 @@ internal static class FactoryCli
                             throw new InvalidOperationException("Launch cancelled: no consent.");
                     }
                     await LaunchApplicationAsync(launchProject);
+                    break;
+                case "stage-launch":
+                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Stage launch requires --allow-exec.");
+                    var stageLaunchProject = Required(flags, "project");
+                    await CreateOrchestrator().EnsureStagePlanAsync(stageLaunchProject, true, ct);
+                    var manualStage = await StageRuntimeControl.PublishAsync(store, stageLaunchProject, typeof(FactoryCli).Assembly.Location, ct);
+                    Console.WriteLine($"Stage ready: {manualStage.SessionId}.");
+                    break;
+                case "stage-stop":
+                    var stageStopProject = Required(flags, "project");
+                    await StageRuntimeControl.StopAsync(store, stageStopProject, ct);
+                    Console.WriteLine("Stage stopped.");
+                    break;
+                case "stage-prepare":
+                    var stageProject = Required(flags, "project");
+                    using (store.LockProject(stageProject))
+                    {
+                        var release = StageReleaseSnapshots.Create(store, store.Load(stageProject));
+                        Console.WriteLine($"Prepared stage source snapshot {release.Id} (version {release.Version ?? "unknown"}).");
+                    }
+                    break;
+                case "stage-run":
+                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Stage run requires --allow-exec.");
+                    var stageRunProject = Required(flags, "project");
+                    var stageRelease = StageReleaseSnapshots.Read(store, stageRunProject, Required(flags, "release"));
+                    var stagePlan = StageReleaseSnapshots.ReadPlan(store, stageRunProject, stageRelease.Id);
+                    var stageSession = flags.TryGetValue("session", out var suppliedSession) && suppliedSession is not null
+                        ? FactoryStore.ValidateId(suppliedSession) : Guid.NewGuid().ToString("N");
+                    Directory.CreateDirectory(RuntimeControl.DirectoryPath(store, stageRunProject, stageSession));
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        var stageWriter = TextWriter.Synchronized(new StreamWriter(new FileStream(RuntimeControl.ConsolePath(store, stageRunProject, stageSession), FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true });
+                        Console.SetOut(stageWriter); Console.SetError(stageWriter);
+                    }
+                    using (var stageLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        async Task WatchStageStopAsync()
+                        {
+                            var path = RuntimeControl.StopPath(store, stageRunProject, stageSession);
+                            while (!stageLifetime.IsCancellationRequested)
+                            {
+                                if (File.Exists(path) && (await File.ReadAllTextAsync(path, stageLifetime.Token)).Trim() == stageSession) { stageLifetime.Cancel(); return; }
+                                await Task.Delay(200, stageLifetime.Token);
+                            }
+                        }
+                        var watcher = WatchStageStopAsync();
+                        RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "starting");
+                        try
+                        {
+                            await new StageApplicationHost(store, message => { Console.WriteLine(message); RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "running"); })
+                                .RunAsync(stageRunProject, stageRelease, stagePlan, stageLifetime.Token, stageSession);
+                        }
+                        catch (OperationCanceledException) when (stageLifetime.IsCancellationRequested)
+                        { RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "stopped"); return 0; }
+                        catch (Exception ex) { RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "failed", ex.Message); throw; }
+                        finally { stageLifetime.Cancel(); try { await watcher; } catch (OperationCanceledException) { } }
+                    }
                     break;
                 case "runtime-host":
                     if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Runtime host requires explicit --allow-exec.");

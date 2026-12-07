@@ -56,6 +56,19 @@ public sealed class InfrastructureTests
     }
 
     [Fact]
+    public void StageRuntimeLockIsIndependentAndExclusive()
+    {
+        using var f = new Fixture();
+        using var project = f.Store.LockProject("proj1");
+        using (f.Store.LockStageRuntime("proj1"))
+        {
+            Assert.Throws<IOException>(() => f.Store.LockStageRuntime("proj1"));
+            Assert.Throws<IOException>(() => f.Store.LockProject("proj1"));
+        }
+        using var stageAgain = f.Store.LockStageRuntime("proj1");
+    }
+
+    [Fact]
     public async Task AtomicWriteWaitsForWindowsSnapshotReader()
     {
         if (!OperatingSystem.IsWindows()) return;

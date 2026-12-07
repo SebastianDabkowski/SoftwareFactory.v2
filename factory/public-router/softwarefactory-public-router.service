@@ -1,0 +1,21 @@
+[Unit]
+Description=Software Factory public application router
+After=network.target
+
+[Service]
+Type=simple
+User=factory
+Group=factory
+Environment=FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
+Environment=FACTORY_PUBLIC_ROUTER_PORT=5098
+Environment=FACTORY_PUBLIC_LEGACY_MAP=/opt/softwarefactory/public-apps/apps.json
+ExecStart=/home/factory/.local/bin/node /opt/softwarefactory/public-router/router.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

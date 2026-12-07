@@ -195,11 +195,30 @@ public sealed partial class FactoryOrchestrator
             await tracker.TransitionAsync(state, "deployment", BugStatus.InProgress);
             var team = new AgentCoordinator(store, options, agents, journal);
             var feedbackImages = PanelFeedback.ImagesFor(store, state.Name, PanelFeedback.LinkedNotes(state, task.Id));
+            string? architectDecision = null;
+            if (!string.IsNullOrWhiteSpace(previousOutcome))
+            {
+                // Long command dumps obscure the actual exception, which is usually at the end.
+                var previousEvidence = previousOutcome.Length <= 24000 ? previousOutcome : previousOutcome[^24000..];
+                var diagnosis = await team.ExecuteAsync(AgentRole.Architect, "deployment-recovery", workspace.Root,
+                    "DEPLOYMENT FAILURE TRIAGE. Inspect the accepted application and the evidence below, read-only. "
+                    + "Decide the concrete corrective approach and explain which component must change: deployment scripts, application source, host verification or external configuration. "
+                    + "Identify the exact cause supported by evidence, how to verify the correction, and whether operator input or credentials are required. "
+                    + "The host supports deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?}: it supplies generated temporary credentials and an isolated data directory during direct service verification. For startup requiring test bootstrap, identify the exact app-scoped variable names and have Deployer declare this in its deployment plan. Runtime configuration remains separate. "
+                    + "Do not request or reveal secrets, weaken tests, alter persistent data, or claim a fix was verified. "
+                    + "Return status=complete, messages=[], with an actionable decision in summary. "
+                    + "If the change is outside the Deployer scope, say so explicitly; do not pretend it can edit application source or the factory host.\n\n"
+                    + $"GOAL:\n{state.Goal}\nARCHITECTURE:\n{state.Plan!.Architecture}\nPREVIOUS FAILURE:\n{previousEvidence}", ct);
+                architectDecision = diagnosis.Summary;
+                await team.RecordHandoffAsync(AgentRole.Architect, AgentRole.Deployer, "deployment", architectDecision);
+                await journal.AppendAsync("deployment.architect.decision", "deployment", "Architect", new { decision = architectDecision, previousAttempt = state.Deployment.Attempts - 1 });
+            }
             var result = await team.ExecuteAsync(AgentRole.Deployer, "deployment", workspace.Root,
                 $"SPRINT: {state.ActiveSprintId}\nGOAL:\n{state.Goal}\nARCHITECTURE:\n{state.Plan!.Architecture}\nHOST FINAL VERIFICATION PASSED.\n"
                 + $"Final verification commands:\n{Json.Serialize(state.Plan.Verification)}\n"
                 + (state.CodeQuality is { } quality ? $"Latest host Code Quality report in the project (not part of this workspace): {quality.Path} ({quality.At:O}, {quality.Findings} advisory findings).\n" : "")
                 + $"Previous deployment outcome (not an approval):\n{previousOutcome ?? "First preparation"}\nRestored checkpoint: {workspace.ReworkFrom ?? "none"}. Preserve existing correct scripts and regression checks.\n"
+                + (architectDecision is null ? "" : $"ARCHITECT DECISION FOR THIS FAILURE:\n{architectDecision}\nFollow this diagnosis within your permitted scope; if the fix requires host, source or operator action, report the blocker explicitly instead of repeating an ineffective change.\n")
                 + "OPEN DEPLOYMENT BUG TICKETS (fix these incrementally and preserve existing correct scripts):\n"
                 + Json.Serialize(state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList()) + "\n"
                 + "Inspect the actual accepted application. Only change scripts/ and docs/run.md. "
@@ -211,9 +230,11 @@ public sealed partial class FactoryOrchestrator
                 + "Prefer a single stdout line LAUNCH_RESULT followed by a JSON object under 16 Ki characters, with the actual scenario outcomes and no secrets; the host preserves this separately from diagnostic output. "
                 + "Do not weaken application tests or fabricate probes. Other-OS runtime can remain explicitly unverified; static syntax checks are NOT runtime evidence. "
                 + "Return status=needsVerification (or complete), messages=[], and deployment:{verification:[CommandSpec],launchVerification:[{fileName:node,arguments:[scripts/verify-launch.mjs],workingDirectory:.,timeoutSeconds:900}],services:[{name,command:CommandSpec,healthUrl,startupTimeoutSeconds,proxyHealthUrl?}]}. If the frontend proxies the API, declare its proxied backend health endpoint as proxyHealthUrl on the SAME origin as the frontend entry healthUrl (e.g. frontend healthUrl http://127.0.0.1:5173/ and proxyHealthUrl http://127.0.0.1:5173/api/health). Keep healthUrl itself browser-usable. Omit proxyHealthUrl when no proxy exists. "
+                + "Also include deployment.stageServices in the same format as services: a complete independent foreground launch plan for the stage snapshot. Use distinct loopback ports from every development service, configure frontend API proxy to the stage backend port, and set proxyHealthUrl where applicable. Paths must work from the release source snapshot; do not rely on development data or running development services. Include deployment.stagePreparation as finite commands to install dependencies and build in the snapshot when needed (e.g. npm ci and dotnet publish); do not change tracked source or touch development data. Use an empty array if no preparation is needed. The host supplies isolated stage data and a separate managed PostgreSQL database when declared. Do not include secrets. "
                 + "If the accepted app requires local PostgreSQL and reads an ASP.NET Core connection string, declare deployment.postgres:{connectionStringEnv:exact ConnectionStrings__ key,majorVersion:15..18}. "
                 + "The host injects a dynamic loopback connection string: direct-service checks use disposable databases, while supervised launches use a durable project-specific Docker volume. Never drop or reset a runtime database; apply reviewed, repeatable migrations. "
                 + "For file-backed data use the host-provided runtime FACTORY_DATA_DIR; direct-service checks set a separate temporary directory. Do not embed secrets. Keep wrapper and automated tests independent with their own isolated data. Return needsVerification, not blocked just because no database is currently running. "
+                + "If a fresh isolated database requires bootstrap credentials before startup, include deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?}, using exact application-scoped environment variable names (e.g. Crm__BootstrapAdminLogin). The host supplies generated test-only credentials and the temporary data directory to the direct probe, never the runtime. No secret values in the plan. "
                 + $"Current OS: {(OperatingSystem.IsWindows() ? "Windows" : "Unix")}. Include a real host invocation of scripts/test.{(OperatingSystem.IsWindows() ? "ps1" : "sh")} in verification. "
                 + "Services must be direct foreground executable commands (dotnet/node, not npm shell shims or detached launchers), one long-running service per entry. "
                 + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Paths in arguments resolve against command.workingDirectory, NOT the project root. Calling a nested vite.js does NOT set the Vite app root. "
@@ -225,6 +246,7 @@ public sealed partial class FactoryOrchestrator
             state.Deployment.Execution.DeveloperSummary = result.Summary;
             var deployment = result.Deployment ?? throw new InvalidDataException("Deployer must return deployment.");
             DeploymentValidator.Validate(deployment);
+            DeploymentValidator.StagePlan(deployment);
             DeploymentValidator.ValidateFiles(workspace.Root);
             var changes = WorkspaceManager.Changes(workspace, task);
             state.Deployment.Execution.ChangedFiles = changes.Select(change => change.Path).ToList();
@@ -326,7 +348,7 @@ public sealed partial class FactoryOrchestrator
         await using var postgres = await DockerPostgresLease.StartAsync(deployment.Postgres, root, commands, ct);
         try
         {
-            var evidence = await VerifyAsync([command], root, "deployment", journal, ct, checks, postgres, dataDirectory: data.Path);
+            var evidence = await VerifyAsync([command], root, "deployment", journal, ct, checks, postgres, dataDirectory: data.Path, probeBootstrap: deployment.ProbeBootstrap);
             await journal.AppendAsync("deployment.service_verification.finished", "deployment", "orchestrator", new { evidence });
             return evidence;
         }

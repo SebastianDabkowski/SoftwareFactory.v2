@@ -26,10 +26,11 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 + "For each task, ensure required dependency manifests, startup/wiring files and test discovery entry points/configuration are either already sufficient after its prerequisites or explicitly in its ownedPaths. Serialize tasks that must edit the same shared configuration through dependencies. "
                 + "Commands may only reference files available after that task's dependencies and its own implementation. No placeholder commands, no tests invented as already passing. "
                 + "Keep API contracts stable so frontend/backend tasks can run in parallel. Code and configuration must live under src/, tests/ or docs/. "
+                + "For public Vite frontends include explicit VITE_BASE_PATH support for asset, client routing and API URLs under /app/<project>/dev/ and /app/<project>/stage/; add browser coverage of mounted entry, scripts and API. "
                 + "Do not implement files. Never plan push, deployment, destructive or production commands.", ct);
             var plan = result.Plan ?? throw new InvalidDataException("Architect did not return a plan.");
             PlanValidator.Validate(plan);
-            foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; }
+            foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false; }
             state.Plan = plan;
             state.Status = ProjectStatus.Planned;
             state.Error = null;
@@ -112,7 +113,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 var batch = new List<WorkItem>();
                 foreach (var task in ready)
                 {
-                    if (batch.Count == options.MaxParallelDevelopers) break;
+                    if (batch.Count == (options.ProjectWideTaskAccess ? 1 : options.MaxParallelDevelopers)) break;
                     if (!batch.Any(other => PlanValidator.Conflicts(task, other))) batch.Add(task);
                 }
                 if (batch.Count == 0) break; // Failed dependencies remain visibly pending, never treated as done.
@@ -204,8 +205,10 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 List<string> alreadyOwned = [];
                 List<string> automaticScope = [];
                 IReadOnlyList<FeedbackImageReference> feedbackImages = [];
-                const string reviewScopePrompt = "\nIf a finding cannot be fixed within ownedPaths, reject it (status=complete, approved=false) "
-                    + "and include scopeRequest:{paths:[exact existing relative files],reason:why each is necessary}. The host will link the finding and assess the scope; do not edit those files.";
+                string reviewScopePrompt = options.ProjectWideTaskAccess
+                    ? "\nPROJECT_WIDE_SCOPE: project source files, including hidden files and files used by other tasks, are available for this task. Report actual defects without requesting scope for those files."
+                    : "\nIf a finding cannot be fixed within ownedPaths, reject it (status=complete, approved=false) "
+                        + "and include scopeRequest:{paths:[exact existing relative files],reason:why each is necessary}. The host will link the finding and assess the scope; do not edit those files.";
 
                 async Task AssessScopeAsync(AgentRole reporter, TaskScopeRequest request, WorkspaceSnapshot workspace, string context, string summary)
                 {
@@ -217,6 +220,13 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     try
                     {
                         scopeRequest = request;
+                        if (task.ProjectWideAccess && request.Paths is { Count: > 0 } && request.Paths.All(path => TaskScopeRecovery.IsOwnedFile(task, path)))
+                        {
+                            alreadyOwned = request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                            scopeRequest = null;
+                            scopeRejection = null;
+                            return;
+                        }
                         scopeRejection = TaskScopeRecovery.ValidateRequest(state, task, request);
                         if (scopeRejection is not null) return;
                         alreadyOwned = request.Paths.Where(path => TaskScopeRecovery.IsOwnedFile(task, path)).ToList();
@@ -284,6 +294,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 async Task<AgentResult> ExecuteQaAsync(WorkspaceSnapshot workspace, string prompt, string handoffId)
                 {
                     var retryPrompt = prompt;
+                    var stagePolicyClarified = false;
                     for (var retries = 0; ; retries++)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -295,6 +306,20 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             task.Execution.QaSummary = blocked.Result.Summary;
                             _ = WorkspaceManager.Changes(workspace, task);
                             preserveBlockedWorkspace = true;
+                            if (!stagePolicyClarified && blocked.Result.Summary.Contains("stage", StringComparison.OrdinalIgnoreCase)
+                                && (blocked.Result.Summary.Contains("operator", StringComparison.OrdinalIgnoreCase)
+                                    || blocked.Result.Summary.Contains("odbiór", StringComparison.OrdinalIgnoreCase)
+                                    || blocked.Result.Summary.Contains("acceptance", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                stagePolicyClarified = true;
+                                await journal.AppendAsync("task.qa.stage_acceptance.deferred", task.Id, "orchestrator",
+                                    new { reason = "Operator stage acceptance is a later milestone; QA must independently assess the dev candidate." });
+                                retryPrompt = prompt + "\nPOLICY CLARIFICATION: Operator stage acceptance occurs only after publication and is not required for this development task's QA approval. "
+                                    + "Reassess the actual candidate and the development browser evidence. State that operator stage acceptance remains pending; do not claim it happened. "
+                                    + "Reject or block if any development criterion, browser/API evidence, or product defect remains unresolved. Previous report:\n" + blocked.Result.Summary;
+                                retries--; // Clarification is independent of the configured environment retries.
+                                continue;
+                            }
                             if (DockerQaPreflight.IsReadOnlyStorage(blocked.Result.Summary))
                             {
                                 await journal.AppendAsync("task.qa.retry.skipped", task.Id, "orchestrator",
@@ -323,10 +348,31 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     bool incrementalRepair;
                     string? recoveredScope = null;
                     List<string> availableScope = [];
+                    var browserScopeGranted = false;
                     await _stateGate.WaitAsync(ct);
                     try
                     {
+                        // Browser regression tests are shared by all tasks in this project.
+                        // Integration still rejects changes based on a stale snapshot.
+                        if (!task.OwnedPaths.Any(path => path.Equals("tests", StringComparison.OrdinalIgnoreCase)
+                            || path.Equals("tests/browser", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            task.OwnedPaths.Add("tests/browser");
+                            task.PreGrantedPaths.Add("tests/browser");
+                            browserScopeGranted = true;
+                        }
+                        task.ProjectWideAccess = options.ProjectWideTaskAccess;
                         var reworkFrom = task.ReworkWorkspace ?? workspaces.FindRejectedAttempt(project, task);
+                        if (reworkFrom is null && retryFailed && task.FailureKind == FailureKind.ScopeBlocked
+                            && task.Error?.StartsWith($"Scope blocked: {task.Id} changed unowned path: tests/browser/", StringComparison.OrdinalIgnoreCase) == true)
+                            reworkFrom = workspaces.FindSafeInterruptedAttempt(state, task);
+                        if (reworkFrom is null && retryFailed && task.FailureKind == FailureKind.Infrastructure
+                            && task.Error?.StartsWith("Pi agent ", StringComparison.Ordinal) == true
+                            && task.Error.Contains("exceeded", StringComparison.OrdinalIgnoreCase))
+                            reworkFrom = workspaces.FindSafeInterruptedAttempt(state, task);
+                        if (reworkFrom is null && retryFailed && task.FailureKind == FailureKind.Infrastructure
+                            && task.Error?.Contains("could not be converted to SoftwareFactory.Core.OutgoingMessage", StringComparison.OrdinalIgnoreCase) == true)
+                            reworkFrom = workspaces.FindSafeInterruptedAttempt(state, task);
                         if (retryFailed && task.FailureKind == FailureKind.Infrastructure
                             && task.Error?.StartsWith("Qa blocked: ", StringComparison.Ordinal) == true
                             && task.Execution.DeveloperSummary is { Length: > 0 } savedSummary)
@@ -334,7 +380,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             // Older factories did not record a QA-blocked checkpoint. Only recover
                             // the exact attempt, and re-run host checks before asking QA again.
                             reworkFrom ??= workspaces.FindAttempt(project, task.Id, task.Attempts);
-                            if (reworkFrom is not null) developerSummary = savedSummary;
+                            var needsDeveloper = task.Comments.Any(comment => comment.Author == AgentRole.SelfFix
+                                && comment.Kind == "changesRequested" && comment.Attempt == task.Attempts);
+                            if (reworkFrom is not null && !needsDeveloper) developerSummary = savedSummary;
                         }
                         var previousError = task.Error;
                         task.ReworkWorkspace = reworkFrom;
@@ -364,7 +412,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                 recoveredScope = path;
                             }
                         }
-                        if (options.PregrantProjectFiles) availableScope = TaskScopeRecovery.GrantAvailableFiles(state, task, workspace);
+                        if (options.PregrantProjectFiles && !task.ProjectWideAccess) availableScope = TaskScopeRecovery.GrantAvailableFiles(state, task, workspace);
                         await bugs.TransitionAsync(state, task.Id, BugStatus.InProgress);
                         var openBugs = state.Bugs.Where(b => b.AppliesToTask(task.Id) && b.Status != BugStatus.Resolved).ToList();
                         bugContext = Json.Serialize(openBugs);
@@ -378,11 +426,15 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     finally { _stateGate.Release(); }
                     if (recoveredScope is not null)
                         await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { path = recoveredScope, reason = "completed-task retry" });
+                    if (browserScopeGranted)
+                        await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { path = "tests/browser", reason = "shared browser tests" });
                     if (availableScope.Count > 0)
                         await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { paths = availableScope, reason = "available existing project files" });
                     await journal.AppendAsync("task.started", task.Id, "orchestrator", new { workspace.Root, task.Attempts, workspace.ReworkFrom, implementer });
                     var context = $"SPRINT: {state.ActiveSprintId ?? "single-run"}\nGOAL:\n{state.Goal}\nBUSINESS CONTEXT:\n{state.Business.Research?.Context}\nARCHITECTURE:\n{plan.Architecture}\nTASK:\n{Json.Serialize(task)}\n"
-                        + $"Workspace: {workspace.Root}\nImplement only ownedPaths. Other tasks run concurrently. No changes outside this workspace. "
+                        + $"Workspace: {workspace.Root}\n" + (task.ProjectWideAccess
+                            ? "PROJECT_WIDE_SCOPE: You may edit any project source file in this workspace, including hidden files and files used by other tasks. Work is serialized; keep changes relevant to this task. "
+                            : "Implement only ownedPaths. Other tasks run concurrently. ") + "No changes outside this workspace. "
                         + "Do not touch factory state/history. Do not push or deploy. Never fabricate verification evidence.\n"
                         + (workspace.ReworkFrom is not null
                             ? "Rejected source changes AND regression tests from the previous attempt have been restored onto this new snapshot. Read them and fix incrementally; do not recreate the implementation or drop existing tests.\n"
@@ -404,11 +456,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         try
                         {
                             var development = await team.ExecuteAsync(implementer, task.Id, workspace.Root, context
-                                + "\nIf blocked because a required existing project file under src/, tests/ or docs/ is outside ownedPaths, do not edit it or create a workaround to bypass ownership. "
-                                + "Test discovery configuration and entry points (e.g. playwright.config.ts or an existing suite entry) are eligible, as long as existing regression coverage is preserved. Re-submit the exact request if an older factory rejected it as an ineligible file type. "
-                                + "Return status=blocked, approved=false, messages=[], scopeRequest:{paths:[exact relative files],reason:why each is required}. If an open bug is linked to this task, include its actual bugId; otherwise omit bugId. "
-                                + "Check prior linked QA/Reviewer findings for a cross-module fix before repeating a previously rejected workaround. "
-                                + "The host may grant those files after read-only Architect review, even if a previous consultation could not change the plan. Wait for the next attempt's updated ownedPaths.", ct, feedbackImages: feedbackImages);
+                                + (task.ProjectWideAccess
+                                    ? "\nAll project source files in this workspace are in scope, including new and hidden files. Do not request additional scope for project files. Preserve tests and keep changes relevant."
+                                    : "\nIf a required project file is outside ownedPaths, report the exact path and reason using scopeRequest. Preserve existing tests."), ct, feedbackImages: feedbackImages);
                             developerSummary = development.Summary;
                             await RecordCommentAsync(implementer, development, "update");
                         }
@@ -460,14 +510,53 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     }
                     await PublishPhaseAsync(WorkPhase.Testing);
                     var qaHandoff = await team.RecordHandoffAsync(implementer, AgentRole.Qa, task.Id, developerSummary!);
-                    var qa = await ExecuteQaAsync(workspace,
-                        context + $"\n{implementer} report:\n" + developerSummary + "\nHost verification evidence:\n" + developerEvidence
+                    AgentResult qa;
+                    {
+                    var needsPublicQaPreview = Directory.Exists(Path.Combine(workspace.Root, "src", "frontend"))
+                        || Json.Serialize(task).Contains($"/app/{project}/", StringComparison.OrdinalIgnoreCase);
+                    if (needsPublicQaPreview) preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
+                    var qaUrl = needsPublicQaPreview ? QaPublicAddress.Create(options.PublicAppOrigin,
+                        Environment.GetEnvironmentVariable("FACTORY_PUBLIC_ORIGIN"), project) : null;
+                    LocalDeployment? qaPlan = null;
+                    if (needsPublicQaPreview)
+                    {
+                        try
+                        {
+                            qaPlan = state.Deployment.Plan ?? await team.PlanQaPreviewAsync(task.Id, workspace.Root, project, ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            throw new InvalidOperationException("Cannot prepare temporary QA preview: " + ex.Message, ex);
+                        }
+                    }
+                    await using var qaPreview = qaPlan is not null
+                        ? await QaPreviewHost.StartAsync(store, project, workspace.Root, qaPlan, commands, ct, qaUrl)
+                        : null;
+                    if (qaPreview is not null)
+                    {
+                        await QaPublicAddress.VerifyAsync(qaUrl!, qaPreview.SessionId, ct);
+                        qaPreview.EnsureAlive();
+                        await journal.AppendAsync("task.qa.preview.ready", task.Id, "orchestrator", new { url = qaUrl!.ToString(), workspace.Root });
+                    }
+                    qa = await ExecuteQaAsync(workspace,
+                        context + (qaPreview is null ? "" : $"\nHOST QA PREVIEW: the candidate from this workspace is running at {qaUrl} with isolated disposable test data. "
+                            + $"When bootstrap credentials are required use test-only login {QaPreviewHost.TestLogin} and password {QaPreviewHost.TestPassword}; they apply only to this disposable preview. "
+                            + "Open the exact full HOST QA PREVIEW URL above for browser tests. The /app/... path is part of an HTTPS URL, not a filesystem directory. Do not guess or substitute the domain, port or environment. Do not edit or restart the preview services.")
+                        + $"\n{implementer} report:\n" + developerSummary + "\nHost verification evidence:\n" + developerEvidence
                         + "\n" + qualityEvidence
                         + "\nThe host runs final Code Quality on the integrated project after QA and Reviewer approve. "
                         + "Use the candidate analysis above for this review; do not require the future integrated report before approving. "
                         + "A partial or unavailable analysis is not a clean result. If QA changes files, this candidate analysis predates those changes."
-                        + "\nValidate acceptance criteria, add/run tests within ownedPaths. Return approved=true only when evidenced."
+                        + $"\nENVIRONMENT ROUTING: QA tests development at /app/{project}/dev/. The /app/{project}/stage/ environment is for operator acceptance; /app/{project}/ is production and must not be used by agents or populated with test data. "
+                        + "If an older task mentions the unqualified application path as its test URL, use the development path for QA instead, while preserving the same route and behavioral coverage. "
+                        + "Never claim the candidate is published or tested there unless you actually verify the running version and address; if it is unavailable, report the environment block. "
+                        + "The operator's stage acceptance is a separate post-publication milestone, not a precondition for completing development QA, even if an older criterion requires operator acceptance to close the overall request. "
+                        + "Report operator acceptance as pending, without claiming it passed. Verify the equivalent journey on the actual dev candidate; missing dev evidence and real defects still block approval. "
+                        + (task.ProjectWideAccess ? "\nValidate acceptance criteria, add/run relevant project tests." : "\nValidate acceptance criteria, add/run tests within ownedPaths.")
+                        + " Return approved=true only when evidenced."
                         + (resumedQa ? "\nThe host restored the candidate after an external QA block; rerun the blocked checks without rewriting the implementation." : ""), qaHandoff.Id);
+                    qaPreview?.EnsureAlive();
+                    } // Stop only this candidate before integration or rework.
                     task.Execution.QaSummary = qa.Summary;
                     if (!qa.Approved) await RejectReviewAsync(AgentRole.Qa, qa, workspace, context);
                     // QA may have added tests. Re-run host checks before read-only review.
@@ -477,7 +566,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     var review = await ExecuteReviewAsync(AgentRole.Reviewer, workspace.Root,
                         context + "\nReview these changes:\n" + Json.Serialize(changes) + "\nQA report:\n" + qa.Summary
                         + "\nHost verification evidence:\n" + qaEvidence
-                        + "\nReturn approved=true only when correct, maintainable, secure and within scope. Do not change files.", reviewerHandoff.Id);
+                        + "\nOperator acceptance on stage is a separate post-publication milestone; do not reject development review merely because it has not happened. Do not claim that stage was verified. "
+                        + "Return approved=true only when correct, maintainable, secure and within scope. Do not change files.", reviewerHandoff.Id);
                     task.Execution.ReviewerSummary = review.Summary;
                     if (!review.Approved) await RejectReviewAsync(AgentRole.Reviewer, review, workspace, context);
                     await _stateGate.WaitAsync(ct);
@@ -506,6 +596,12 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 {
                     var error = integrationCommitted ? PostIntegrationFailure + ex.Message : ex.Message;
                     var developerBlocked = ex is AgentBlockedException blocker && blocker.Role == implementer;
+                    var timeoutCheckpoint = false;
+                    if ((ex is TimeoutException or System.Text.Json.JsonException or InvalidDataException) && lastWorkspace is not null)
+                    {
+                        try { timeoutCheckpoint = WorkspaceManager.Changes(lastWorkspace, task).Count > 0; }
+                        catch (Exception checkpointError) when (checkpointError is IOException or InvalidOperationException or InvalidDataException) { }
+                    }
                     var unownedChange = unownedDeveloperChange ? ex as UnownedPathException : null;
                     if (unownedChange is not null && lastWorkspace is not null)
                     {
@@ -581,7 +677,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             : ex is OperationCanceledException ? FailureKind.Interrupted : FailureKind.Infrastructure;
                         task.RevisionFeedback = feedbackItems.TakeLast(10).ToList();
                         if (lastWorkspace is not null)
-                            task.ReworkWorkspace = ex is RevisionRequiredException || preserveBlockedWorkspace
+                            task.ReworkWorkspace = ex is RevisionRequiredException || preserveBlockedWorkspace || timeoutCheckpoint
                                 ? Path.GetFileName(lastWorkspace.Root) : null;
                         if (ex is RevisionRequiredException { ReportedBy: null })
                             await bugs.ReportAsync(state, task, null, error);
@@ -605,14 +701,17 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
 
     private async Task<string> VerifyAsync(IEnumerable<CommandSpec> specifications, string root, string task,
         EventJournal journal, CancellationToken ct, List<VerificationRecord>? checks = null, DockerPostgresLease? postgres = null, bool synchronizeChecks = false,
-        string? dataDirectory = null)
+        string? dataDirectory = null, LocalProbeBootstrap? probeBootstrap = null)
     {
         var evidence = new List<object>();
         foreach (var command in specifications)
         {
             await journal.AppendAsync("verification.started", task, "orchestrator", new { root, command });
-            var environment = dataDirectory is null ? postgres?.Environment : ApplicationDataDirectory.ForProbe(dataDirectory, postgres);
+            string? probePassword = null;
+            var environment = dataDirectory is null ? postgres?.Environment : ApplicationDataDirectory.ForProbe(dataDirectory, postgres, probeBootstrap, out probePassword);
             var result = await commands.RunAsync(command, root, ct, environment);
+            if (probePassword is not null) result = result with { Output = result.Output.Replace(probePassword, "[REDACTED]", StringComparison.Ordinal),
+                ServiceProbeResult = result.ServiceProbeResult is { } raw ? JsonSerializer.Deserialize<JsonElement>(raw.GetRawText().Replace(probePassword, "[REDACTED]", StringComparison.Ordinal)) : null };
             if (postgres is not null) result = result with { Output = postgres.Redact(result.Output) };
             await journal.AppendAsync("verification.finished", task, "orchestrator", result);
             var directResult = result.ServiceProbeResult;

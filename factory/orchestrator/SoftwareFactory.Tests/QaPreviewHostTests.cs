@@ -1,0 +1,241 @@
+using System.Net;
+using System.Net.Sockets;
+using SoftwareFactory.Core;
+using Xunit;
+
+namespace SoftwareFactory.Tests;
+
+public sealed class QaPreviewHostTests
+{
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestoredCandidatePreparesViteFromLockfileBeforeLaunching(bool hasLockfile)
+    {
+        using var f = new Fixture();
+        var project = f.Store.ProjectPath("proj1");
+        var candidate = FactoryStore.SafePath(project, "candidate");
+        var frontend = FactoryStore.SafePath(candidate, "src/frontend");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(frontend, "package.json"), "{}");
+        if (hasLockfile) FactoryStore.AtomicWrite(FactoryStore.SafePath(frontend, "package-lock.json"), "{}");
+        f.Commands.OnRun = (command, root) =>
+        {
+            Assert.Equal(candidate, root);
+            Assert.Equal("npm", command.FileName);
+            Assert.Equal("src/frontend", command.WorkingDirectory);
+            Assert.Equal(new[] { "ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund" }, command.Arguments);
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(frontend, "node_modules/vite/bin/vite.js"), """
+                require('node:http').createServer((q,s)=>s.end('vite ready'))
+                    .listen(Number(process.argv[3]),'127.0.0.1');
+                """);
+            return new CommandResult(0, "");
+        };
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var plan = new LocalDeployment
+        {
+            Services = [new("frontend", new("node", ["node_modules/vite/bin/vite.js", "--port", port.ToString()],
+                "src/frontend"), $"http://127.0.0.1:{port}/", 10)],
+        };
+        if (!hasLockfile)
+        {
+            var error = await Assert.ThrowsAsync<IOException>(() =>
+                QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None));
+            Assert.Contains("npm lockfile", error.Message);
+            Assert.Empty(f.Commands.Calls);
+            return;
+        }
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        preview.EnsureAlive();
+        Assert.Single(f.Commands.Calls);
+        Assert.True(File.Exists(FactoryStore.SafePath(project, ".factory/qa-runtime.json")));
+    }
+
+    [Fact]
+    public async Task CandidateUsesDisposableDataAndRemovesItsRouteOnStop()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var candidate = FactoryStore.SafePath(root, "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "app.mjs"), "import http from 'node:http'; http.createServer((q,s)=>s.end(process.env.FACTORY_DATA_DIR+'|'+process.env.VITE_BASE_PATH)).listen(Number(process.argv[2]),'127.0.0.1');");
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("frontend", new("node", ["app.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 10)];
+        var route = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
+        string? temporaryData = null;
+        await using (var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None))
+        {
+            Assert.True(File.Exists(route));
+            using var http = new HttpClient();
+            var response = await http.GetStringAsync($"http://127.0.0.1:{port}/app/proj1/dev/");
+            var parts = response.Split('|'); temporaryData = parts[0];
+            Assert.True(Directory.Exists(temporaryData));
+            Assert.Equal("/app/proj1/dev/", parts[1]);
+            Assert.NotEqual(EnvironmentDataDirectories.GetOrCreate(f.Store, "proj1", FactoryEnvironment.Dev), temporaryData);
+            preview.EnsureAlive();
+        }
+        Assert.False(File.Exists(route));
+        Assert.False(Directory.Exists(temporaryData));
+        using var after = new TcpListener(IPAddress.Loopback, port); after.Start();
+    }
+    [Fact]
+    public async Task OccupiedPortsAreReplacedInPreviewCommandsRouteAndProxy()
+    {
+        using var f = new Fixture();
+        var candidate = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "app.mjs"), """
+            import http from 'node:http';
+            const args = process.argv.slice(2);
+            const port = args[0] === '--urls' ? new URL(args[1]).port : args[1];
+            http.createServer((q,s)=>s.end(process.env.VITE_API_PROXY_TARGET || 'backend'))
+                .listen(Number(port),'127.0.0.1');
+            """);
+        using var occupiedFrontend = new TcpListener(IPAddress.Loopback, 0);
+        using var occupiedBackend = new TcpListener(IPAddress.Loopback, 0);
+        occupiedFrontend.Start();
+        occupiedBackend.Start();
+        var frontendPort = ((IPEndPoint)occupiedFrontend.LocalEndpoint).Port;
+        var backendPort = ((IPEndPoint)occupiedBackend.LocalEndpoint).Port;
+        var backendOrigin = $"http://127.0.0.1:{backendPort}";
+        var plan = new LocalDeployment
+        {
+            Services =
+            [
+                new("backend", new("node", ["app.mjs", "--urls", backendOrigin]), backendOrigin + "/api/health", 10),
+                new("frontend", new("node", ["app.mjs", "--port", frontendPort.ToString()]), $"http://127.0.0.1:{frontendPort}/", 10),
+            ]
+        };
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        var route = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), ".factory/qa-runtime.json");
+        using var document = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(route));
+        var services = document.RootElement.GetProperty("services");
+        var backend = new Uri(services[0].GetProperty("healthUrl").GetString()!);
+        var frontend = new Uri(services[1].GetProperty("healthUrl").GetString()!);
+        Assert.NotEqual(backendPort, backend.Port);
+        Assert.NotEqual(frontendPort, frontend.Port);
+        Assert.NotEqual(backend.Port, frontend.Port);
+        Assert.Equal(backendOrigin, plan.Services[0].Command.Arguments[2]);
+        using var http = new HttpClient();
+        Assert.Equal("backend", await http.GetStringAsync(backend));
+        Assert.Equal(backend.GetLeftPart(UriPartial.Authority), await http.GetStringAsync(new Uri(frontend, preview.BasePath)));
+        using var oldFrontend = new TcpClient();
+        using var oldBackend = new TcpClient();
+        await oldFrontend.ConnectAsync(IPAddress.Loopback, frontendPort);
+        await oldBackend.ConnectAsync(IPAddress.Loopback, backendPort);
+    }
+
+    [Fact]
+    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/frontend/app.txt"), "frontend");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "preview.mjs"),
+            "import http from 'node:http'; http.createServer((q,s)=>s.end('candidate')).listen(Number(process.argv[2]),'127.0.0.1');");
+        using var a = new TcpListener(IPAddress.Loopback, 0); a.Start(); var appPort = ((IPEndPoint)a.LocalEndpoint).Port; a.Stop();
+        using var b = new TcpListener(IPAddress.Loopback, 0); b.Start(); var publicPort = ((IPEndPoint)b.LocalEndpoint).Port; b.Stop();
+        using var router = new HttpListener();
+        router.Prefixes.Add($"http://127.0.0.1:{publicPort}/"); router.Start();
+        var reply = Task.Run(async () =>
+        {
+            var request = await router.GetContextAsync();
+            var runtime = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
+            using var doc = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(runtime));
+            request.Response.Headers.Add("X-Factory-QA-Session", doc.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString());
+            request.Response.StatusCode = 200; request.Response.Close();
+        });
+        var sawQa = false;
+        f.Agents.OnRun = request =>
+        {
+            if (request.Role == AgentRole.Deployer && request.Purpose == "consultation")
+                return Task.FromResult(new AgentResult { Summary = "Temporary candidate", Deployment = new LocalDeployment
+                { Services = [new("frontend", new("node", ["preview.mjs", appPort.ToString()]), $"http://127.0.0.1:{appPort}/", 10)] } });
+            if (request.Role == AgentRole.Qa)
+            {
+                sawQa = true;
+                Assert.Contains($"HOST QA PREVIEW: the candidate from this workspace is running at http://127.0.0.1:{publicPort}/app/proj1/dev/", request.Prompt);
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        var orchestrator = new FactoryOrchestrator(f.Store,
+            new FactoryOptions { PublicAppOrigin = $"http://127.0.0.1:{publicPort}" }, f.Agents, f.Commands);
+        await orchestrator.PlanAsync("proj1");
+        var state = await orchestrator.RunAsync("proj1", true);
+        await reply.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(sawQa);
+        Assert.Equal(WorkStatus.Done, Assert.Single(state.Plan!.Tasks).Status);
+        Assert.Null(state.Deployment.Plan);
+        Assert.False(File.Exists(FactoryStore.SafePath(root, ".factory/qa-runtime.json")));
+    }
+
+    [Fact]
+    public async Task MissingPreviewPlanPreservesCandidateAndExplainsFailure()
+    {
+        using var f = new Fixture();
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "src/frontend/app.txt"), "frontend");
+        f.Agents.OnRun = request =>
+        {
+            if (request.Role == AgentRole.Deployer && request.Purpose == "consultation")
+            {
+                Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions);
+                return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Frontend launch command is missing" });
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        var orchestrator = new FactoryOrchestrator(f.Store,
+            new FactoryOptions { PublicAppOrigin = "http://127.0.0.1:5099" }, f.Agents, f.Commands);
+        await orchestrator.PlanAsync("proj1");
+        var state = await orchestrator.RunAsync("proj1", true);
+        var task = Assert.Single(state.Plan!.Tasks);
+        Assert.Contains("Cannot prepare temporary QA preview", task.Error);
+        Assert.Contains("Frontend launch command is missing", task.Error);
+        Assert.NotNull(task.ReworkWorkspace);
+        Assert.Null(state.Deployment.Plan);
+    }
+
+    [Fact]
+    public void TemporaryPlanDoesNotRequireProductionDeploymentScripts()
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.Verification.Clear();
+        plan.LaunchVerification.Clear();
+        plan.StageServices.Clear();
+        DeploymentValidator.ValidatePreview(plan);
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+        plan.Services[0] = new("backend", new("node", ["app.mjs"]), "http://example.com:8080/");
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.ValidatePreview(plan));
+    }
+
+    [Fact]
+    public async Task CrashReportsServiceExitAndRedactedOutput()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var candidate = FactoryStore.SafePath(root, "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "crash.mjs"),
+            "import http from 'node:http'; http.createServer((q,s)=>s.end('ok')).listen(Number(process.argv[2]),'127.0.0.1'); setTimeout(()=>{console.error('Fatal error. Internal CLR error. (0x80131506)'); console.error('password='+process.env.App__Password); console.error('token=private-value'); process.exit(42)},1200);");
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["crash.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 10)];
+        plan.ProbeBootstrap = new("App__Login", "App__Password");
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        await Task.Delay(1800);
+        var failure = Assert.Throws<IOException>(() => preview.EnsureAlive());
+        Assert.Contains("Service: backend", failure.Message);
+        Assert.Contains("exited with code 42", failure.Message);
+        Assert.Contains("Internal CLR error. (0x80131506)", failure.Message);
+        Assert.Contains("password=[REDACTED]", failure.Message);
+        Assert.Contains("token=[REDACTED]", failure.Message);
+        Assert.DoesNotContain(QaPreviewHost.TestPassword, failure.Message);
+        Assert.DoesNotContain("private-value", failure.Message);
+    }
+
+}

@@ -11,13 +11,17 @@ internal static class ProjectBoard
         var decisions = state.Feedback.Receipts.SelectMany(receipt => receipt.Notes.Where(n => n.Submission is not null)
             .Select(n => (n.Submission!.Id, Receipt: receipt, Decision: receipt.Decisions.FirstOrDefault(d => d.NoteId == n.Id))))
             .GroupBy(pair => pair.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal);
-        var submissions = entries.Select(item =>
+        var submissions = entries.Where(item => item.ReplyTo is null).Select(item =>
         {
             var saved = decisions.GetValueOrDefault(item.Id);
-            var ids = saved.Decision?.TaskIds ?? [];
-            var done = saved.Decision?.Outcome == FeedbackOutcome.Accepted && ids.Count > 0 && ids.All(id => StatusOf(id) == WorkStatus.Done);
+            var reply = entries.Where(entry => entry.ReplyTo == "owner-" + item.Id).OrderByDescending(entry => entry.CreatedAt).FirstOrDefault();
+            var replyDecision = reply is null ? null : decisions.GetValueOrDefault(reply.Id).Decision;
+            var effective = replyDecision ?? saved.Decision;
+            var ids = effective?.TaskIds ?? [];
+            var done = effective?.Outcome == FeedbackOutcome.Accepted && ids.Count > 0 && ids.All(id => StatusOf(id) == WorkStatus.Done);
             return new BoardSubmission(item.Id, item.Kind, item.Title, item.Description, item.CreatedAt, item.ImageMimeType is not null,
-                saved.Decision?.Outcome, FactoryDiagnostics.Clip(saved.Decision?.Reason), ids, done);
+                effective?.Outcome, FactoryDiagnostics.Clip(effective?.Reason), ids, done,
+                effective?.Outcome == FeedbackOutcome.NeedsClarification && (reply is null || replyDecision is not null));
         }).ToArray();
         var acceptedByTask = submissions.Where(s => s.Outcome == FeedbackOutcome.Accepted)
             .SelectMany(s => s.TaskIds.Select(id => (TaskId: id, Submission: s))).ToLookup(pair => pair.TaskId, pair => pair.Submission, StringComparer.Ordinal);
@@ -71,13 +75,30 @@ internal static class ProjectBoard
                 FeedbackOutcome.Accepted => submission.Done ? null : "Przyjęte do realizacji",
                 FeedbackOutcome.AlreadyDone => "Już zrealizowane wcześniej",
                 FeedbackOutcome.NotRelevant => "Nie zakwalifikowano do realizacji",
-                FeedbackOutcome.NeedsClarification => "Wymaga wyjaśnienia",
+                FeedbackOutcome.NeedsClarification => submission.AwaitingReply ? "Wymaga wyjaśnienia" : "Odpowiedź oczekuje na analizę",
                 _ => "Oczekuje na analizę"
             };
             cards.Add(new($"owner-{submission.Id}", $"OWNER-{submission.Id[..8].ToUpperInvariant()}", submission.Kind, submission.Title, null, column,
                 "Owner", sprints.FirstOrDefault(s => s.TaskIds.Any(submission.TaskIds.Contains))?.Id ?? saved.Receipt?.SprintId,
                 submission.Done, note, null, [], [], submission.TaskIds, [submission.Id]));
         }
+        cards = cards.Select(card =>
+        {
+            var replies = entries.Where(item => item.ReplyTo == card.Id || card.SubmissionIds.Any(id => item.ReplyTo == "owner-" + id))
+                .OrderBy(item => item.CreatedAt).ToArray();
+            var last = replies.LastOrDefault();
+            var latestDecision = last is null ? null : decisions.GetValueOrDefault(last.Id).Decision;
+            var discussion = replies.SelectMany(item =>
+            {
+                var response = decisions.GetValueOrDefault(item.Id).Decision;
+                var owner = new BoardComment(item.Id, item.CreatedAt, "Owner", "comment", item.Description, null);
+                return response?.Outcome == FeedbackOutcome.NeedsClarification
+                    ? new[] { owner, new BoardComment("question-" + item.Id, null, "Architect", "question", response.Reason, null) }
+                    : new[] { owner };
+            });
+            return card with { Comments = (card.Comments ?? []).Concat(discussion).ToArray(),
+                NeedsReply = latestDecision?.Outcome == FeedbackOutcome.NeedsClarification };
+        }).ToList();
         return new(cards, Count("task"), Count("bug"), submissions);
 
         WorkStatus StatusOf(string id) => id == "deployment" ? state.Deployment.Status : tasksById.GetValueOrDefault(id)?.Status ?? WorkStatus.Pending;
@@ -128,9 +149,9 @@ internal sealed record BoardCard(string Id, string Number, string Kind, string T
     string? SprintId, bool Completed, string? Note, string? Error, IReadOnlyList<string> AcceptanceCriteria, IReadOnlyList<string> Dependencies,
     IReadOnlyList<string> RelatedIds, IReadOnlyList<string> SubmissionIds, CodeQualityReference? CodeQuality = null, UsageTotals? Usage = null,
     DateTimeOffset? StartTask = null, DateTimeOffset? EndTask = null, DateTimeOffset? SessionStart = null, DateTimeOffset? SessionEnd = null,
-    IReadOnlyList<BoardComment>? Comments = null);
+    IReadOnlyList<BoardComment>? Comments = null, bool NeedsReply = false);
 internal sealed record BoardComment(string Id, DateTimeOffset? At, string Author, string Kind, string Body, int? Attempt);
 internal sealed record BoardCounts(int Open, int Total, int Completed);
 internal sealed record BoardView(IReadOnlyList<BoardCard> Cards, BoardCounts Tasks, BoardCounts Bugs, IReadOnlyList<BoardSubmission> Submissions);
 internal sealed record BoardSubmission(string Id, string Kind, string Title, string Description, DateTimeOffset CreatedAt, bool HasScreenshot,
-    FeedbackOutcome? Outcome, string? Reason, IReadOnlyList<string> TaskIds, bool Done);
+    FeedbackOutcome? Outcome, string? Reason, IReadOnlyList<string> TaskIds, bool Done, bool AwaitingReply);

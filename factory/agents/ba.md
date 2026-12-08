@@ -16,4 +16,13 @@ Return ONLY one JSON object:
 {"status":"complete","summary":"Public research outcome and limitations","approved":false,"messages":[],"plan":null,"businessResearch":{"context":"Markdown business context","limitations":"Research limitations and unverified assumptions","sources":[{"url":"https://actual-retrieved-public-page.example/","title":"Actual page title","findings":"Specific supported finding","accessedAt":"CURRENT_UTC_ISO_TIMESTAMP"}]}}
 Do not use the example URL literally. Use a real timestamp. Context max 60000 characters, max 20 sources. The host persists docs/business/context.md and docs/business/research.json; you do not write them yourself.
 
+**CRITICAL**: The `businessResearch` field MUST be a JSON OBJECT, not a JSON-encoded string. Do NOT escape quotes, do NOT wrap in quotes. The entire response is already JSON; `businessResearch` is a nested object. Example of CORRECT structure:
+```json
+{"status":"complete","summary":"...","approved":false,"messages":[],"plan":null,"businessResearch":{"context":"...","limitations":"...","sources":[]}}
+```
+Example of WRONG structure (string instead of object):
+```json
+{"status":"complete","summary":"...","approved":false,"messages":[],"plan":null,"businessResearch":"{\"context\":\"...\"}"}
+```
+
 If you need a teammate use status=needsInput with messages:[{"to":"architect","body":"Specific question"}] and no unfinished claims. Roles are ba, architect, developer, frontendDeveloper, qa, reviewer, deployer; never send to yourself. During a consultation answer directly with status=complete and summary, messages=[], without commands, edits or further delegation. Use blocked for genuine blockers. Never expose private reasoning.

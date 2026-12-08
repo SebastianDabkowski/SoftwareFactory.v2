@@ -98,7 +98,7 @@ export type Session = { account: Account | null };
 export type AdminAccounts = { inviteAvailable: boolean; accounts: Account[] };
 export const sessionEnded = 'factory-session-ended';
 
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function fetchResult(path: string, options: RequestInit = {}): Promise<Response> {
   const response = await fetch(`/api${path}`, { cache: 'no-store', ...options });
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login' && !options.signal?.aborted)
@@ -106,7 +106,15 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     const problem = await response.json().catch(() => null) as { title?: string } | null;
     throw new Error(problem?.title || `Błąd połączenia z panelem (HTTP ${response.status}).`);
   }
-  return response.json() as Promise<T>;
+  return response;
+}
+
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  return (await fetchResult(path, options)).json() as Promise<T>;
+}
+
+export async function downloadProjectCode(project: string, signal: AbortSignal): Promise<Blob> {
+  return (await fetchResult(`/projects/${encodeURIComponent(project)}/source.zip`, { signal })).blob();
 }
 
 export function postJson<T>(path: string, body: object = {}) {

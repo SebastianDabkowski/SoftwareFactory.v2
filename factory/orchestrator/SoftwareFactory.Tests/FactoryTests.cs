@@ -469,6 +469,39 @@ public sealed class FactoryTests
         Assert.Empty(result.Bugs);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QaConfigurationBlockConsultsArchitectOnceAndPassesAdviceToQa(bool configurationFixed)
+    {
+        using var f = new Fixture();
+        const string finding = "The CSV link is not configured in the disposable preview.";
+        const string advice = "Set VITE_DEMO_CSV_URL for the dev preview and rerun the hosted CSV import with a test fixture.";
+        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxQaRetries = 1 }, f.Agents, f.Commands);
+        var qaCalls = 0;
+        f.Agents.OnRun = request => Task.FromResult(request switch
+        {
+            { Role: AgentRole.Architect, Purpose: "consultation" } => new AgentResult { Summary = advice },
+            { Role: AgentRole.Qa } when ++qaCalls == 1 || !configurationFixed => new AgentResult { Status = "blocked", Summary = finding },
+            _ => f.Agents.Default(request)
+        });
+        await orchestrator.PlanAsync("proj1");
+
+        var result = await orchestrator.RunAsync("proj1", true);
+
+        Assert.Equal(configurationFixed ? ProjectStatus.Completed : ProjectStatus.Blocked, result.Status);
+        var task = Assert.Single(result.Plan!.Tasks);
+        Assert.Equal(1, task.Attempts);
+        Assert.Contains(task.Comments, comment => comment.Author == AgentRole.Architect && comment.Body == advice);
+        var architect = Assert.Single(f.Agents.Calls, request => request is { Role: AgentRole.Architect, Purpose: "consultation" });
+        Assert.Contains(finding, architect.Prompt);
+        var qa = f.Agents.Calls.Where(request => request.Role == AgentRole.Qa).ToArray();
+        Assert.Equal(2, qa.Length);
+        Assert.All(qa, request => Assert.Equal(architect.WorkingDirectory, request.WorkingDirectory));
+        Assert.Contains(advice, qa[1].Prompt);
+        Assert.Equal(configurationFixed ? 1 : 0, f.Agents.Calls.Count(request => request.Role == AgentRole.Reviewer));
+    }
+
     [Fact]
     public async Task PersistentQaEnvironmentBlockExhaustsThreeRetriesWithoutUnlockingDependents()
     {
@@ -565,6 +598,34 @@ public sealed class FactoryTests
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
         var history = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Equal(!hasSelfFixFeedback, history.Contains("task.qa.resumed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task LegacyEmptyQaReportResumesOnTheExactCandidateAfterHostChecks()
+    {
+        using var f = new Fixture();
+        f.Agents.OnRun = r => r.Role == AgentRole.Qa
+            ? throw new InvalidDataException("Pi returned no final assistant text.")
+            : Task.FromResult(f.Agents.Default(r));
+        await f.Orchestrator.PlanAsync("proj1");
+        var blocked = await f.Orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, blocked.Status);
+        Assert.Single(blocked.Plan!.Tasks).ReworkWorkspace = null;
+        f.Store.Save(blocked);
+
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Qa)
+            {
+                Assert.Contains("restored the candidate", r.Prompt);
+                Assert.True(File.Exists(Path.Combine(r.WorkingDirectory, "src", r.TaskId, "code.txt")));
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var resumed = await f.Orchestrator.RunAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, resumed.Status);
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Developer);
+        Assert.Equal(2, f.Agents.Calls.Count(r => r.Role == AgentRole.Qa));
     }
 
     [Fact]

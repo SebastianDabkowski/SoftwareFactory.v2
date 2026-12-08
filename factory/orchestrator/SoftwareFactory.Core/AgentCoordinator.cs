@@ -2,6 +2,14 @@ namespace SoftwareFactory.Core;
 
 public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options, IAgentRunner runner, EventJournal journal)
 {
+    private const string QaPreviewPlanningPurpose = "qa-preview-planning";
+    private const string QaPreviewPlanningInstructions = "You are the Deployer planning a temporary QA preview only. "
+        + "Inspect only the supplied candidate workspace read-only. Do not execute commands, edit files, start services, delegate, or use production data. "
+        + "Do not prepare deployment scripts, launch probes, or a deployment handoff. The host runs the preview and QA checks. "
+        + "Return only one JSON object with a non-empty summary in English, approved=false, and messages=[]. "
+        + "For success use status=complete and include deployment with a non-empty services array. "
+        + "If a working plan cannot be determined, use status=blocked, deployment=null, and explain the exact missing prerequisite in summary.";
+
     private const string TeamLanguage = "Write all agent-to-agent communication in English: messages[].body, technical handoffs, and consultation/scope-review answers in summary. "
         + "Do not translate user inputs, verbatim evidence, or explicitly user-facing deliverables that require another language. Team messages are logged; never include secrets or private reasoning.";
 
@@ -74,22 +82,39 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         throw new InvalidOperationException($"{role}: conversation round limit reached.");
     }
 
+    internal async Task<AgentResult> AdviseQaConfigurationAsync(string taskId, string workspace, string finding, CancellationToken ct)
+    {
+        var message = await RecordMessageAsync(AgentRole.Qa, AgentRole.Architect, taskId, finding, "consultation");
+        var answer = await InvokeAsync(AgentRole.Architect, taskId, workspace,
+            "QA CONFIGURATION CONSULTATION ONLY. Inspect the candidate read-only. Do not execute commands, edit files, delegate, or approve QA. "
+            + "Identify the missing or invalid setting and where it is supplied to the dev preview. Distinguish application changes from preview or host configuration. "
+            + "Name who should act, the smallest safe change, and the exact check QA must rerun. "
+            + "If the issue is a missing VITE_DEMO_CSV_URL and a synthetic profile CSV satisfies the test, return qaPreviewFixture=\"demo-csv\". "
+            + "The host supplies the URL for that fixture and restarts the isolated dev preview. Omit qaPreviewFixture for other cases. "
+            + "Do not invent endpoints, include secret values, use production data, or waive checks. "
+            + "Return status=complete, approved=false, messages=[] and a concrete, nonempty summary in English.\n\nQA report:\n" + message.Body,
+            ct, purpose: "consultation", relatedMessageId: message.Id);
+        if (answer.Status != "complete" || answer.Approved || answer.Messages.Count != 0 || string.IsNullOrWhiteSpace(answer.Summary))
+            throw new InvalidDataException("QA configuration consultation requires a direct Architect answer without approval or delegation.");
+        await RecordMessageAsync(AgentRole.Architect, AgentRole.Qa, taskId, answer.Summary, "consultation", message.Id);
+        return answer;
+    }
+
     internal async Task<LocalDeployment> PlanQaPreviewAsync(string taskId, string workspace, string project, CancellationToken ct)
     {
         var result = await InvokeAsync(AgentRole.Deployer, taskId, workspace,
-            "QA PREVIEW PLANNING ONLY. Inspect the current candidate read-only and return status=complete, messages=[], "
-            + "deployment:{services:[{name,command:{fileName,arguments,workingDirectory,timeoutSeconds},healthUrl,startupTimeoutSeconds}], "
-            + "postgres?,probeBootstrap?}. This is a temporary QA plan, not a deployment or approval. "
-            + "Use direct foreground processes and distinct free loopback ports; do not execute commands, edit files, start services or use production data. "
-            + "Use the existing built candidate and dependencies; paths are relative to the workspace. "
+            "For a successful plan, deployment must contain services:[{name,command:{fileName,arguments,workingDirectory,timeoutSeconds},"
+            + "healthUrl,startupTimeoutSeconds}]. Use direct foreground processes and distinct free loopback ports. "
+            + "Use the existing built candidate and dependencies; workingDirectory is relative to the workspace and relative argument paths resolve from workingDirectory. "
             + "A service named frontend must serve the application at the host-provided VITE_BASE_PATH, and proxy API requests to the candidate backend. "
             + "The host supplies VITE_API_PROXY_TARGET and CRM_API_PROXY_TARGET with the candidate backend origin. "
             + "For Vite use node with node_modules/vite/bin/vite.js in src/frontend and explicit --host 127.0.0.1 --port, --strictPort and --base /app/" + project + "/dev/. "
-            + "For backend use dotnet and the actual project with --urls bound to loopback. "
-            + "Use FACTORY_DATA_DIR for disposable data; declare postgres and probeBootstrap only if needed. No secrets. "
-            + $"The host validates, starts and checks the services, then exposes only the current candidate at /app/{project}/dev/. "
-            + "If a working plan cannot be determined from the candidate, explain the exact missing prerequisite in summary and return status=blocked.",
-            ct, purpose: "consultation");
+            + "For an ASP.NET Core project use fileName=dotnet with arguments [\"run\", \"--project\", \"<actual .csproj path>\", \"--no-launch-profile\", \"--\", \"--urls\", \"http://127.0.0.1:<port>\"]. "
+            + "Match the loopback binding to the healthUrl port and use the real project path relative to workingDirectory. "
+            + "Never pass a .csproj as the first dotnet argument; direct execution takes a compiled .dll instead. "
+            + "Use FACTORY_DATA_DIR for disposable data; include deployment.postgres and deployment.probeBootstrap only if needed. No secrets. "
+            + $"The host validates, starts and checks the services, then exposes only the current candidate at /app/{project}/dev/.",
+            ct, purpose: QaPreviewPlanningPurpose);
         if (result.Status == "blocked") throw new AgentBlockedException(AgentRole.Deployer, result);
         if (result.Status != "complete" || result.Messages.Count != 0 || result.Deployment is null)
             throw new InvalidDataException("QA preview planning requires a complete Deployer response with deployment services and no messages.");
@@ -128,8 +153,11 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         string? purpose = null, string? relatedMessageId = null, IReadOnlyList<FeedbackImageReference>? feedbackImages = null)
     {
         var rolePath = FactoryStore.SafePath(store.AgentsPath, role.ToString().ToLowerInvariant() + ".md");
-        var instructions = await File.ReadAllTextAsync(rolePath, ct) + "\n" + TeamLanguage;
-        if (purpose is "consultation" or "scope-review") instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
+        var instructions = (purpose == QaPreviewPlanningPurpose
+            ? QaPreviewPlanningInstructions
+            : await File.ReadAllTextAsync(rolePath, ct)) + "\n" + TeamLanguage;
+        if (purpose is "consultation" or "scope-review" or QaPreviewPlanningPurpose)
+            instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
         else if (prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
             instructions += "\nPROJECT_WIDE_SCOPE OVERRIDE: the operator grants access to all project source files in this isolated workspace, including hidden files and files named in other tasks. Do not request scope for them. Do not access factory state, history, generated runtime data or other workspaces. Keep work relevant and preserve review and verification.";
         var request = new AgentRequest(role, taskId, workspace, instructions, prompt)

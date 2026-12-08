@@ -171,6 +171,7 @@ public sealed class AgentResult
     public TaskScopeRequest? ScopeRequest { get; set; }
     public DeploymentSourceRegression? SourceRegression { get; set; }
     public RuntimeLogReview? LogReview { get; set; }
+    public string? QaPreviewFixture { get; set; }
 }
 
 public sealed record TaskScopeRequest(List<string> Paths, string Reason, string? BugId = null);

@@ -25,7 +25,7 @@ public static class QaPublicAddress
         return entries[0] == session ? "matched" : "different session";
     }
 
-    public static async Task VerifyAsync(Uri url, string session, CancellationToken ct)
+    public static async Task VerifyAsync(Uri url, string session, CancellationToken ct, string? mediaType = null)
     {
         using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
@@ -52,6 +52,8 @@ public static class QaPublicAddress
                 }
                 throw new IOException(message);
             }
+            if (mediaType is not null && response.Content.Headers.ContentType?.MediaType != mediaType)
+                throw new IOException($"Public QA preview {url} did not return the expected content type {mediaType}.");
         }
         catch (HttpRequestException ex) { throw new IOException($"Cannot reach public QA preview {url}: {ex.Message}", ex); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"Public QA preview {url} did not respond within 15 seconds."); }

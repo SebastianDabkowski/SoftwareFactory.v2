@@ -130,46 +130,76 @@ public sealed class QaPreviewHostTests
         await oldBackend.ConnectAsync(IPAddress.Loopback, backendPort);
     }
 
-    [Fact]
-    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan(bool needsFixture)
     {
         using var f = new Fixture();
         var root = f.Store.ProjectPath("proj1");
         FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/frontend/app.txt"), "frontend");
         FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "preview.mjs"),
-            "import http from 'node:http'; http.createServer((q,s)=>s.end('candidate')).listen(Number(process.argv[2]),'127.0.0.1');");
+            "import http from 'node:http'; http.createServer((q,s)=>s.end(process.env.VITE_DEMO_CSV_URL || 'candidate')).listen(Number(process.argv[2]),'127.0.0.1');");
         using var a = new TcpListener(IPAddress.Loopback, 0); a.Start(); var appPort = ((IPEndPoint)a.LocalEndpoint).Port; a.Stop();
         using var b = new TcpListener(IPAddress.Loopback, 0); b.Start(); var publicPort = ((IPEndPoint)b.LocalEndpoint).Port; b.Stop();
         using var router = new HttpListener();
         router.Prefixes.Add($"http://127.0.0.1:{publicPort}/"); router.Start();
+        var fixtureUrl = $"http://127.0.0.1:{publicPort}/app/proj1/dev/_factory-qa/leads.csv";
+        var runtime = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
+        var sessions = new List<string>();
         var reply = Task.Run(async () =>
         {
-            var request = await router.GetContextAsync();
-            var runtime = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
-            using var doc = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(runtime));
-            request.Response.Headers.Add("X-Factory-QA-Session", doc.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString());
-            request.Response.StatusCode = 200; request.Response.Close();
+            for (var i = 0; i < (needsFixture ? 3 : 1); i++)
+            {
+                var request = await router.GetContextAsync();
+                using var doc = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(runtime));
+                var session = doc.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString()!;
+                sessions.Add(session);
+                request.Response.Headers.Add("X-Factory-QA-Session", session);
+                if (request.Request.Url!.AbsoluteUri == fixtureUrl)
+                {
+                    Assert.Equal("demo-csv", doc.RootElement.GetProperty("fixture").GetString());
+                    request.Response.ContentType = "text/csv";
+                }
+                request.Response.StatusCode = 200; request.Response.Close();
+            }
         });
-        var sawQa = false;
-        f.Agents.OnRun = request =>
+        var qaCalls = 0;
+        f.Agents.OnRun = async request =>
         {
-            if (request.Role == AgentRole.Deployer && request.Purpose == "consultation")
-                return Task.FromResult(new AgentResult { Summary = "Temporary candidate", Deployment = new LocalDeployment
-                { Services = [new("frontend", new("node", ["preview.mjs", appPort.ToString()]), $"http://127.0.0.1:{appPort}/", 10)] } });
+            if (request.Role == AgentRole.Deployer)
+                return new AgentResult { Summary = "Temporary candidate", Deployment = new LocalDeployment
+                { Services = [new("frontend", new("node", ["preview.mjs", appPort.ToString()]), $"http://127.0.0.1:{appPort}/", 10)] } };
+            if (request.Role == AgentRole.Architect && request.Purpose == "consultation")
+                return new AgentResult { Summary = "Use an isolated demo CSV and verify the import.", QaPreviewFixture = "demo-csv" };
             if (request.Role == AgentRole.Qa)
             {
-                sawQa = true;
+                qaCalls++;
                 Assert.Contains($"HOST QA PREVIEW: the candidate from this workspace is running at http://127.0.0.1:{publicPort}/app/proj1/dev/", request.Prompt);
+                if (needsFixture && qaCalls == 1)
+                    return new AgentResult { Status = "blocked", Summary = "VITE_DEMO_CSV_URL is not configured." };
+                if (needsFixture)
+                {
+                    Assert.Contains(fixtureUrl, request.Prompt);
+                    using var http = new HttpClient();
+                    Assert.Equal(fixtureUrl, await http.GetStringAsync($"http://127.0.0.1:{appPort}/"));
+                }
             }
-            return Task.FromResult(f.Agents.Default(request));
+            return f.Agents.Default(request);
         };
         var orchestrator = new FactoryOrchestrator(f.Store,
-            new FactoryOptions { PublicAppOrigin = $"http://127.0.0.1:{publicPort}" }, f.Agents, f.Commands);
+            new FactoryOptions { PublicAppOrigin = $"http://127.0.0.1:{publicPort}", MaxQaRetries = 0 }, f.Agents, f.Commands);
         await orchestrator.PlanAsync("proj1");
         var state = await orchestrator.RunAsync("proj1", true);
+        var task = Assert.Single(state.Plan!.Tasks);
+        Assert.True(task.Status == WorkStatus.Done, task.Error);
         await reply.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.True(sawQa);
-        Assert.Equal(WorkStatus.Done, Assert.Single(state.Plan!.Tasks).Status);
+        Assert.Equal(needsFixture ? 2 : 1, qaCalls);
+        if (needsFixture)
+        {
+            Assert.NotEqual(sessions[0], sessions[1]);
+            Assert.Equal(sessions[1], sessions[2]);
+        }
         Assert.Null(state.Deployment.Plan);
         Assert.False(File.Exists(FactoryStore.SafePath(root, ".factory/qa-runtime.json")));
     }
@@ -181,7 +211,7 @@ public sealed class QaPreviewHostTests
         FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "src/frontend/app.txt"), "frontend");
         f.Agents.OnRun = request =>
         {
-            if (request.Role == AgentRole.Deployer && request.Purpose == "consultation")
+            if (request.Role == AgentRole.Deployer && request.Purpose == "qa-preview-planning")
             {
                 Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions);
                 return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Frontend launch command is missing" });
@@ -238,4 +268,29 @@ public sealed class QaPreviewHostTests
         Assert.DoesNotContain("private-value", failure.Message);
     }
 
+    [Fact]
+    public async Task Http400KeepsPreviewUnreadyAndReportsRunningProcess()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var candidate = FactoryStore.SafePath(root, "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "not-ready.mjs"),
+            "import http from 'node:http'; http.createServer((q,s)=>{s.writeHead(400); s.end('not ready')}).listen(Number(process.argv[2]),'127.0.0.1');");
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var healthUrl = $"http://127.0.0.1:{port}/api/health";
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["not-ready.mjs", port.ToString()]), healthUrl, 3)];
+
+        var failure = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        });
+
+        Assert.Contains($"did not become ready at {healthUrl}: HTTP 400", failure.Message);
+        Assert.Contains("still running", failure.Message);
+        Assert.DoesNotContain("output reader failed", failure.Message);
+        Assert.False(File.Exists(FactoryStore.SafePath(root, ".factory/qa-runtime.json")));
+    }
 }

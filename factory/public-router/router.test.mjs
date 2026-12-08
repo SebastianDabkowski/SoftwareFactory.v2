@@ -40,6 +40,16 @@ test('routes active project frontend and API; rejects stopped and untrusted targ
     const previewResponse = await fetch(base + '/app/CRM-v1/dev/test');
     assert.equal(await previewResponse.text(), 'backend:/app/CRM-v1/dev/test');
     assert.equal(previewResponse.headers.get('x-factory-qa-session'), 'a'.repeat(32));
+    const csvPath = '/app/CRM-v1/dev/_factory-qa/leads.csv';
+    assert.equal((await fetch(base + csvPath)).status, 404);
+    preview.fixture = 'demo-csv';
+    await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(preview));
+    const csv = await fetch(base + csvPath);
+    assert.equal(csv.status, 200);
+    assert.match(csv.headers.get('content-type'), /^text\/csv/);
+    assert.equal(csv.headers.get('x-factory-qa-session'), 'a'.repeat(32));
+    assert.match(await csv.text(), /^profileUrl\nhttps:\/\/www\.linkedin\.com\/in\/factory-qa-demo-001\n$/);
+    assert.equal((await fetch(base + csvPath, { method: 'POST' })).status, 405);
     assert.equal((await fetch(base + '/app/CRM-v1/')).status, 503);
     await rm(path.join(dir, 'qa-runtime.json'));
 

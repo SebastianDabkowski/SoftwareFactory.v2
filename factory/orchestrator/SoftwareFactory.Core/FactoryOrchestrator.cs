@@ -291,10 +291,13 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     finally { _stateGate.Release(); }
                 }
 
-                async Task<AgentResult> ExecuteQaAsync(WorkspaceSnapshot workspace, string prompt, string handoffId)
+                async Task<AgentResult> ExecuteQaAsync(WorkspaceSnapshot workspace, string prompt, string handoffId,
+                    Func<string, Task<Uri>>? applyPreviewFixture)
                 {
                     var retryPrompt = prompt;
                     var stagePolicyClarified = false;
+                    var configurationConsulted = false;
+                    var configurationAdvice = "";
                     for (var retries = 0; ; retries++)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -306,6 +309,35 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             task.Execution.QaSummary = blocked.Result.Summary;
                             _ = WorkspaceManager.Changes(workspace, task);
                             preserveBlockedWorkspace = true;
+                            if (!configurationConsulted && IsQaConfigurationBlock(blocked.Result.Summary))
+                            {
+                                configurationConsulted = true;
+                                AgentResult? advice = null;
+                                try
+                                {
+                                    advice = await team.AdviseQaConfigurationAsync(task.Id, workspace.Root, blocked.Result.Summary, ct);
+                                }
+                                catch (Exception ex) when (ex is not OperationCanceledException)
+                                {
+                                    await journal.AppendAsync("task.qa.configuration.consultation.failed", task.Id, "orchestrator",
+                                        new { error = ex.GetType().Name });
+                                }
+                                if (advice is not null)
+                                {
+                                    await RecordCommentAsync(AgentRole.Architect, advice, "update");
+                                    configurationAdvice = "\n\nArchitect's configuration guidance:\n" + advice.Summary;
+                                    if (advice.QaPreviewFixture == QaPreviewHost.DemoCsvFixture && applyPreviewFixture is not null)
+                                    {
+                                        var fixtureUrl = await applyPreviewFixture(QaPreviewHost.DemoCsvFixture);
+                                        configurationAdvice += $"\nHOST APPLIED QA CONFIGURATION: VITE_DEMO_CSV_URL points to {fixtureUrl}. "
+                                            + "The host restarted the same candidate with fresh disposable data and verified the CSV route. "
+                                            + "Repeat the hosted browser check for download and import preview against this candidate before deciding.";
+                                        retryPrompt = prompt + configurationAdvice + "\nPrevious blocker:\n" + blocked.Result.Summary;
+                                        retries--; // Verify the applied configuration even when ordinary retries are disabled.
+                                        continue;
+                                    }
+                                }
+                            }
                             if (!stagePolicyClarified && blocked.Result.Summary.Contains("stage", StringComparison.OrdinalIgnoreCase)
                                 && (blocked.Result.Summary.Contains("operator", StringComparison.OrdinalIgnoreCase)
                                     || blocked.Result.Summary.Contains("odbiór", StringComparison.OrdinalIgnoreCase)
@@ -316,7 +348,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                     new { reason = "Operator stage acceptance is a later milestone; QA must independently assess the dev candidate." });
                                 retryPrompt = prompt + "\nPOLICY CLARIFICATION: Operator stage acceptance occurs only after publication and is not required for this development task's QA approval. "
                                     + "Reassess the actual candidate and the development browser evidence. State that operator stage acceptance remains pending; do not claim it happened. "
-                                    + "Reject or block if any development criterion, browser/API evidence, or product defect remains unresolved. Previous report:\n" + blocked.Result.Summary;
+                                    + "Reject or block if any development criterion, browser/API evidence, or product defect remains unresolved. Previous report:\n" + blocked.Result.Summary
+                                    + configurationAdvice;
                                 retries--; // Clarification is independent of the configured environment retries.
                                 continue;
                             }
@@ -334,7 +367,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             await Task.Delay(TimeSpan.FromSeconds(1 << retries), ct);
                             retryPrompt = prompt + $"\nQA retry {retries + 1}/{options.MaxQaRetries} on the same candidate. "
                                 + "Rerun the required checks that were blocked; do not rewrite application code to work around an environment failure. "
-                                + "Approval still requires fresh evidence for the blocked checks. Previous blocker:\n" + blocked.Result.Summary;
+                                + "Approval still requires fresh evidence for the blocked checks. Previous blocker:\n" + blocked.Result.Summary
+                                + configurationAdvice;
                         }
                     }
                 }
@@ -374,11 +408,12 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             && task.Error?.Contains("could not be converted to SoftwareFactory.Core.OutgoingMessage", StringComparison.OrdinalIgnoreCase) == true)
                             reworkFrom = workspaces.FindSafeInterruptedAttempt(state, task);
                         if (retryFailed && task.FailureKind == FailureKind.Infrastructure
-                            && task.Error?.StartsWith("Qa blocked: ", StringComparison.Ordinal) == true
+                            && (task.Error?.StartsWith("Qa blocked: ", StringComparison.Ordinal) == true
+                                || task.Error is PiAgentRunner.NoFinalTextError or PiAgentRunner.OutputLimitError)
                             && task.Execution.DeveloperSummary is { Length: > 0 } savedSummary)
                         {
-                            // Older factories did not record a QA-blocked checkpoint. Only recover
-                            // the exact attempt, and re-run host checks before asking QA again.
+                            // Older factories did not always record a QA checkpoint. Recover only the
+                            // exact attempt, then rerun the host checks before asking QA again.
                             reworkFrom ??= workspaces.FindAttempt(project, task.Id, task.Attempts);
                             var needsDeveloper = task.Comments.Any(comment => comment.Author == AgentRole.SelfFix
                                 && comment.Kind == "changesRequested" && comment.Attempt == task.Attempts);
@@ -511,7 +546,6 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     await PublishPhaseAsync(WorkPhase.Testing);
                     var qaHandoff = await team.RecordHandoffAsync(implementer, AgentRole.Qa, task.Id, developerSummary!);
                     AgentResult qa;
-                    {
                     var needsPublicQaPreview = Directory.Exists(Path.Combine(workspace.Root, "src", "frontend"))
                         || Json.Serialize(task).Contains($"/app/{project}/", StringComparison.OrdinalIgnoreCase);
                     if (needsPublicQaPreview) preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
@@ -529,34 +563,55 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             throw new InvalidOperationException("Cannot prepare temporary QA preview: " + ex.Message, ex);
                         }
                     }
-                    await using var qaPreview = qaPlan is not null
-                        ? await QaPreviewHost.StartAsync(store, project, workspace.Root, qaPlan, commands, ct, qaUrl)
-                        : null;
-                    if (qaPreview is not null)
+                    QaPreviewHost? qaPreview = null;
+                    async Task StartQaPreviewAsync(LocalDeployment plan, Uri url, string? fixture = null)
                     {
-                        await QaPublicAddress.VerifyAsync(qaUrl!, qaPreview.SessionId, ct);
+                        qaPreview = await QaPreviewHost.StartAsync(store, project, workspace.Root, plan, commands, ct, url, fixture);
+                        await QaPublicAddress.VerifyAsync(url, qaPreview.SessionId, ct);
                         qaPreview.EnsureAlive();
-                        await journal.AppendAsync("task.qa.preview.ready", task.Id, "orchestrator", new { url = qaUrl!.ToString(), workspace.Root });
+                        await journal.AppendAsync("task.qa.preview.ready", task.Id, "orchestrator", new { url = url.AbsoluteUri, workspace.Root });
                     }
-                    qa = await ExecuteQaAsync(workspace,
-                        context + (qaPreview is null ? "" : $"\nHOST QA PREVIEW: the candidate from this workspace is running at {qaUrl} with isolated disposable test data. "
-                            + $"When bootstrap credentials are required use test-only login {QaPreviewHost.TestLogin} and password {QaPreviewHost.TestPassword}; they apply only to this disposable preview. "
-                            + "Open the exact full HOST QA PREVIEW URL above for browser tests. The /app/... path is part of an HTTPS URL, not a filesystem directory. Do not guess or substitute the domain, port or environment. Do not edit or restart the preview services.")
-                        + $"\n{implementer} report:\n" + developerSummary + "\nHost verification evidence:\n" + developerEvidence
-                        + "\n" + qualityEvidence
-                        + "\nThe host runs final Code Quality on the integrated project after QA and Reviewer approve. "
-                        + "Use the candidate analysis above for this review; do not require the future integrated report before approving. "
-                        + "A partial or unavailable analysis is not a clean result. If QA changes files, this candidate analysis predates those changes."
-                        + $"\nENVIRONMENT ROUTING: QA tests development at /app/{project}/dev/. The /app/{project}/stage/ environment is for operator acceptance; /app/{project}/ is production and must not be used by agents or populated with test data. "
-                        + "If an older task mentions the unqualified application path as its test URL, use the development path for QA instead, while preserving the same route and behavioral coverage. "
-                        + "Never claim the candidate is published or tested there unless you actually verify the running version and address; if it is unavailable, report the environment block. "
-                        + "The operator's stage acceptance is a separate post-publication milestone, not a precondition for completing development QA, even if an older criterion requires operator acceptance to close the overall request. "
-                        + "Report operator acceptance as pending, without claiming it passed. Verify the equivalent journey on the actual dev candidate; missing dev evidence and real defects still block approval. "
-                        + (task.ProjectWideAccess ? "\nValidate acceptance criteria, add/run relevant project tests." : "\nValidate acceptance criteria, add/run tests within ownedPaths.")
-                        + " Return approved=true only when evidenced."
-                        + (resumedQa ? "\nThe host restored the candidate after an external QA block; rerun the blocked checks without rewriting the implementation." : ""), qaHandoff.Id);
-                    qaPreview?.EnsureAlive();
-                    } // Stop only this candidate before integration or rework.
+                    async Task<Uri> ApplyPreviewFixtureAsync(string fixture)
+                    {
+                        var previous = qaPreview!;
+                        qaPreview = null;
+                        await previous.DisposeAsync();
+                        await StartQaPreviewAsync(qaPlan!, qaUrl!, fixture);
+                        var fixtureUrl = new Uri(qaUrl!, QaPreviewHost.DemoCsvPath);
+                        await QaPublicAddress.VerifyAsync(fixtureUrl, qaPreview!.SessionId, ct, "text/csv");
+                        await journal.AppendAsync("task.qa.configuration.applied", task.Id, "orchestrator", new { fixture, url = fixtureUrl.AbsoluteUri });
+                        return fixtureUrl;
+                    }
+                    try
+                    {
+                        if (qaPlan is not null) await StartQaPreviewAsync(qaPlan, qaUrl!);
+                        qa = await ExecuteQaAsync(workspace,
+                            context + (qaPreview is null ? "" : $"\nHOST QA PREVIEW: the candidate from this workspace is running at {qaUrl} with isolated disposable test data. "
+                                + $"When bootstrap credentials are required use test-only login {QaPreviewHost.TestLogin} and password {QaPreviewHost.TestPassword}; they apply only to this disposable preview. "
+                                + "Open the exact full HOST QA PREVIEW URL above for browser tests. The /app/... path is part of an HTTPS URL, not a filesystem directory. Do not guess or substitute the domain, port or environment. Do not edit or restart the preview services.")
+                            + (qaPreview?.CapturesCrmMail == true
+                                ? "\nHOST QA MAIL: the CRM preview backend runs in Development with Crm__Mail__Mode=Capture and isolated disposable data. Verify offer email with a synthetic recipient, explicit confirmation, one real API request, the captured result and resend blocking. Capture writes a local .eml and does not send SMTP mail."
+                                : "")
+                            + $"\n{implementer} report:\n" + developerSummary + "\nHost verification evidence:\n" + developerEvidence
+                            + "\n" + qualityEvidence
+                            + "\nThe host runs final Code Quality on the integrated project after QA and Reviewer approve. "
+                            + "Use the candidate analysis above for this review; do not require the future integrated report before approving. "
+                            + "A partial or unavailable analysis is not a clean result. If QA changes files, this candidate analysis predates those changes."
+                            + $"\nENVIRONMENT ROUTING: QA tests development at /app/{project}/dev/. The /app/{project}/stage/ environment is for operator acceptance; /app/{project}/ is production and must not be used by agents or populated with test data. "
+                            + "If an older task mentions the unqualified application path as its test URL, use the development path for QA instead, while preserving the same route and behavioral coverage. "
+                            + "Never claim the candidate is published or tested there unless you actually verify the running version and address; if it is unavailable, report the environment block. "
+                            + "The operator's stage acceptance is a separate post-publication milestone, not a precondition for completing development QA, even if an older criterion requires operator acceptance to close the overall request. "
+                            + "Report operator acceptance as pending, without claiming it passed. Verify the equivalent journey on the actual dev candidate; missing dev evidence and real defects still block approval. "
+                            + (task.ProjectWideAccess ? "\nValidate acceptance criteria, add/run relevant project tests." : "\nValidate acceptance criteria, add/run tests within ownedPaths.")
+                            + " Return approved=true only when evidenced."
+                            + (resumedQa ? "\nThe host restored the candidate after an external QA block; rerun the blocked checks without rewriting the implementation." : ""), qaHandoff.Id,
+                            qaPreview is null ? null : ApplyPreviewFixtureAsync);
+                        qaPreview?.EnsureAlive();
+                    }
+                    finally
+                    {
+                        if (qaPreview is not null) await qaPreview.DisposeAsync();
+                    }
                     task.Execution.QaSummary = qa.Summary;
                     if (!qa.Approved) await RejectReviewAsync(AgentRole.Qa, qa, workspace, context);
                     // QA may have added tests. Re-run host checks before read-only review.
@@ -697,6 +752,16 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 }
             }
         }
+    }
+
+    private static bool IsQaConfigurationBlock(string finding)
+    {
+        string[] indicators =
+        [
+            "not configured", "configuration", "environment variable", "missing env", "konfigurac",
+            "skonfigurow", "zmienn", "transport poczty był wyłączony", "mail transport is disabled"
+        ];
+        return indicators.Any(indicator => finding.Contains(indicator, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<string> VerifyAsync(IEnumerable<CommandSpec> specifications, string root, string task,

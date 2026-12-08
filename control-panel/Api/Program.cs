@@ -47,6 +47,11 @@ builder.Services.AddRateLimiter(options =>
         limits.QueueLimit = 0;
         limits.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
     });
+    options.AddConcurrencyLimiter("project-code-download", limits =>
+    {
+        limits.PermitLimit = 2;
+        limits.QueueLimit = 0;
+    });
     options.OnRejected = async (ctx, _) =>
     {
         ctx.HttpContext.Response.Headers.RetryAfter = "60";
@@ -125,6 +130,21 @@ api.MapGet("/projects/{name}", async (string name, FactoryView view, Cancellatio
     try { return Results.Ok(await view.ProjectAsync(name, ct)); }
     catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
 });
+
+api.MapGet("/projects/{name}/source.zip", async (string name, FactoryStore store, CancellationToken ct) =>
+{
+    if (!ValidId(name)) return Error(400, "Nieprawidłowy identyfikator projektu.");
+    try
+    {
+        var root = FactoryStore.SafePath(store.Root, $"projects/{name}");
+        if (!File.Exists(FactoryStore.SafePath(root, ".factory/state.json")))
+            return Error(404, "Nie znaleziono projektu.");
+        var archive = await ProjectCodeArchive.CreateAsync(root, ct);
+        return Results.File(archive, "application/zip", $"{name}-main.zip");
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+    { return Error(409, "Nie udało się przygotować ZIP-a z zaakceptowanego kodu. Spróbuj ponownie."); }
+}).RequireRateLimiting("project-code-download");
 
 api.MapPost("/projects/{name}/display-name", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
 {

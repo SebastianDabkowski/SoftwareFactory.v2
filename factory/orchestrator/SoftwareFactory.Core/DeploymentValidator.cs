@@ -39,6 +39,10 @@ public static class DeploymentValidator
             if (executable.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || executable.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
                 || executable.Equals("npm", StringComparison.OrdinalIgnoreCase) || executable.Equals("npx", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Services require direct foreground executables, not npm/npx/.cmd launchers. Use node with the JS entry point.");
+            if (preview && (executable.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+                || executable.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+                && service.Command.Arguments is [var first, ..] && first.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"QA preview service {service.Name}: use dotnet run --project <path> for a .csproj, or launch a compiled .dll.");
             var url = HealthUri(service.HealthUrl);
             if (!ports.Add(url.Port))
                 throw new InvalidDataException("Each service must have its own loopback port.");

@@ -42,7 +42,9 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
     }
     const frontend = upstream(find(['frontend', 'web', 'ui']));
     const backend = upstream(find(['backend', 'api']));
-    return frontend ? { frontend, backend, qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null, preserveBasePath: (targetEnvironment === 'qa' && snapshot?.preserveBasePath === true) || (targetEnvironment === environment && runtime.publicBasePath === `/app/${name}/${environment}/`) } : null;
+    return frontend ? { frontend, backend, qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
+      fixture: targetEnvironment === 'qa' ? snapshot?.fixture : null,
+      preserveBasePath: (targetEnvironment === 'qa' && snapshot?.preserveBasePath === true) || (targetEnvironment === environment && runtime.publicBasePath === `/app/${name}/${environment}/`) } : null;
   }
   const server = http.createServer(async (req, res) => {
     try {
@@ -71,6 +73,16 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
       const rest = segment ? segment[2] : rawRest;
       const target = await route(name, environment);
       if (!target) { res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('Aplikacja nie jest uruchomiona.'); return; }
+      if (environment === 'dev' && rest === '/_factory-qa/leads.csv') {
+        if (target.fixture !== 'demo-csv' || !sessionPattern.test(target.qaSession || '')) { res.writeHead(404).end(); return; }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }).end(); return; }
+        res.writeHead(200, {
+          'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff', 'x-factory-qa-session': target.qaSession,
+        });
+        res.end(req.method === 'HEAD' ? undefined : 'profileUrl\nhttps://www.linkedin.com/in/factory-qa-demo-001\n');
+        return;
+      }
       const upstream = (rest === '/api' || rest.startsWith('/api/')) ? target.backend : target.frontend;
       if (!upstream) { res.writeHead(404).end('Service unavailable'); return; }
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));

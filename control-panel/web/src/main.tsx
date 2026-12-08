@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { approveScope, cleanWorkspaces, command, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
+import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
 import { Kanban } from './Kanban';
 import { QualityPanel } from './QualityPanel';
 import { TestReportPanel } from './TestReportPanel';
@@ -16,6 +16,9 @@ const glyphs = {
   arrow: 'M4 12h15m-6-6 6 6-6 6', left: 'M20 12H5m6-6-6 6 6 6', plus: 'M12 5v14M5 12h14', close: 'm6 6 12 12M18 6 6 18', clock: 'M12 7v5l3 2 M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z',
   search: 'M16 16l5 5M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z', chevron: 'm6 9 6 6 6-6', lock: 'M6 11h12v10H6z M8 11V7a4 4 0 0 1 8 0v4',
   settings: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
+  check: 'm5 12 4 4L19 6',
+  alert: 'M12 7v5m0 4h.01',
+  copy: 'M8 8h12v12H8z M16 8V4H4v12h4',
 };
 type IconName = keyof typeof glyphs;
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -52,6 +55,29 @@ function RuntimeBadge({ project }: { project: Project }) {
   return <Badge status={status} text={status === 'running' ? 'Działa' : undefined} />;
 }
 function Notice({ children }: { children: ReactNode }) { return <p className="notice" role="status">{children}</p>; }
+
+const notificationDuration = 15000;
+type PanelNotification = {
+  id: number;
+  title: string;
+  detail?: string;
+  tone: 'info' | 'success' | 'error';
+};
+
+function NotificationToast({ notification, close }: { notification: PanelNotification; close: () => void }) {
+  const { title, detail, tone } = notification;
+  return <div className={`notification-toast notification-toast--${tone}`}>
+    <span className="notification-icon"><Icon name={tone === 'error' ? 'alert' : tone === 'success' ? 'check' : 'clock'} size={19} /></span>
+    <div className="notification-copy" role={tone === 'error' ? 'alert' : 'status'} aria-atomic="true">
+      <strong>{title}</strong>
+      {detail && <p>{detail}</p>}
+    </div>
+    <button className="icon-button notification-close" type="button" aria-label="Zamknij powiadomienie" onClick={close}>
+      <Icon name="close" size={16} />
+    </button>
+    <span className="notification-progress" aria-hidden="true" style={{ animationDuration: `${notificationDuration}ms` }} />
+  </div>;
+}
 
 function usePolling<T>(path: string | null) {
   const [snapshot, setSnapshot] = useState<{ path: string; value?: T; error?: string }>({ path: '' });
@@ -108,9 +134,19 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
   const server = usePolling<ServerMetrics>(page === 'overview' && !name ? '/server-metrics' : null);
   const detail = usePolling<ProjectDetail>(name ? `/projects/${encodeURIComponent(name)}` : null);
   const [modal, setModal] = useState<{ action: Action; name?: string }>();
-  const [message, setMessage] = useState('');
+  const [notification, setNotification] = useState<PanelNotification>();
   const [submittedJob, setSubmittedJob] = useState<Job>();
   const [publicApps, setPublicApps] = useState<Record<string, string>>({});
+  function notify(title: string, detail?: string, tone: PanelNotification['tone'] = 'success') {
+    setNotification(previous => ({ id: (previous?.id ?? 0) + 1, title, detail, tone }));
+  }
+  useEffect(() => {
+    if (!notification) return;
+    const timer = window.setTimeout(() => {
+      setNotification(current => current === notification ? undefined : current);
+    }, notificationDuration);
+    return () => window.clearTimeout(timer);
+  }, [notification]);
   useEffect(() => {
     const controller = new AbortController();
     fetch('/app/apps.json', { signal: controller.signal, cache: 'no-store' })
@@ -144,32 +180,31 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
         <div className="topbar-session">
           <span className="connection"><span className={`dot ${data && !overview.error ? 'online' : ''}`} />{overview.error ? 'Brak połączenia' : data ? `Odczyt ${time(data.sampledAt)}` : 'Łączenie…'}</span>
           <strong className="account-name" title={account.username}>{account.username}</strong>
-          <button type="button" className="button" onClick={() => logout().catch(err => setMessage(errorText(err)))}>Wyloguj</button>
+          <button type="button" className="button" onClick={() => logout().catch(err => notify('Nie udało się wylogować', errorText(err), 'error'))}>Wyloguj</button>
         </div>
       </header>
       <main id="main-content" tabIndex={-1}>
         {overview.error && <Notice>{overview.error}{data ? ' Pokazuję ostatnie dostępne dane.' : ''}</Notice>}
         {Boolean(data?.unavailable.length) && <Notice>Nie udało się odczytać pełnych danych: {data?.unavailable.join(', ')}.</Notice>}
-        {message && <Notice>{message} <button className="text-button" onClick={() => setMessage('')}>Ukryj</button></Notice>}
         {name ? <>
           <a href="#/projects" className="back"><Icon name="left" size={16} /> Wszystkie projekty</a>
           {detail.error && <Notice>{detail.error}</Notice>}
           {detail.value ? <ProjectPage key={name} data={detail.value} publicPath={publicApps[name]} isAdmin={account.isAdmin} enabled={data?.controlsEnabled === true && !overview.error && !detail.error}
             jobs={jobs.filter(job => job.project === name)} open={action => setModal({ action, name })}
             onNameSaved={() => {
-              setMessage('Zapisano nazwę projektu.');
+              notify('Zapisano nazwę projektu');
               detail.refresh.current(); overview.refresh.current();
             }}
             onFeedbackSaved={() => {
-              setMessage('Zapisano zgłoszenie. Fabryka przekaże je agentom w kolejnym sprincie. Zapis nie uruchomił agentów.');
+              notify('Zapisano zgłoszenie', 'Fabryka przekaże je agentom w kolejnym sprincie.');
               detail.refresh.current();
             }}
             onScopeApproved={scope => {
-              setMessage(`Zapisano zgodę dla ${scope.taskId}: ${scope.path}. Nie uruchomiono fabryki. Użyj „Wznów po błędzie”, aby rozpocząć nową próbę.`);
+              notify('Zapisano zgodę', `${scope.taskId} · ${scope.path}. Użyj „Wznów po błędzie”, aby rozpocząć nową próbę.`);
               detail.refresh.current(); overview.refresh.current();
             }} />
             : !detail.error && <p className="empty">Wczytuję projekt…</p>}
-        </> : page === 'selfFixHistory' ? <SelfFixHistoryPage /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
+        </> : page === 'selfFixHistory' ? <SelfFixHistoryPage notify={notify} /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
           <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p>
             <h1>{page === 'overview' ? 'Centrum operacyjne' : stage}</h1>
             <p className="subtitle">{page === 'agents' ? 'Role fabryki i zaobserwowana aktywność w projektach.' : 'Stan projektów, sprintów i aplikacji w jednym miejscu.'}</p>
@@ -197,9 +232,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     </div>
     {modal && <CommandDialog {...modal} close={() => setModal(undefined)} submitted={job => {
       setSubmittedJob(job);
-      setModal(undefined); setMessage(`Przyjęto operację: ${actions[job.action]} · ${job.project}. Wynik pojawi się w ostatnich operacjach.`);
+      setModal(undefined); notify('Przyjęto operację', `${actions[job.action]} · ${job.project}. Wynik pojawi się w ostatnich operacjach.`, 'info');
       overview.refresh.current(); detail.refresh.current();
     }} />}
+    {notification && <NotificationToast key={notification.id} notification={notification} close={() => setNotification(undefined)} />}
   </div>;
 }
 
@@ -262,22 +298,64 @@ function selfFixEntryCount(count: number) {
   return `${count} ${forms[new Intl.PluralRules('pl-PL').select(count)]}`;
 }
 
-function SelfFixHistoryPage() {
+function SelfFixHistoryPage({ notify }: {
+  notify: (title: string, detail?: string, tone?: PanelNotification['tone']) => void;
+}) {
   const history = usePolling<SelfFixHistoryEntry[]>('/self-fix/history');
+  async function copyLog(entry: SelfFixHistoryEntry, outcome: string) {
+    const text = [
+      'Historia Self Fix',
+      `Data: ${date(entry.at)} (${entry.at})`,
+      `Projekt: ${entry.project}`,
+      `Sprint: ${entry.sprint}`,
+      entry.task !== 'sprint' ? `Zadanie: ${entry.task}` : '',
+      entry.attempts > 0 ? `Próba: ${entry.attempts}` : '',
+      `Wynik: ${outcome}`,
+      entry.summary,
+      entry.files.length ? `Zmienione pliki:\n${entry.files.map(file => `- ${file}`).join('\n')}` : '',
+    ].filter(Boolean).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('Skopiowano log do schowka');
+    } catch (error) {
+      notify('Nie udało się skopiować logu', errorText(error), 'error');
+    }
+  }
+
   return <>
     <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p><h1>Historia Self Fix</h1>
       <p className="subtitle">Diagnozy, decyzje i pliki fabryki zmienione podczas napraw.</p></div></div>
     {history.error && <Notice>{history.error}</Notice>}
-    <section className="panel server-status" aria-label="Zapisane działania Self Fix">
-      {!history.value ? !history.error && <p className="empty">Wczytuję historię…</p> :
-        history.value.length === 0 ? <p className="empty">Nie ma jeszcze zapisanych decyzji.</p> :
-          <ol className="self-fix-history">{history.value.map((entry, index) => <li key={`${entry.at}/${entry.project}/${entry.task}/${index}`}>
-            <strong>{entry.project} · {entry.sprint}{entry.task === 'sprint' ? '' : ` · ${entry.task}`}</strong>
-            <small> · <time dateTime={entry.at}>{date(entry.at)}</time></small>
-            <p>{selfFixOutcomes[entry.outcome] ?? entry.outcome}. {entry.summary}</p>
-            {entry.files.length > 0 && <><small>Zmienione pliki</small>
-              <ul>{entry.files.map(file => <li key={file}><code>{file}</code></li>)}</ul></>}
-          </li>)}</ol>}
+    <section aria-label="Zapisane działania Self Fix">
+      {!history.value ? !history.error && <p className="panel empty">Wczytuję historię…</p> :
+        history.value.length === 0 ? <p className="panel empty">Nie ma jeszcze zapisanych decyzji.</p> :
+          <ul className="self-fix-history" role="list">{history.value.map((entry, index) => {
+            const outcome = selfFixOutcomes[entry.outcome] ?? entry.outcome;
+            const tone = entry.outcome === 'failed' ? 'amber'
+              : ['resumed', 'verified'].includes(entry.outcome) ? 'green'
+              : ['handedOff', 'detected'].includes(entry.outcome) ? 'blue' : 'gray';
+            return <li className="panel self-fix-entry" key={`${entry.at}/${entry.project}/${entry.task}/${index}`}>
+              <div className="self-fix-entry-header">
+                <div>
+                  <h2><a href={href(entry.project)}>{entry.project}</a></h2>
+                  <p className="self-fix-entry-context">{entry.sprint}{entry.task !== 'sprint' && <> · {entry.task}</>}
+                    {entry.attempts > 0 && <> · Próba {entry.attempts}</>}</p>
+                </div>
+                <div className="self-fix-entry-actions">
+                  <time dateTime={entry.at}>{date(entry.at)}</time>
+                  <button className="button" type="button" onClick={() => void copyLog(entry, outcome)}>
+                    <Icon name="copy" size={16} />Kopiuj log
+                  </button>
+                </div>
+              </div>
+              <span className={`badge self-fix-badge ${tone}`}><span className="dot" />{outcome}</span>
+              <p className="self-fix-entry-summary">{entry.summary}</p>
+              {entry.files.length > 0 && <div className="self-fix-entry-files">
+                <h3>Zmienione pliki</h3>
+                <ul>{entry.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
+              </div>}
+            </li>;
+          })}</ul>}
     </section>
   </>;
 }
@@ -415,6 +493,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
   return <>
     <div className="page-head"><div className="project-heading"><p className="eyebrow">PROJEKT / V2</p><h1>{project.displayName ?? project.name}</h1><p className="subtitle">Aktualizacja stanu: {date(project.updatedAt)}</p></div>
       <div className="project-head-actions"><ProcessBadge project={project} retrying={jobs.some(job => job.action === 'retry' && job.status === 'running')} />
+        <ProjectCodeDownload project={project.name} />
         {isAdmin && <button type="button" className="button" disabled={!enabled} onClick={() => setRenameOpen(true)}>Zmień nazwę</button>}
         <button type="button" className="button primary" disabled={!enabled} onClick={() => setFeedbackMode('general')}><Icon name="plus" size={17} />Dodaj zgłoszenie</button></div>
     </div>
@@ -501,6 +580,44 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
     {feedbackMode && <FeedbackDialog project={project.name} bugOnly={feedbackMode === 'bug'} close={() => setFeedbackMode(undefined)}
       saved={() => { setFeedbackMode(undefined); onFeedbackSaved(); }} />}
   </>;
+}
+
+function ProjectCodeDownload({ project }: { project: string }) {
+  const pending = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function download() {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true); setError('');
+    try {
+      const archive = await downloadProjectCode(project, controller.signal);
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${project}-main.zip`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorText(err));
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <div>
+    <button className="button" type="button" onClick={download} disabled={busy} aria-live="polite">
+      {busy ? 'Przygotowuję ZIP…' : 'Pobierz kod ZIP'}
+    </button>
+    {error && <p className="notice" role="alert">{error}</p>}
+  </div>;
 }
 
 function ProjectNameDialog({ project, close, saved }: { project: Project; close: () => void; saved: () => void }) {

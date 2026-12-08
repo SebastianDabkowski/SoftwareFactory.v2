@@ -35,6 +35,29 @@ public sealed class PiTransportTests
     private static AgentRequest Request(Fixture f, string prompt) => new(AgentRole.Developer, "task-101", f.Store.ProjectPath("proj1"), "Test instructions", prompt);
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UsageLimitRetriesPlanningOnceInTheSameSession(bool succeeds)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions
+        {
+            PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10
+        }, usageLimitDelay: TimeSpan.FromMilliseconds(10));
+        var request = new AgentRequest(AgentRole.Architect, "sprint-planning", f.Store.ProjectPath("proj1"),
+            "Test instructions", succeeds ? "usage-limit-success" : "usage-limit-exhausted");
+        if (succeeds)
+            Assert.Equal("Resumed after usage limit", (await runner.RunAsync(request, journal, default)).Summary);
+        else
+            Assert.Contains("The usage limit has been reached",
+                (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(request, journal, default))).Message);
+        var rows = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Single(rows, row => row.Contains("agent.usage_limit.retry"));
+        Assert.DoesNotContain(rows, row => row.Contains("agent.rate_limit.retry"));
+    }
+
+    [Theory]
     [InlineData("rate-success", true)]
     [InlineData("rate-exhausted", false)]
     public async Task RateLimitWaitsAndRetriesAtMostThreeTimes(string prompt, bool succeeds)
@@ -94,6 +117,31 @@ public sealed class PiTransportTests
         var events = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Equal(succeeds ? 1 : 2, events.Count(line => line.Contains("agent.response.retry")));
         Assert.DoesNotContain(events, line => line.Contains("agent.json_repair"));
+    }
+
+    [Fact]
+    public async Task RepeatedOutputTokenLimitDoesNotAcceptTruncatedApproval()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            Runner().RunAsync(Request(f, "length-exhausted"), journal, default));
+        Assert.Contains("output token limit", error.Message);
+        var rows = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
+        Assert.Single(rows, row => row.Contains("agent.output_limit.retry"));
+    }
+
+    [Theory]
+    [InlineData("length-empty")]
+    [InlineData("length-partial")]
+    public async Task OutputTokenLimitRequestsACompactReportFromTheSameSession(string prompt)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var result = await Runner().RunAsync(Request(f, prompt), journal, default);
+        Assert.Equal("Checks remain incomplete", result.Summary);
+        Assert.Equal("blocked", result.Status);
+        Assert.False(result.Approved);
     }
 
     [Fact]

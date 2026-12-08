@@ -1147,6 +1147,80 @@ test('retry status changes to running when the sprint starts and returns after f
   } finally { await browser.close(); }
 });
 
+test('ordinary accounts can download a ZIP of the accepted project and exclude workspace and private files', async () => {
+  const name = 'source-zip';
+  const writeFixture = async (relative, text) => {
+    const path = join(root, relative);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text);
+  };
+  const prefix = `projects/${name}`;
+  for (const [file, text] of Object.entries({
+    '.factory/state.json': JSON.stringify({ name, status: 'running' }),
+    '.factory/runtime.json': 'private runtime',
+    '.secrets/login.txt': 'private',
+    '.git/config': 'private repository config',
+    '.github/workflows/build.yml': 'name: Build',
+    '.env': 'PRIVATE_KEY=secret',
+    '.env.development.local': 'PRIVATE_KEY=secret',
+    '.env.example': 'PRIVATE_KEY=',
+    'src/app.js': 'export const accepted = true;',
+    'src/app.db': 'runtime data',
+    'src/node_modules/lib/index.js': 'installed library',
+    'tests/app.test.js': 'console.log("test");',
+  })) await writeFixture(`${prefix}/${file}`, text);
+  await writeFixture(`workspaces/${name}/task-001/attempt-01/src/unfinished.js`, 'work in progress');
+
+  const url = `${api}/api/projects/${name}/source.zip`;
+  assert.equal((await rawFetch(url)).status, 401);
+  const invite = await (await post('/admin/invite', {})).json();
+  const registration = await post('/auth/register', { username: 'zip-reader',
+    password: 'fixture-' + randomBytes(24).toString('hex'), invite: invite.code }, '');
+  assert.equal(registration.status, 200);
+  const cookie = registration.headers.get('set-cookie').split(';')[0];
+  assert.equal((await registration.json()).account.isAdmin, false);
+  const options = { headers: { Cookie: cookie } };
+  const response = await rawFetch(url, options);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/zip');
+  assert.match(response.headers.get('content-disposition'), /attachment;.*source-zip-main\.zip/);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const zip = Buffer.from(await response.arrayBuffer());
+  const end = zip.length - 22;
+  assert.equal(zip.readUInt32LE(end), 0x06054b50);
+  const count = zip.readUInt16LE(end + 10);
+  let offset = zip.readUInt32LE(end + 16);
+  const paths = [];
+  for (let i = 0; i < count; i++) {
+    assert.equal(zip.readUInt32LE(offset), 0x02014b50);
+    const length = zip.readUInt16LE(offset + 28);
+    paths.push(zip.toString('utf8', offset + 46, offset + 46 + length));
+    offset += 46 + length + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
+  }
+  assert.deepEqual(paths.sort(), ['.env.example', '.github/workflows/build.yml', 'src/app.js', 'tests/app.test.js']);
+  await writeFixture(`${prefix}/.factory/integration.json`, '{}');
+  assert.equal((await rawFetch(url, options)).status, 409);
+  await rm(join(root, prefix, '.factory/integration.json'));
+  assert.equal((await rawFetch(`${api}/api/projects/missing-test-project/source.zip`, options)).status, 404);
+
+  if (process.env.PANEL_TEST_BROWSER === '1') {
+    const { chromium } = await import('playwright');
+    const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+    try {
+      const page = await browser.newPage({ acceptDownloads: true });
+      const separator = cookie.indexOf('=');
+      await page.context().addCookies([{ name: cookie.slice(0, separator), value: cookie.slice(separator + 1),
+        domain: new URL(api).hostname, path: '/api', httpOnly: true, sameSite: 'Strict' }]);
+      await page.goto(`${api}/#/projects/${name}`);
+      const received = page.waitForEvent('download');
+      await page.getByRole('button', { name: 'Pobierz kod ZIP' }).click();
+      const download = await received;
+      assert.equal(download.suggestedFilename(), 'source-zip-main.zip');
+      assert.equal(await download.failure(), null);
+    } finally { await browser.close(); }
+  }
+});
+
 test('project display name is optional, validated and stored separately from the project state', async () => {
   const name = 'project-name-api';
   const dir = join(root, 'projects', name, '.factory');

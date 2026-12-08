@@ -4,8 +4,12 @@ using System.Text.Json.Nodes;
 namespace SoftwareFactory.Core;
 
 /// <summary>One isolated Pi RPC process per invocation; team context is routed by the host.</summary>
-public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = null, TimeSpan? rateLimitDelay = null) : IAgentRunner
+public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = null, TimeSpan? rateLimitDelay = null,
+    TimeSpan? usageLimitDelay = null) : IAgentRunner
 {
+    internal const string NoFinalTextError = "Pi returned no final assistant text.";
+    internal const string OutputLimitError = "Pi reached the model output token limit before completing the report.";
+
     public Task<AgentResult> RunAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken) =>
         RunCoreAsync(request, journal, cancellationToken, repair: false);
 
@@ -49,9 +53,12 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         string? effectiveReasoning = null, selectedProvider = null, selectedModel = null;
         string? finalText = null;
         string? finalError = null;
+        var outputLimited = false;
+        var outputLimitRetried = false;
         bool accepted = false, settled = false;
         var usageSequence = 0;
         var retries429 = 0;
+        var usageLimitRetried = false;
         var responseRetries = 0;
         var watch = Stopwatch.StartNew();
         var waitingTime = TimeSpan.Zero;
@@ -127,6 +134,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 {
                     var message = record["message"]!;
                     var stopReason = message["stopReason"]?.ToString();
+                    outputLimited = stopReason == "length" || message["rawStopReason"]?.ToString() == "incomplete.max_output_tokens";
                     finalError = stopReason is "error" or "aborted"
                         ? message["errorMessage"]?.ToString() ?? "Provider failed or aborted." : null;
                     if (retries429 > 0 && stopReason is ("toolUse" or "stop"))
@@ -145,24 +153,41 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 if (type == "agent_settled")
                 {
                     if (record["aborted"]?.GetValue<bool>() == true) throw new InvalidOperationException("Pi run was aborted.");
-                    if (accepted && finalError is not null && IsRateLimit(finalError) && retries429 < 3)
+                    if (accepted && finalError is not null && IsUsageLimit(finalError) && !usageLimitRetried)
+                    {
+                        usageLimitRetried = true;
+                        var delay = usageLimitDelay ?? TimeSpan.FromHours(1);
+                        await journal.AppendAsync("agent.usage_limit.retry", request.TaskId, request.Role.ToString(),
+                            new { retry = 1, maxRetries = 1, delaySeconds = delay.TotalSeconds, retryAt = DateTimeOffset.UtcNow + delay },
+                            request.InvocationId);
+                        await RetryAfterAsync(delay, "The previous model response stopped at the usage limit. Continue this task in the same conversation and workspace. Do not repeat completed actions.");
+                        continue;
+                    }
+                    if (accepted && finalError is not null && !IsUsageLimit(finalError) && IsRateLimit(finalError) && retries429 < 3)
                     {
                         var delay = rateLimitDelay ?? TimeSpan.FromSeconds(30);
-                        var remaining = TimeSpan.FromSeconds(options.AgentTimeoutSeconds) - (watch.Elapsed - waitingTime);
-                        if (remaining <= TimeSpan.Zero) throw new TimeoutException($"Pi agent {request.Role} exceeded {options.AgentTimeoutSeconds}s.");
                         retries429++;
                         await journal.AppendAsync("agent.rate_limit.retry", request.TaskId, request.Role.ToString(),
                             new { retry = retries429, maxRetries = 3, delaySeconds = delay.TotalSeconds }, request.InvocationId);
-                        timeout.CancelAfter(Timeout.InfiniteTimeSpan);
-                        var waitStarted = watch.Elapsed;
-                        await Task.Delay(delay, ct);
-                        waitingTime += watch.Elapsed - waitStarted;
-                        timeout.CancelAfter(remaining);
+                        await RetryAfterAsync(delay, "The previous model response failed due to rate limiting (HTTP 429). Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary.");
+                        continue;
+                    }
+                    if (accepted && outputLimited)
+                    {
+                        if (repair || outputLimitRetried) throw new InvalidDataException(OutputLimitError);
+                        outputLimitRetried = true;
+                        await journal.AppendAsync("agent.output_limit.retry", request.TaskId, request.Role.ToString(),
+                            new { retry = 1, maxRetries = 1 }, request.InvocationId);
                         commandId = Guid.NewGuid().ToString("N");
                         accepted = false;
                         finalError = null;
                         finalText = null;
-                        await SendAsync(new { id = commandId, type = "prompt", message = "The previous model response failed due to rate limiting (HTTP 429). Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary." });
+                        outputLimited = false;
+                        await SendAsync(new { id = commandId, type = "prompt", message =
+                            "The previous response hit the output token limit. Use the existing conversation and workspace. "
+                            + "Return one compact JSON result with a short summary. Use only evidence already obtained. "
+                            + "If any required work or check is incomplete, report status blocked with approved false and explain what remains. "
+                            + "Do not repeat completed actions or invent evidence." });
                         continue;
                     }
                     if (accepted && finalError is null && !string.IsNullOrWhiteSpace(finalText) && !repair)
@@ -197,7 +222,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             }
             if (!accepted || !settled) throw new IOException("Pi exited before accepting and settling the prompt. See pi.stderr history.");
             if (finalError is not null) throw new InvalidOperationException(finalError);
-            if (string.IsNullOrWhiteSpace(finalText)) throw new InvalidDataException("Pi returned no final assistant text.");
+            if (string.IsNullOrWhiteSpace(finalText)) throw new InvalidDataException(NoFinalTextError);
             try
             {
                 var result = ParseResult(finalText);
@@ -250,6 +275,23 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 }
             }
             finally { await stderrTask; }
+        }
+
+        async Task RetryAfterAsync(TimeSpan delay, string message)
+        {
+            var remaining = TimeSpan.FromSeconds(options.AgentTimeoutSeconds) - (watch.Elapsed - waitingTime);
+            if (remaining <= TimeSpan.Zero) throw new TimeoutException($"Pi agent {request.Role} exceeded {options.AgentTimeoutSeconds}s.");
+            timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            var waitStarted = watch.Elapsed;
+            await Task.Delay(delay, ct);
+            waitingTime += watch.Elapsed - waitStarted;
+            timeout.CancelAfter(remaining);
+            commandId = Guid.NewGuid().ToString("N");
+            accepted = false;
+            finalError = null;
+            finalText = null;
+            outputLimited = false;
+            await SendAsync(new { id = commandId, type = "prompt", message });
         }
 
         async Task SendAsync(object command)
@@ -314,6 +356,9 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
     }
 
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static bool IsUsageLimit(string error) =>
+        error.Contains("The usage limit has been reached", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsRateLimit(string error) =>
         System.Text.RegularExpressions.Regex.IsMatch(error, @"(?<!\d)429(?!\d)")

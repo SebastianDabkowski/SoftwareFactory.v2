@@ -45,6 +45,9 @@ public sealed class QaPreviewHost : IAsyncDisposable
     private string RuntimePath => FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-runtime.json");
     public string BasePath => $"/app/{project}/dev/";
     public string SessionId => session;
+    internal bool CapturesCrmMail { get; private set; }
+    internal const string DemoCsvFixture = "demo-csv";
+    internal const string DemoCsvPath = "_factory-qa/leads.csv";
     public const string TestLogin = "factory-qa-preview";
     public const string TestPassword = "QaPreviewOnly!2468";
 
@@ -55,9 +58,11 @@ public sealed class QaPreviewHost : IAsyncDisposable
     }
 
     public static async Task<QaPreviewHost> StartAsync(FactoryStore store, string project, string workspace,
-        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null)
+        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, string? fixture = null)
     {
         DeploymentValidator.ValidatePreview(plan);
+        if (fixture is not null && (fixture != DemoCsvFixture || publicAddress is null))
+            throw new InvalidDataException("A supported QA preview fixture requires a dev preview URL.");
         var lockPath = FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-preview.lock");
         Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
         FileStream? lease = null;
@@ -68,11 +73,12 @@ public sealed class QaPreviewHost : IAsyncDisposable
             catch (IOException) { await Task.Delay(250, ct); }
         }
         var host = new QaPreviewHost(store, project, lease);
-        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress); return host; }
+        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, fixture); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
 
-    private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress)
+    private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress,
+        string? fixture)
     {
         var services = AllocatePreviewPorts(plan.Services);
         foreach (var service in services)
@@ -108,6 +114,14 @@ public sealed class QaPreviewHost : IAsyncDisposable
                 info.Environment["LocalAccess__AllowedHosts__0"] = binding.Authority;
                 if (publicAddress is not null)
                     info.Environment["LocalAccess__AllowedOrigins__0"] = publicAddress.GetLeftPart(UriPartial.Authority);
+                if (project.Equals("CRM-v1", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Capture uses the disposable QA data directory and requires Development.
+                    info.Environment["DOTNET_ENVIRONMENT"] = "Development";
+                    info.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
+                    info.Environment["Crm__Mail__Mode"] = "Capture";
+                    CapturesCrmMail = true;
+                }
             }
             if (backend is not null && FrontendMount.IsFrontend(service))
             {
@@ -115,6 +129,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
                 info.Environment["CRM_API_PROXY_TARGET"] = target;
                 info.Environment["VITE_API_PROXY_TARGET"] = target;
             }
+            if (fixture == DemoCsvFixture && FrontendMount.IsFrontend(service))
+                info.Environment["VITE_DEMO_CSV_URL"] = new Uri(publicAddress!, DemoCsvPath).AbsoluteUri;
             var scope = new VerificationProcessScope();
             var process = new Process { StartInfo = info };
             try { if (!process.Start()) throw new IOException($"Cannot start QA service {service.Name}."); scope.Attach(process); }
@@ -157,7 +173,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
         var runtime = new ApplicationRuntime { SessionId = session, SupervisorProcessId = Environment.ProcessId,
             SupervisorStartedAt = processInfo.StartTime.ToUniversalTime(), Status = RuntimeStatus.Running,
             Urls = services.Select(s => s.HealthUrl).ToList(), ProcessIds = children.Select(c => c.Process.Id).ToList() };
-        FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new { Project = project, Runtime = runtime, Services = services, PreserveBasePath = true }));
+        FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new { Project = project, Runtime = runtime, Services = services, PreserveBasePath = true, Fixture = fixture }));
         published = true;
     }
 

@@ -1,6 +1,8 @@
 // Protocol test double: no provider, credentials or LLM calls.
 let buffer = '';
 let rateMode = null, rateAttempts = 0, schemaMode = null, schemaAttempts = 0;
+let outputLimitMode = null;
+let usageLimitMode = null;
 process.stdin.setEncoding('utf8');
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const arg = (key, fallback) => process.argv.includes(key) ? process.argv[process.argv.indexOf(key) + 1] : fallback;
@@ -27,6 +29,16 @@ process.stdin.on('data', chunk => {
     }
     if (command.type !== 'prompt') continue;
     send({ type: 'response', id: command.id, success: true, data: { disposition: 'started' } });
+    if (command.message.startsWith('usage-limit-') || command.message.startsWith('The previous model response stopped at the usage limit.')) {
+      const continuation = !command.message.startsWith('usage-limit-');
+      if (!continuation) usageLimitMode = command.message;
+      const limited = !continuation || usageLimitMode !== 'usage-limit-success';
+      send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'error' : 'stop',
+        errorMessage:limited ? 'Codex error: The usage limit has been reached' : undefined,
+        content:limited ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Resumed after usage limit',approved:true,messages:[]})}]}});
+      send({type:'agent_settled',aborted:false});
+      continue;
+    }
     if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered' || command.message.startsWith('The previous model response failed due to rate limiting')) {
       if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered') rateMode = command.message;
       rateAttempts++;
@@ -46,6 +58,23 @@ process.stdin.on('data', chunk => {
         ? {status:'complete', summary:'Completed the original work', approved:true, messages:[]}
         : {status:'done', messages:['All 22 browser checks pass. Let me inspect the screenshots.']};
       send({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:JSON.stringify(response)}]}});
+      send({type:'agent_settled',aborted:false});
+      continue;
+    }
+    if (command.message.startsWith('length-') || command.message.startsWith('The previous response hit the output token limit.')) {
+      const continuation = !command.message.startsWith('length-');
+      if (!continuation) outputLimitMode = command.message;
+      if (!outputLimitMode) {
+        send({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'Expected the original Pi session',content:[]}});
+        send({type:'agent_settled',aborted:false});
+        continue;
+      }
+      const limited = !continuation || outputLimitMode === 'length-exhausted';
+      const summary = limited ? 'Incomplete report' : 'Checks remain incomplete';
+      const content = limited && outputLimitMode === 'length-empty'
+        ? [] : [{type:'text',text:JSON.stringify({status:limited ? 'complete' : 'blocked',summary,approved:limited,messages:[]})}];
+      send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'length' : 'stop',
+        rawStopReason:limited ? 'incomplete.max_output_tokens' : 'completed',content}});
       send({type:'agent_settled',aborted:false});
       continue;
     }

@@ -7,7 +7,7 @@
   "maxSprints": 5,
   "maxTasksPerSprint": 5,
   "maxConversationRounds": 3,
-  "agentTimeoutSeconds": 5400,
+  "agentTimeoutSeconds": 14400,
   "piExecutable": "pi",
   "piCliPath": null,
   "nodeExecutable": "node",

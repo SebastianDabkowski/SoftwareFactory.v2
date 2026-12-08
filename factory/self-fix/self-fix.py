@@ -215,6 +215,13 @@ def propose_repair(root, source, incident, env, report):
         "ask the Developer to verify how the client builds API URLs, correct the routing and cover it in tests. "
         "Give that Developer a concrete verification and repair plan. Use owner=operator for host access or operator "
         "actions, and owner=provider for provider failures. A provider content filter needs provider/operator review. "
+        "For a blocked email integration, first inspect the candidate for a documented isolated capture transport "
+        "or local test SMTP, required environment settings and tests. If the project Developer can configure "
+        "and verify an isolated capture in the task workspace or request a QA preview change, choose owner=project "
+        "and give specific steps to verify recipient confirmation, API result and captured message. "
+        "Use synthetic addresses and distinguish capture from real delivery. Do not send real external email, "
+        "create external accounts or request credentials. Choose owner=factory when evidence identifies a host "
+        "preview configuration defect, and operator only for prerequisites genuinely unavailable to the agents. "
         "Return owner and a Polish plan string in the plan field. Do not write a patch.",
         evidence)
     owner = result.get("owner")
@@ -465,7 +472,7 @@ def main():
                     incident, outcome = current, "detected"
                     continue
                 candidate = cache / f"candidate-{key}.json"
-                receipt = cache / f"repair-handoff-{key}"
+                receipt = cache / f"repair-mail-triage-{key}"
                 if candidate.is_file() and os.environ.get("SELF_FIX_LOCAL") != "1":
                     if read_settings(root).get("selffixgithubsync") is not True:
                         if not processed:

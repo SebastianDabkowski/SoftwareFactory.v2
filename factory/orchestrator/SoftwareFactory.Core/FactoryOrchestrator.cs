@@ -564,21 +564,23 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         }
                     }
                     QaPreviewHost? qaPreview = null;
-                    async Task StartQaPreviewAsync(LocalDeployment plan, Uri url, string? fixture = null)
+                    async Task StartQaPreviewAsync(LocalDeployment plan, Uri url, Uri? demoCsvUrl = null)
                     {
-                        qaPreview = await QaPreviewHost.StartAsync(store, project, workspace.Root, plan, commands, ct, url, fixture);
+                        qaPreview = await QaPreviewHost.StartAsync(store, project, workspace.Root, plan, commands, ct, url, demoCsvUrl);
                         await QaPublicAddress.VerifyAsync(url, qaPreview.SessionId, ct);
                         qaPreview.EnsureAlive();
                         await journal.AppendAsync("task.qa.preview.ready", task.Id, "orchestrator", new { url = url.AbsoluteUri, workspace.Root });
                     }
                     async Task<Uri> ApplyPreviewFixtureAsync(string fixture)
                     {
+                        var fixtureUrl = QaPublicAddress.CreateFixture(
+                            options.QaFixtureOrigin ?? Environment.GetEnvironmentVariable("FACTORY_QA_FIXTURE_ORIGIN"), qaUrl!);
                         var previous = qaPreview!;
                         qaPreview = null;
                         await previous.DisposeAsync();
-                        await StartQaPreviewAsync(qaPlan!, qaUrl!, fixture);
-                        var fixtureUrl = new Uri(qaUrl!, QaPreviewHost.DemoCsvPath);
-                        await QaPublicAddress.VerifyAsync(fixtureUrl, qaPreview!.SessionId, ct, "text/csv");
+                        await StartQaPreviewAsync(qaPlan!, qaUrl!, fixtureUrl);
+                        await QaPublicAddress.VerifyAsync(fixtureUrl, qaPreview!.SessionId, ct, "text/csv",
+                            qaUrl!.GetLeftPart(UriPartial.Authority));
                         await journal.AppendAsync("task.qa.configuration.applied", task.Id, "orchestrator", new { fixture, url = fixtureUrl.AbsoluteUri });
                         return fixtureUrl;
                     }
@@ -759,21 +761,28 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         string[] indicators =
         [
             "not configured", "configuration", "environment variable", "missing env", "konfigurac",
-            "skonfigurow", "zmienn", "transport poczty był wyłączony", "mail transport is disabled"
+            "skonfigurow", "zmienn", "VITE_DEMO_CSV_URL", "transport poczty był wyłączony", "mail transport is disabled"
         ];
         return indicators.Any(indicator => finding.Contains(indicator, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<string> VerifyAsync(IEnumerable<CommandSpec> specifications, string root, string task,
         EventJournal journal, CancellationToken ct, List<VerificationRecord>? checks = null, DockerPostgresLease? postgres = null, bool synchronizeChecks = false,
-        string? dataDirectory = null, LocalProbeBootstrap? probeBootstrap = null)
+        string? dataDirectory = null, LocalProbeBootstrap? probeBootstrap = null,
+        IReadOnlyDictionary<string, string>? additionalEnvironment = null, string? deploymentEnvironment = null)
     {
         var evidence = new List<object>();
         foreach (var command in specifications)
         {
-            await journal.AppendAsync("verification.started", task, "orchestrator", new { root, command });
+            await journal.AppendAsync("verification.started", task, "orchestrator", new { root, command, environment = deploymentEnvironment });
             string? probePassword = null;
             var environment = dataDirectory is null ? postgres?.Environment : ApplicationDataDirectory.ForProbe(dataDirectory, postgres, probeBootstrap, out probePassword);
+            if (additionalEnvironment is not null)
+            {
+                var combined = environment is null ? new Dictionary<string, string>() : new(environment);
+                foreach (var (key, value) in additionalEnvironment) combined[key] = value;
+                environment = combined;
+            }
             var result = await commands.RunAsync(command, root, ct, environment);
             if (probePassword is not null) result = result with { Output = result.Output.Replace(probePassword, "[REDACTED]", StringComparison.Ordinal),
                 ServiceProbeResult = result.ServiceProbeResult is { } raw ? JsonSerializer.Deserialize<JsonElement>(raw.GetRawText().Replace(probePassword, "[REDACTED]", StringComparison.Ordinal)) : null };
@@ -783,7 +792,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
             if (directResult is { } probe)
             {
                 if (postgres is not null) directResult = JsonSerializer.Deserialize<JsonElement>(postgres.Redact(probe.GetRawText()));
-                await journal.AppendAsync("deployment.service_verification.observed", task, "orchestrator", new { root, result.ExitCode, directResult });
+                await journal.AppendAsync("deployment.service_verification.observed", task, "orchestrator", new { root, environment = deploymentEnvironment, result.ExitCode, directResult });
             }
             if (checks is not null)
             {
@@ -796,7 +805,14 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 try { checks.Add(check); }
                 finally { if (synchronizeChecks) _stateGate.Release(); }
             }
-            if (result.ExitCode != 0) throw new RevisionRequiredException($"Verification failed ({result.ExitCode}): {command.FileName}\nCommand: {Json.Serialize(command)}\n{result.Output}");
+            if (result.ExitCode != 0)
+            {
+                var failure = directResult is { ValueKind: JsonValueKind.Object } observed
+                    && observed.TryGetProperty("failure", out var detail) && detail.ValueKind == JsonValueKind.String
+                    ? $"\nDirect service readiness: {detail.GetString()}" : "";
+                var site = deploymentEnvironment is null ? "" : $" [{deploymentEnvironment}]";
+                throw new RevisionRequiredException($"Verification failed ({result.ExitCode}): {command.FileName}{site}{failure}\nCommand: {Json.Serialize(command)}\n{result.Output}");
+            }
             var output = result.Output.Length > 6000 ? result.Output[^6000..] : result.Output;
             if (directResult is { } serviceProbeResult)
                 evidence.Add(new { result.ExitCode, serviceProbeResult });

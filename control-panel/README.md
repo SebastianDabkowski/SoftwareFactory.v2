@@ -120,12 +120,15 @@ Panel i fabryka powinny działać na tym samym hoście i na lokalnym systemie pl
    ```ini
    FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
    FACTORY_PUBLIC_ORIGIN=https://factory.example.com  # publiczny origin aplikacji, bez /app i końcowej ścieżki
+   FACTORY_QA_FIXTURE_ORIGIN=https://qa-fixtures.example.com
    FACTORY_PANEL_PORT=5097
    # Opcjonalne; bez CLI projekty dostępne tylko do odczytu po zalogowaniu.
    # FACTORY_CLI_DLL=/opt/softwarefactory/SoftwareFactory.v2/.artifacts/factory-cli/<hash>/SoftwareFactory.Cli.dll
    ```
 
    Jeśli włączasz operacje, ustaw poprawną ścieżkę `FACTORY_CLI_DLL`. Sprawdź, czy `dotnet`, `node`, `pi` są dostępne pod ścieżkami użytkownika usługi. Jeżeli instalacja używa innych ścieżek lub innego HOME, dopasuj `ExecStart`, `PATH`, `HOME` w pliku usługi. Poświadczenia Pi skonfiguruj dla `factory`, a nie dla `root`.
+
+   Dla podglądów QA z testowym CSV skonfiguruj osobny host DNS z TLS, np. `qa-fixtures.example.com`. Skieruj go przez HTTPS do publicznego routera na `127.0.0.1:5098`, zachowując nagłówek `Host`, i dodaj tę samą wartość `FACTORY_QA_FIXTURE_ORIGIN` w konfiguracji usługi `softwarefactory-public-router`. Router obsługuje pod tym hostem tylko syntetyczny CSV aktywnej sesji QA i zwraca CORS dla adresu podglądu dev.
 4. Przed pierwszym uruchomieniem usługi utwórz konta w prywatnym terminalu, żeby hasło i pierwszy kod nie trafiły do journald:
 
    ```bash

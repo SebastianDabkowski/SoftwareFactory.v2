@@ -9,13 +9,24 @@ import { createRouter, isQaSupervisorCommand } from './router.mjs';
 
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 const close = server => new Promise(resolve => server.close(resolve));
+const requestAs = (url, headers, method = 'GET') => new Promise((resolve, reject) => {
+  const request = http.request(url, { headers, method }, response => {
+    response.setEncoding('utf8');
+    let body = '';
+    response.on('data', chunk => { body += chunk; });
+    response.on('end', () => resolve(new Response(body, { status: response.statusCode, headers: response.headers })));
+    response.on('error', reject);
+  });
+  request.on('error', reject);
+  request.end();
+});
 
 test('routes active project frontend and API; rejects stopped and untrusted targets', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-'));
   const front = http.createServer((req, res) => res.end('frontend:' + req.url));
   const api = http.createServer((req, res) => res.end('backend:' + req.url));
   const frontPort = await listen(front), apiPort = await listen(api);
-  const server = createRouter({ root, isAlive: async () => true });
+  const server = createRouter({ root, isAlive: async () => true, fixtureOrigin: 'https://fixtures.example.test' });
   const port = await listen(server);
   const base = `http://127.0.0.1:${port}`;
   const dir = path.join(root, 'projects', 'CRM-v1', '.factory');
@@ -43,15 +54,23 @@ test('routes active project frontend and API; rejects stopped and untrusted targ
     const csvPath = '/app/CRM-v1/dev/_factory-qa/leads.csv';
     assert.equal((await fetch(base + csvPath)).status, 404);
     preview.fixture = 'demo-csv';
+    preview.fixtureAllowedOrigin = 'https://factory.example.test';
     await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(preview));
-    const csv = await fetch(base + csvPath);
+    const headers = { host: 'fixtures.example.test', origin: preview.fixtureAllowedOrigin };
+    assert.equal((await fetch(base + csvPath)).status, 404);
+    assert.equal((await requestAs(base + '/app/apps.json', headers)).status, 404);
+    assert.equal((await requestAs(base + csvPath, { ...headers, origin: 'https://other.example.test' })).status, 403);
+    const csv = await requestAs(base + csvPath, headers);
     assert.equal(csv.status, 200);
     assert.match(csv.headers.get('content-type'), /^text\/csv/);
     assert.equal(csv.headers.get('x-factory-qa-session'), 'a'.repeat(32));
+    assert.equal(csv.headers.get('access-control-allow-origin'), preview.fixtureAllowedOrigin);
+    assert.equal(csv.headers.get('vary'), 'Origin');
     assert.match(await csv.text(), /^profileUrl\nhttps:\/\/www\.linkedin\.com\/in\/factory-qa-demo-001\n$/);
-    assert.equal((await fetch(base + csvPath, { method: 'POST' })).status, 405);
+    assert.equal((await requestAs(base + csvPath, headers, 'POST')).status, 405);
     assert.equal((await fetch(base + '/app/CRM-v1/')).status, 503);
     await rm(path.join(dir, 'qa-runtime.json'));
+    assert.equal((await requestAs(base + csvPath, headers)).status, 404);
 
     assert.equal((await fetch(base + '/app/CRM-v1/stage/')).status, 503);
     const stage = { project: 'CRM-v1', runtime: { status: 'running', urls: [`http://127.0.0.1:${apiPort}/`] },

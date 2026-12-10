@@ -10,6 +10,46 @@ namespace SoftwareFactory.Tests;
 public sealed class ServiceLaunchProbeTests
 {
     [Theory]
+    [InlineData("src/frontend/dist", "json", 1, "HTTP 404")]
+    [InlineData("../frontend/dist", "html", 1, "expected a non-HTML API response")]
+    [InlineData("../frontend/dist", "json", 0, "HTTP readiness confirmed")]
+    public async Task CombinedServiceUsesEffectiveAppDirectoryAndChecksBothRoutes(string webRoot, string api, int exit, string evidence)
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, "src/frontend/dist/index.html"), "<!doctype html><title>Tasks</title>");
+        var script = FactoryStore.SafePath(root, "src/backend/server.mjs");
+        FactoryStore.AtomicWrite(script, """
+            import http from 'node:http';
+            import fs from 'node:fs';
+            import path from 'node:path';
+            const [port, webRoot, api] = process.argv.slice(2);
+            // Launchers such as dotnet run --project can change the app's cwd.
+            process.chdir('src/backend');
+            http.createServer((req, res) => {
+              if (req.url === '/api/tasks') {
+                res.writeHead(200, {'Content-Type': api === 'json' ? 'application/json' : 'text/html'});
+                res.end(api === 'json' ? '[]' : '<p>fallback</p>');
+                return;
+              }
+              const file = path.join(webRoot, 'index.html');
+              if (!fs.existsSync(file)) { res.writeHead(404).end(); return; }
+              res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+              res.end(fs.readFileSync(file));
+            }).listen(Number(port), '127.0.0.1');
+            """);
+        var plan = FakeAgents.TestDeployment();
+        var port = FreePort();
+        var origin = $"http://127.0.0.1:{port}";
+        plan.Services = [new("todo", new("node", [script, port.ToString(), webRoot, api]), origin + "/", 2)
+            { BrowserEntryPoint = true, ProxyHealthUrl = origin + "/api/tasks" }];
+        var result = await new ProcessCommandRunner().RunAsync(ServiceLaunchProbe.Create(plan, root, TimeSpan.Zero), root, default);
+        Assert.Equal(exit, result.ExitCode);
+        Assert.Contains(evidence, result.Output);
+        AssertPortReleased(port);
+    }
+
+    [Theory]
     [InlineData(".", 1)]
     [InlineData("src/frontend app", 0)]
     public async Task ExactWorkingDirectoryDeterminesHttpReadinessAndServicesAreStopped(string cwd, int expectedExit)
@@ -178,7 +218,7 @@ public sealed class ServiceLaunchProbeTests
         {
             if (!IsServiceProbe(command)) return new(0, "WRAPPERS_PASS");
             probes++;
-            return new(probes == (failAfterIntegration ? 2 : 1) ? 1 : 0, "frontend: HTTP 404; incorrect workingDirectory");
+            return new(probes == (failAfterIntegration ? 3 : 1) ? 1 : 0, "frontend: HTTP 404; incorrect workingDirectory");
         };
         var state = await new FactoryOrchestrator(f.Store, new FactoryOptions { MaxSprints = 1 }, f.Agents, f.Commands).StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Blocked, state.Status);
@@ -228,7 +268,7 @@ public sealed class ServiceLaunchProbeTests
 }
 
 // Exercise the real process runner, cleanup and evidence handoff in end-to-end tests
-// without adding 90 seconds to each of the two deployment checks per fixture.
+// without adding 90 seconds to each deployment check per fixture.
 internal sealed class ShortObservationCommandRunner : ICommandRunner
 {
     private readonly ProcessCommandRunner runner = new();

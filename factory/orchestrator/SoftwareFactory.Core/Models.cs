@@ -131,6 +131,8 @@ public sealed class SprintRecord
     public int Number { get; set; }
     public SprintKind Kind { get; set; }
     public SprintStatus Status { get; set; } = SprintStatus.Running;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AutomaticDeploymentRecovery { get; set; }
     public List<string> TaskIds { get; set; } = [];
     public List<string> BugIds { get; set; } = [];
     public List<string> RemainingBugIds { get; set; } = [];
@@ -224,6 +226,8 @@ public sealed record LocalProbeBootstrap(string LoginEnvironment, string Passwor
 public sealed record LocalPostgres(string ConnectionStringEnv, int MajorVersion = 17);
 public sealed record LocalService(string Name, CommandSpec Command, string HealthUrl, int StartupTimeoutSeconds = 90)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BrowserEntryPoint { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ProxyHealthUrl { get; init; }
 }
@@ -268,6 +272,7 @@ public sealed record AgentModelSettings(string? Provider, string? Model, string 
 public sealed class FactoryOptions
 {
     public string? PublicAppOrigin { get; set; }
+    public string? QaFixtureOrigin { get; set; }
     public bool PregrantProjectFiles { get; set; } = true;
     public bool ProjectWideTaskAccess { get; set; } = true;
     public int MaxParallelDevelopers { get; set; } = 2;

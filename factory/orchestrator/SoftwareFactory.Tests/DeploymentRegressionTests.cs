@@ -61,7 +61,7 @@ public sealed class DeploymentRegressionTests
         Assert.Single(f.Agents.Calls, a => a is { Role: AgentRole.Qa, TaskId: Repair });
         Assert.Single(f.Agents.Calls, a => a is { Role: AgentRole.Reviewer, TaskId: Repair });
         Assert.Equal(3, f.Commands.Calls.Count(IsWrapper));
-        Assert.Equal(2, f.Commands.Calls.Count(ServiceLaunchProbeTests.IsServiceProbe));
+        Assert.Equal(4, f.Commands.Calls.Count(ServiceLaunchProbeTests.IsServiceProbe));
         Assert.Equal(2, f.Commands.Calls.Count(c => c.Arguments.Contains(DeploymentValidator.LaunchHarnessFile)));
         var bug = Assert.Single(result.Bugs);
         Assert.Equal(Repair, bug.SourceRepairTaskId);

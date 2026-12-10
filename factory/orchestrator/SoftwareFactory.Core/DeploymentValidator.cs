@@ -9,6 +9,13 @@ public static class DeploymentValidator
 
     public static void ValidatePreview(LocalDeployment plan) => ValidateCore(plan, preview: true);
 
+    internal static void ValidateBrowserEntryPoint(LocalDeployment plan, string root)
+    {
+        if (File.Exists(FactoryStore.SafePath(root, "src/frontend/package.json"))
+            && !plan.Services.Any(service => service.BrowserEntryPoint))
+            throw new InvalidDataException("A frontend deployment must mark its HTML entry service with browserEntryPoint=true and use the real browser URL as healthUrl.");
+    }
+
     private static void ValidateCore(LocalDeployment plan, bool preview)
     {
         ValidatePostgres(plan.Postgres);
@@ -71,6 +78,16 @@ public static class DeploymentValidator
         if (plan.Services.Any(s => devPorts.Contains(HealthUri(s.HealthUrl).Port)))
             throw new InvalidDataException("Stage services must use different ports from development services.");
         return plan;
+    }
+
+    internal static void ValidateStageWorkingDirectories(LocalDeployment plan, string root)
+    {
+        foreach (var service in plan.Services)
+        {
+            _ = FactoryStore.SafePath(root, service.Command.WorkingDirectory);
+            if (service.Command.Arguments.Any(Path.IsPathFullyQualified))
+                throw new InvalidDataException("Stage service arguments must not refer to absolute filesystem paths.");
+        }
     }
 
     internal static bool IsTestWrapper(CommandSpec command, bool windows)

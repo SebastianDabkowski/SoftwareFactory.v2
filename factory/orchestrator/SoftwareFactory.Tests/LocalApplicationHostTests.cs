@@ -247,6 +247,8 @@ public sealed class LocalApplicationHostTests
     {
         using var f = new Fixture();
         var port = FreePort();
+        var stagePort = FreePort();
+        while (stagePort == port) stagePort = FreePort();
         var check = new CommandSpec("node", ["src/task-101/server.mjs", "--test"]);
         f.Plan.Tasks[0].Verification = [check];
         f.Plan.Verification = [check];
@@ -309,6 +311,7 @@ public sealed class LocalApplicationHostTests
                     """);
                 result.Deployment!.LaunchVerification = [new("node", [DeploymentValidator.LaunchHarnessFile, port.ToString()], TimeoutSeconds: 30)];
                 result.Deployment.Services = [new("actual-app", new("node", ["src/task-101/server.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 5)];
+                result.Deployment.StageServices = [new("actual-stage", new("node", ["src/task-101/server.mjs", stagePort.ToString()]), $"http://127.0.0.1:{stagePort}/", 5)];
             }
             return Task.FromResult(result);
         };
@@ -324,6 +327,8 @@ public sealed class LocalApplicationHostTests
         var review = Assert.Single(f.Agents.Calls, call => call.Role == AgentRole.Reviewer && call.TaskId == "deployment");
         Assert.Contains("\"serviceProbeResult\":{", review.Prompt);
         Assert.Contains("\"outcome\":\"no-early-exit-observed\"", review.Prompt);
+        Assert.Contains("\"stageServiceEvidence\"", review.Prompt);
+        Assert.Contains($"\"targets\":[\"http://127.0.0.1:{stagePort}/\"]", review.Prompt);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var host = new LocalApplicationHost(f.Store, text => { if (text.StartsWith("Aplikacja dziala")) ready.TrySetResult(); });

@@ -13,7 +13,8 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         lock (_gate) return _jobs.Values.OrderByDescending(j => j.StartedAt).ToArray();
     }
 
-    public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null)
+    public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null,
+        DeploymentSelfFix? deploymentSelfFix = null)
     {
         if (cliDll is null) throw new InvalidOperationException("Commands are disabled.");
         lock (_gate)
@@ -27,7 +28,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             _jobs[job.Id] = job;
             foreach (var old in _jobs.Values.Where(j => j.FinishedAt is not null).OrderByDescending(j => j.FinishedAt).Skip(MaxHistory).ToArray())
                 _jobs.Remove(old.Id);
-            _ = Task.Run(() => ExecuteAsync(job, goal, executable));
+            _ = Task.Run(() => ExecuteAsync(job, goal, executable, deploymentSelfFix));
             return job;
         }
     }
@@ -51,7 +52,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         return path;
     }
 
-    private async Task ExecuteAsync(Job job, string? goal, string executable)
+    private async Task ExecuteAsync(Job job, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix)
     {
         int? code = null;
         try
@@ -62,7 +63,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
                 code = linuxExit;
                 return;
             }
-            code = await RunCliAsync(job, job.Step, goal, executable);
+            code = await RunCliAsync(job, job.Step, goal, executable, deploymentSelfFix);
             if (job.Action == "createAndStart" && code == 0)
             {
                 lock (_gate) _jobs[job.Id] = job with { Step = "start" };
@@ -78,7 +79,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         }
     }
 
-    private async Task<int> RunCliAsync(Job job, string step, string? goal, string executable)
+    private async Task<int> RunCliAsync(Job job, string step, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix = null)
     {
         DirectoryInfo? temp = null;
         try
@@ -95,6 +96,11 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             foreach (var arg in new[] { executable, command, job.Project, "--root", store.Root }) args.Add(arg);
             if (step is "start" or "retry" or "launch" or "stage-launch" or "quality") args.Add("--allow-exec");
             if (step == "retry") args.Add("--retry-failed");
+            if (deploymentSelfFix is not null)
+            {
+                args.Add("--self-fix-deployment");
+                args.Add($"{deploymentSelfFix.Sprint}/{deploymentSelfFix.Attempt}");
+            }
             if (step == "create")
             {
                 temp = Directory.CreateTempSubdirectory("factory-control-");

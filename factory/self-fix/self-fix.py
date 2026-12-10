@@ -18,6 +18,8 @@ MODEL_PATH = re.compile(
     r"(?:factory/agents/[a-z][a-z0-9-]*\.md"
     r"|factory/orchestrator/(?:SoftwareFactory\.(?:Core|Cli|Tests))/[A-Za-z0-9_/.-]+\.cs)"
 )
+ROUTER_PATHS = {"factory/public-router/router.mjs", "factory/public-router/router.test.mjs"}
+SPRINT_LIMIT_PREFIX = "Automatic sprint limit reached ("
 ERRORS = {
     "provider-filter": r"(?i)finish_reason.{0,12}content_filter|Response content blocked by label",
     "agent-response": r"(?i)JSON value could not be converted to SoftwareFactory\.Core\.|"
@@ -47,10 +49,23 @@ def blocked_sprints(root):
         if state.get("status") != "blocked" or state.get("activeSprintId") or state.get("autoResumePending"):
             continue
         sprints = state.get("sprints") or []
-        if not sprints or sprints[-1].get("status") != "blocked":
+        if not sprints or sprints[-1].get("automaticDeploymentRecovery"):
             continue
         sprint = sprints[-1]
-        failed = [task for task in (state.get("plan") or {}).get("tasks", [])
+        tasks = (state.get("plan") or {}).get("tasks", [])
+        if sprint.get("status") == "needsRework":
+            deployment = state.get("deployment") or {}
+            attempts = deployment.get("attempts", 0)
+            if ((state.get("error") or "").startswith(SPRINT_LIMIT_PREFIX)
+                    and deployment.get("status") == "failed" and deployment.get("failureKind") == "quality"
+                    and attempts > 0 and tasks and all(task.get("status") == "done" for task in tasks)
+                    and not any(bug.get("taskId") != "deployment" and bug.get("status") != "resolved"
+                                for bug in (state.get("bugs") or []))):
+                yield directory.name, sprint["id"], "deployment", attempts, "deployment"
+            continue
+        if sprint.get("status") != "blocked":
+            continue
+        failed = [task for task in tasks
                   if task.get("id") in (sprint.get("taskIds") or []) and task.get("status") == "failed"]
         for task in sorted(failed, key=lambda item: item["id"]):
             error = task.get("error") or ""
@@ -77,7 +92,9 @@ def read_evidence(root, incident):
     item = next((item for item in (state.get("plan") or {}).get("tasks", []) if item.get("id") == task), {})
     deployment = state.get("deployment") or {}
     relevant = {"task.failed", "task.scope.denied", "verification.finished", "sprint.blocked",
-                "app.failed", "stage.plan.failed", "agent.error", "deployment.repeated_failure.stopped"}
+                "app.failed", "stage.plan.failed", "agent.error", "deployment.repeated_failure.stopped",
+                "deployment.service_verification.observed"}
+    direct_failure = None
     events = []
     try:
         with (store / "history/events.jsonl").open("rb") as stream:
@@ -98,15 +115,24 @@ def read_evidence(root, incident):
                 data = row.get("data") or {}
                 message = next((data.get(k) for k in ("error", "reason", "summary", "message")
                                 if isinstance(data.get(k), str)), "")
+                if kind == "deployment.service_verification.observed":
+                    observed = data.get("directResult") or {}
+                    failure = observed.get("failure")
+                    if isinstance(failure, str) and failure:
+                        direct_failure = safe_text(failure)
+                        message = direct_failure
                 events.append({"kind": kind, "task": row.get("taskId"), "detail": safe_text(message, 500)})
     except FileNotFoundError:
         pass
-    return {"failureKind": item.get("failureKind"), "error": safe_text(item.get("error")),
+    if task == "deployment":
+        item = deployment
+    return {"failureKind": item.get("failureKind"), "error": direct_failure if task == "deployment" and direct_failure
+            else safe_text(item.get("error")),
             "sprintError": safe_text(state.get("error"), 600),
-            "deploymentError": safe_text(deployment.get("error"), 600), "events": events[-12:]}
+            "deploymentError": direct_failure or safe_text(deployment.get("error"), 600), "events": events[-12:]}
 
 
-def record_history(cache, incident, outcome, summary, paths=()):
+def record_history(cache, incident, outcome, summary, paths=(), problem=None):
     project, sprint, task, attempts, _ = incident
     path = cache / "history.json"
     try:
@@ -116,11 +142,41 @@ def record_history(cache, incident, outcome, summary, paths=()):
     item = {"at": datetime.now(timezone.utc).isoformat(), "project": project, "sprint": sprint,
             "task": task, "attempts": attempts, "outcome": outcome, "summary": safe_text(summary, 420),
             "files": list(paths)}
-    if entries and all(entries[0].get(k) == v for k, v in item.items() if k != "at"):
-        return
+    if problem:
+        item["problem"] = safe_text(problem, 1000)
+        existing = next((entry for entry in entries if all(entry.get(k) == item[k]
+                         for k in ("project", "sprint", "task", "attempts", "outcome"))), None)
+        if existing is not None:
+            if existing.get("problem"):
+                return
+            existing["problem"] = item["problem"]
+        else:
+            entries.insert(0, item)
+    else:
+        if entries and all(entries[0].get(k) == v for k, v in item.items() if k != "at"):
+            return
+        entries.insert(0, item)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps([item, *entries[:59]], ensure_ascii=False), encoding="utf-8")
+    temporary.write_text(json.dumps(entries[:60], ensure_ascii=False), encoding="utf-8")
     temporary.replace(path)
+
+
+def record_intervention(root, cache, incident, outcome, summary=None):
+    fallback = {
+        "noChange": "Self Fix nie znalazł poprawki, którą mógł zastosować.",
+        "failed": "Self Fix nie ukończył automatycznej naprawy.",
+        "alreadyForwarded": "Automatyczne wznowienie z feedbackiem zostało już wykorzystane.",
+        "awaitingSync": "Zweryfikowana poprawka czeka na synchronizację.",
+        "awaitingRouterApproval": "Zweryfikowana poprawka publicznego routera czeka na akceptację operatora.",
+    }.get(outcome)
+    if fallback is None:
+        return
+    try:
+        evidence = read_evidence(root, incident)
+    except (OSError, ValueError):
+        evidence = {}
+    problem = evidence.get("error") or evidence.get("deploymentError") or evidence.get("sprintError") or summary or fallback
+    record_history(cache, incident, outcome, summary or fallback, problem=problem)
 
 
 def read_settings(root):
@@ -198,6 +254,11 @@ def propose_repair(root, source, incident, env, report):
     flags = model_flags(read_settings(root))
     evidence = {"project": project, "sprint": sprint, "task": task, "attempt": attempts,
                 "category": category, **read_evidence(root, incident)}
+    if category == "deployment":
+        evidence["recovery"] = ("The application tasks are complete. One recovery sprint may run after a "
+                                "verified factory change. Assess the exact direct-service failure separately "
+                                "from generated wrapper results. For an actionable plan-contract or Deployer "
+                                "instruction defect consider the factory owner. Otherwise report who must act.")
     report("diagnosing")
     diagnosis = ask_self_fix(source, flags, env,
         "Step 1. Explain why this sprint is blocked. Cite concrete evidence. Distinguish the symptoms "
@@ -209,7 +270,7 @@ def propose_repair(root, source, incident, env, report):
     evidence["diagnosis"] = diagnosis
     result = ask_self_fix(source, flags, env,
         "Step 2. Decide who can unblock the sprint. Use owner=factory only if the evidence supports a change "
-        "in the orchestrator C# code or agent instructions. Specify files, the smallest change and how to verify it. "
+        "in the orchestrator C# code, agent instructions, or public router and its tests. Specify files, the smallest change and how to verify it. "
         "Use owner=project when the project's Developer can act on the evidence in the task workspace. "
         "For example, if browser API requests escape the preview prefix and the prefixed endpoints respond, "
         "ask the Developer to verify how the client builds API URLs, correct the routing and cover it in tests. "
@@ -233,7 +294,7 @@ def propose_repair(root, source, incident, env, report):
     if owner != "factory":
         summary = f"{safe_text(diagnosis, 205)} Następny krok — {safe_text(plan, 195)}"
         feedback = None
-        if owner == "project" and task != "sprint":
+        if owner == "project" and task not in ("sprint", "deployment"):
             feedback = (f"Diagnoza Self Fix (zweryfikuj w kodzie i logach): {safe_text(diagnosis, 420)}\n\n"
                         f"Proponowane działania w bieżącym zadaniu: {safe_text(plan, 990)}")
         return None, summary, feedback
@@ -243,7 +304,9 @@ def propose_repair(root, source, incident, env, report):
     result = ask_self_fix(source, flags, env,
         "Step 3. Implement the approved factory plan as a standard git unified diff in the patch string and "
         "explain the change briefly in Polish in the summary field. Modify only orchestrator C# sources/tests "
-        "or factory/agents markdown. If inspection invalidates the plan, return a Polish reason and omit the patch.",
+        "factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
+        "Router repairs are prepared for manual approval. Do not modify DNS, reverse proxies, service settings, or deployment hooks. "
+        "If inspection invalidates the plan, return a Polish reason and omit the patch.",
         evidence)
     if not result.get("patch"):
         return None, required_text(result, "reason"), None
@@ -268,7 +331,7 @@ def await_resume(receipt, report, *, handoff=False):
 def snapshot_live(git, checkout, root):
     """The local verifier receives the tracked source plus the running factory’s code."""
     live = root.parent
-    folders = ["factory/agents", *(
+    folders = ["factory/agents", "factory/public-router", *(
         f"factory/orchestrator/SoftwareFactory.{name}" for name in ("Core", "Cli", "Tests")
     )]
     extensions = {".cs", ".csproj", ".md", ".mjs", ".props", ".targets"}
@@ -295,6 +358,17 @@ def snapshot_live(git, checkout, root):
     identity = {**os.environ, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
                 "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
     run(git + ["commit", "--allow-empty", "-m", "Live factory baseline"], checkout, env=identity)
+
+
+def verify_router(checkout):
+    with tempfile.TemporaryDirectory(prefix="self-fix-router-") as directory:
+        sandbox = Path(directory).resolve()
+        for path in ROUTER_PATHS:
+            shutil.copyfile(checkout / path, sandbox / Path(path).name)
+        env = {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
+        env.update(TMPDIR=str(sandbox), TEMP=str(sandbox), TMP=str(sandbox))
+        run(["node", "--permission", f"--allow-fs-read={sandbox}", f"--allow-fs-write={sandbox}",
+             "--experimental-test-isolation=none", "--test", "router.test.mjs"], sandbox, env=env)
 
 
 def repair(incident, root, candidate_path, report):
@@ -391,7 +465,7 @@ def repair(incident, root, candidate_path, report):
         if not changes or len(changes) > 12 or len(changes) % 2:
             raise ValueError("Repair must change between one and six files")
         for kind, path in zip(changes[::2], changes[1::2]):
-            if kind not in {"A", "M"} or not MODEL_PATH.fullmatch(path):
+            if kind not in {"A", "M"} or not (MODEL_PATH.fullmatch(path) or path in ROUTER_PATHS):
                 raise ValueError("Repair tried to change a file outside the factory repair scope")
             stage = run(git + ["ls-files", "-s", "--", path], checkout)
             if not stage.startswith("100644 "):
@@ -400,16 +474,27 @@ def repair(incident, root, candidate_path, report):
         run(git + ["checkout-index", "-a", "-f"], checkout)
         tree = run(git + ["write-tree"], checkout)
         report("verifying")
+        paths = changes[1::2]
+        touches_router = bool(ROUTER_PATHS.intersection(paths))
+        if touches_router:
+            verify_router(checkout)
         run([verify, str(checkout), base], timeout=1200)
         if run(git + ["write-tree"], checkout) != tree or run(git + ["diff", "--name-only"], checkout).strip():
             raise ValueError("Verification altered tracked source")
-        paths = changes[1::2]
         if not saved:
             temporary = candidate_path.with_suffix(".tmp")
             temporary.write_text(json.dumps({"base": base, "patch": patch, "summary": summary, "files": paths}), encoding="utf-8")
             temporary.replace(candidate_path)
             print(f"Verified candidate for {project}/{sprint}/{task}", flush=True)
+        if touches_router:
+            record_history(candidate_path.parent, incident, "awaitingRouterApproval", summary, paths)
+            return "awaitingRouterApproval"
         record_history(candidate_path.parent, incident, "verified", summary, paths)
+        if category == "deployment" and not local:
+            record_history(candidate_path.parent, incident, "noChange",
+                           "Poprawkę wdrożenia zweryfikowano. Automatyczne wznowienie wymaga lokalnego wdrożenia przez panel.",
+                           paths)
+            return "noChange"
         if not local and read_settings(root).get("selffixgithubsync") is not True:
             return "awaitingSync"
         if not deploy or not Path(deploy).is_absolute() or not os.access(deploy, os.X_OK):
@@ -474,7 +559,14 @@ def main():
                 candidate = cache / f"candidate-{key}.json"
                 receipt = cache / f"repair-mail-triage-{key}"
                 if candidate.is_file() and os.environ.get("SELF_FIX_LOCAL") != "1":
+                    saved_files = json.loads(candidate.read_text(encoding="utf-8")).get("files", [])
+                    if ROUTER_PATHS.intersection(saved_files):
+                        record_intervention(root, cache, current, "awaitingRouterApproval")
+                        if not processed:
+                            incident, outcome = current, "awaitingRouterApproval"
+                        continue
                     if read_settings(root).get("selffixgithubsync") is not True:
+                        record_intervention(root, cache, current, "awaitingSync")
                         if not processed:
                             incident, outcome = current, "awaitingSync"
                         continue
@@ -484,6 +576,7 @@ def main():
                 except FileNotFoundError:
                     previous = None
                 if previous:
+                    record_intervention(root, cache, current, previous)
                     if not processed:
                         incident, outcome = current, previous
                     continue
@@ -493,8 +586,12 @@ def main():
                 incident = current
                 processed = True
                 coordinates = " / ".join(map(str, current))
+                phase = "preparing"
+                failure_summary = None
 
-                def report(phase):
+                def report(next_phase):
+                    nonlocal phase
+                    phase = next_phase
                     print(f"{phase}: {coordinates}", flush=True)
                     write_status(cache, enabled, phase, incident=incident)
 
@@ -507,11 +604,12 @@ def main():
                         print(f"Self Fix attempt {attempt}/3 failed: {type(error).__name__}", file=sys.stderr, flush=True)
                         if attempt == 3:
                             outcome = "failed"
-                            record_history(cache, incident, outcome,
-                                           f"Naprawa nie przeszła po trzech próbach ({type(error).__name__}).")
+                            exit_code = f", kod {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else ""
+                            failure_summary = f"Naprawa nie przeszła po trzech próbach. Etap: {phase} ({type(error).__name__}{exit_code})."
                         else:
                             report("retrying")
                             time.sleep(30)
+                record_intervention(root, cache, incident, outcome, failure_summary)
                 temporary = receipt.with_suffix(".tmp")
                 temporary.write_text(outcome, encoding="utf-8")
                 temporary.replace(receipt)

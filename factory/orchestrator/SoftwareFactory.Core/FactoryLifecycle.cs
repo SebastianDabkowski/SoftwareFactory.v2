@@ -5,11 +5,14 @@ namespace SoftwareFactory.Core;
 public sealed partial class FactoryOrchestrator
 {
     /// <summary>Full pipeline, under a single project lock. The CLI then supervises the app in foreground.</summary>
-    public async Task<ProjectState> StartAsync(string project, bool allowExecution, bool retryFailed = false, CancellationToken ct = default)
+    public async Task<ProjectState> StartAsync(string project, bool allowExecution, bool retryFailed = false,
+        CancellationToken ct = default, DeploymentSelfFix? deploymentSelfFix = null)
     {
         if (!allowExecution) throw new InvalidOperationException("Start requires execution consent (--allow-exec or interactive confirmation).");
         options.Validate();
         using var projectLock = store.LockProject(project);
+        if (deploymentSelfFix is not null && (!retryFailed || !deploymentSelfFix.Matches(store.Load(project))))
+            throw new InvalidOperationException("The selected deployment is no longer eligible for automatic recovery.");
         var state = SynchronizeGoal(project);
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
         try
@@ -63,7 +66,7 @@ public sealed partial class FactoryOrchestrator
                 await ResearchAsync(state, retryFailed, journal, ct);
             }
             if (state.Plan is null) await PlanInternalAsync(project, false, ct);
-            return await RunSprintsAsync(project, retryFailed, journal, ct);
+            return await RunSprintsAsync(project, retryFailed, journal, ct, deploymentSelfFix is not null);
         }
         catch (Exception ex)
         {
@@ -218,7 +221,7 @@ public sealed partial class FactoryOrchestrator
                 + $"Final verification commands:\n{Json.Serialize(state.Plan.Verification)}\n"
                 + (state.CodeQuality is { } quality ? $"Latest host Code Quality report in the project (not part of this workspace): {quality.Path} ({quality.At:O}, {quality.Findings} advisory findings).\n" : "")
                 + $"Previous deployment outcome (not an approval):\n{previousOutcome ?? "First preparation"}\nRestored checkpoint: {workspace.ReworkFrom ?? "none"}. Preserve existing correct scripts and regression checks.\n"
-                + (architectDecision is null ? "" : $"ARCHITECT DECISION FOR THIS FAILURE:\n{architectDecision}\nFollow this diagnosis within your permitted scope; if the fix requires host, source or operator action, report the blocker explicitly instead of repeating an ineffective change.\n")
+                + (architectDecision is null ? "" : $"ARCHITECT DECISION FOR THIS FAILURE:\n{architectDecision}\nFollow this diagnosis within your permitted scope. If it asks for host-owned stage evidence and you can supply a runnable plan, hand it off as needsVerification; the host obtains that evidence after your response. Report a blocker only if no runnable plan can be handed off.\n")
                 + "OPEN DEPLOYMENT BUG TICKETS (fix these incrementally and preserve existing correct scripts):\n"
                 + Json.Serialize(state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList()) + "\n"
                 + "Inspect the actual accepted application. Only change scripts/ and docs/run.md. "
@@ -229,7 +232,7 @@ public sealed partial class FactoryOrchestrator
                 + "The harness must use isolated temporary test data/database when supported, preserve existing data, own/record its PIDs, always stop/await ALL its descendants in finally, return nonzero on missing/failed evidence, never kill by process name or port, and never signal the factory/caller console. A Windows Ctrl+C test needs its own isolated console/process group, not process.kill falsely labelled as Ctrl+C. "
                 + "Prefer a single stdout line LAUNCH_RESULT followed by a JSON object under 16 Ki characters, with the actual scenario outcomes and no secrets; the host preserves this separately from diagnostic output. "
                 + "Do not weaken application tests or fabricate probes. Other-OS runtime can remain explicitly unverified; static syntax checks are NOT runtime evidence. "
-                + "Return status=needsVerification (or complete), messages=[], and deployment:{verification:[CommandSpec],launchVerification:[{fileName:node,arguments:[scripts/verify-launch.mjs],workingDirectory:.,timeoutSeconds:900}],services:[{name,command:CommandSpec,healthUrl,startupTimeoutSeconds,proxyHealthUrl?}]}. If the frontend proxies the API, declare its proxied backend health endpoint as proxyHealthUrl on the SAME origin as the frontend entry healthUrl (e.g. frontend healthUrl http://127.0.0.1:5173/ and proxyHealthUrl http://127.0.0.1:5173/api/health). Keep healthUrl itself browser-usable. Omit proxyHealthUrl when no proxy exists. "
+                + "Return status=needsVerification (or complete), messages=[], and deployment:{verification:[CommandSpec],launchVerification:[{fileName:node,arguments:[scripts/verify-launch.mjs],workingDirectory:.,timeoutSeconds:900}],services:[{name,command:CommandSpec,healthUrl,startupTimeoutSeconds,browserEntryPoint?,proxyHealthUrl?}]}. For every UI, set browserEntryPoint=true on the service serving the real HTML entry URL and use that URL as healthUrl. For a UI with a same-origin API, declare a distinct successful API URL on that origin as proxyHealthUrl, including when a single service serves both. Use an endpoint with a non-HTML response. "
                 + "Also include deployment.stageServices in the same format as services: a complete independent foreground launch plan for the stage snapshot. Use distinct loopback ports from every development service, configure frontend API proxy to the stage backend port, and set proxyHealthUrl where applicable. Paths must work from the release source snapshot; do not rely on development data or running development services. Include deployment.stagePreparation as finite commands to install dependencies and build in the snapshot when needed (e.g. npm ci and dotnet publish); do not change tracked source or touch development data. Use an empty array if no preparation is needed. The host supplies isolated stage data and a separate managed PostgreSQL database when declared. Do not include secrets. "
                 + "If the accepted app requires local PostgreSQL and reads an ASP.NET Core connection string, declare deployment.postgres:{connectionStringEnv:exact ConnectionStrings__ key,majorVersion:15..18}. "
                 + "The host injects a dynamic loopback connection string: direct-service checks use disposable databases, while supervised launches use a durable project-specific Docker volume. Never drop or reset a runtime database; apply reviewed, repeatable migrations. "
@@ -237,8 +240,8 @@ public sealed partial class FactoryOrchestrator
                 + "If a fresh isolated database requires bootstrap credentials before startup, include deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?}, using exact application-scoped environment variable names (e.g. Crm__BootstrapAdminLogin). The host supplies generated test-only credentials and the temporary data directory to the direct probe, never the runtime. No secret values in the plan. "
                 + $"Current OS: {(OperatingSystem.IsWindows() ? "Windows" : "Unix")}. Include a real host invocation of scripts/test.{(OperatingSystem.IsWindows() ? "ps1" : "sh")} in verification. "
                 + "Services must be direct foreground executable commands (dotnet/node, not npm shell shims or detached launchers), one long-running service per entry. "
-                + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Paths in arguments resolve against command.workingDirectory, NOT the project root. Calling a nested vite.js does NOT set the Vite app root. "
-                + "The host independently probes these EXACT service declarations before review and after integration, sampling process liveness and HTTP health (including declared proxyHealthUrl) for 90 seconds AFTER readiness. Keep both launch paths equivalent (app root, configuration, API proxy, ports). All URLs must be HTTP(S) loopback; no public deployment. "
+                + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Calling a nested vite.js does not set the Vite app root. Check the effective working directory of the launched application: dotnet run --project can start the app in the .csproj directory. For a combined .NET/Vite host, resolve the frontend build path from that effective directory, e.g. ../frontend/dist from src/backend. Never embed an absolute task workspace path in the plan. "
+                + "The host independently probes the EXACT dev and stage service declarations before review and after integration, sampling process liveness and both HTTP targets for 90 seconds after readiness. Stage preparation and its probe run on a clean source snapshot with disposable data and separate ports. The host records separate dev and stage results; supply the complete plan even if stage previously lacked independent host evidence. Keep the wrapper and direct paths equivalent. All URLs must be HTTP(S) loopback. "
                 + "Do NOT start persistent services through agent tools. This is NOT a ban on finite startup tests: return their commands in launchVerification; the HOST executes them BEFORE Reviewer approval, records stdout/exit codes, then stops all probe processes. "
                 + "Do not return blocked merely because the host has not yet executed your candidate probes. Do not request execution from Architect/team consultation (read-only). Return blocked only for a genuine external/source blocker. "
                 + "If you reproduced a browser regression in accepted tests/ already recorded by the host in an OPEN deployment ticket, return status=blocked, approved=false, messages=[], sourceRegression:{bugId,testPath}. Use the exact ticket ID and project-relative .spec file, describe the assertion and observed behavior, and retain the full scripts. Do not use this field for Docker, missing tools or other environment blockers. The host will corroborate against its own failure evidence; this is never an approval. "
@@ -246,30 +249,37 @@ public sealed partial class FactoryOrchestrator
             state.Deployment.Execution.DeveloperSummary = result.Summary;
             var deployment = result.Deployment ?? throw new InvalidDataException("Deployer must return deployment.");
             DeploymentValidator.Validate(deployment);
-            DeploymentValidator.StagePlan(deployment);
+            var stage = DeploymentValidator.StagePlan(deployment);
             DeploymentValidator.ValidateFiles(workspace.Root);
             var changes = WorkspaceManager.Changes(workspace, task);
             state.Deployment.Execution.ChangedFiles = changes.Select(change => change.Path).ToList();
             deployment.LaunchVerification = deployment.LaunchVerification.Select(c => c with { RequireCleanExit = true }).ToList();
-            try { DeploymentValidator.ValidateLaunchVerification(deployment, workspace.Root); }
+            try
+            {
+                DeploymentValidator.ValidateLaunchVerification(deployment, workspace.Root);
+                DeploymentValidator.ValidateBrowserEntryPoint(deployment, workspace.Root);
+                DeploymentValidator.ValidateBrowserEntryPoint(stage, workspace.Root);
+            }
             catch (InvalidDataException ex) { throw new RevisionRequiredException("Deployment launch verification: " + ex.Message); }
             state.Deployment.Execution.Phase = WorkPhase.ReadyToTest;
             store.SaveStateSnapshot(state);
             var evidence = await VerifyAsync(deployment.Verification, workspace.Root, "deployment", journal, ct, state.Deployment.Execution.Checks);
             state.Deployment.Execution.Phase = WorkPhase.Testing;
             store.SaveStateSnapshot(state);
+            var serviceEvidence = await VerifyServiceLaunchAsync(deployment, workspace.Root, journal, ct, state.Deployment.Execution.Checks);
+            var stageServiceEvidence = await VerifyStageServiceLaunchAsync(state.Name, stage, workspace.Root, journal, ct, state.Deployment.Execution.Checks);
             await journal.AppendAsync("deployment.launch_verification.started", "deployment", "orchestrator", new { workspace.Root });
             var launchEvidence = await VerifyAsync(deployment.LaunchVerification, workspace.Root, "deployment", journal, ct, state.Deployment.Execution.Checks);
             await journal.AppendAsync("deployment.launch_verification.finished", "deployment", "orchestrator", new { evidence = launchEvidence });
-            var serviceEvidence = await VerifyServiceLaunchAsync(deployment, workspace.Root, journal, ct, state.Deployment.Execution.Checks);
             var reviewHandoff = await team.RecordHandoffAsync(AgentRole.Deployer, AgentRole.Reviewer, "deployment", result.Summary);
             var review = await team.ExecuteAsync(AgentRole.Reviewer, "deployment", workspace.Root,
                 "Read-only review of local launch/test scripts. Verify actual behavior, path independence, fail-fast exit codes, cleanup, loopback-only services and compatibility with accepted application. "
                 + "Check docs/run.md, scripts/*.ps1/*.sh, supervisor and verify-launch.mjs itself. Launch evidence below was run by the host BEFORE this review; inspect it for actual wrapper scenarios, not just direct service declarations or syntax checks. If present, launchEvidence[].launchResult is the harness's current structured stdout result, captured before the diagnostic log was shortened. "
                 + "Do not accept forced process-tree kill as proof of graceful Ctrl+C handling. Unsupported other-OS runtime must be explicitly documented as unverified; do not demand a persistent post-approval launch as a precondition for reviewing a finite probe. "
                 + "Keep all outstanding bug findings unless actual evidence resolves them. Return approved only with adequate evidence.\n"
-                + "Direct service evidence is a separate host-owned probe of the exact supervisor declarations, with a timed observation AFTER readiness. serviceProbeResult includes sample columns, ordered service PIDs and liveness, ordered HTTP targets (including proxyHealthUrl when the frontend proxies the API), stderr counts/tails, and planned stop timestamps separate from observed exits. Evaluate the current evidence for recurrence/non-reproduction; a clean run does not establish the cause of a historical crash. Forced teardown does NOT prove wrapper Ctrl+C/cleanup.\n"
+                + "serviceEvidence covers the exact development services. stageServiceEvidence separately covers the exact stage services from a clean prepared snapshot. Each host result includes the timed observation after readiness, process liveness, HTTP targets and teardown. Use both records to assess outstanding evidence requirements. Forced teardown does NOT prove wrapper Ctrl+C/cleanup.\n"
                 + JsonSerializer.Serialize(new { changes, deployment, deployerSummary = result.Summary, evidence, launchEvidence = Json.Parse<JsonElement>(launchEvidence), serviceEvidence = Json.Parse<JsonElement>(serviceEvidence),
+                    stageServiceEvidence = Json.Parse<JsonElement>(stageServiceEvidence),
                     openBugs = state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList(),
                     currentPlatform = System.Runtime.InteropServices.RuntimeInformation.OSDescription }, Json.OptionsWithoutIndent), ct, reviewHandoff.Id, feedbackImages);
             state.Deployment.Execution.ReviewerSummary = review.Summary;
@@ -280,9 +290,11 @@ public sealed partial class FactoryOrchestrator
             }
             async Task VerifyAndSaveAsync()
             {
-                await VerifyAsync(deployment.Verification, store.ProjectPath(state.Name), "deployment", journal, ct, state.Deployment.Execution.Checks);
-                await VerifyAsync(deployment.LaunchVerification, store.ProjectPath(state.Name), "deployment", journal, ct, state.Deployment.Execution.Checks);
-                await VerifyServiceLaunchAsync(deployment, store.ProjectPath(state.Name), journal, ct, state.Deployment.Execution.Checks);
+                var acceptedRoot = store.ProjectPath(state.Name);
+                await VerifyAsync(deployment.Verification, acceptedRoot, "deployment", journal, ct, state.Deployment.Execution.Checks);
+                await VerifyServiceLaunchAsync(deployment, acceptedRoot, journal, ct, state.Deployment.Execution.Checks);
+                await VerifyStageServiceLaunchAsync(state.Name, stage, acceptedRoot, journal, ct, state.Deployment.Execution.Checks);
+                await VerifyAsync(deployment.LaunchVerification, acceptedRoot, "deployment", journal, ct, state.Deployment.Execution.Checks);
                 state.Deployment.Plan = deployment;
                 state.Deployment.Status = WorkStatus.Done;
                 state.Deployment.Execution.Phase = null;
@@ -340,21 +352,49 @@ public sealed partial class FactoryOrchestrator
     }
 
     private async Task<string> VerifyServiceLaunchAsync(LocalDeployment deployment, string root, EventJournal journal,
-        CancellationToken ct, List<VerificationRecord> checks)
+        CancellationToken ct, List<VerificationRecord> checks, string environment = "dev", string? stageBasePath = null)
     {
-        await journal.AppendAsync("deployment.service_verification.started", "deployment", "orchestrator", new { root, deployment.Services, deployment.Postgres });
-        var command = ServiceLaunchProbe.Create(deployment, root);
+        await journal.AppendAsync("deployment.service_verification.started", "deployment", "orchestrator", new { root, environment, deployment.Services, deployment.Postgres });
+        var command = ServiceLaunchProbe.Create(deployment, root, stageBasePath: stageBasePath);
         using var data = new ApplicationDataDirectory();
         await using var postgres = await DockerPostgresLease.StartAsync(deployment.Postgres, root, commands, ct);
         try
         {
-            var evidence = await VerifyAsync([command], root, "deployment", journal, ct, checks, postgres, dataDirectory: data.Path, probeBootstrap: deployment.ProbeBootstrap);
-            await journal.AppendAsync("deployment.service_verification.finished", "deployment", "orchestrator", new { evidence });
+            var evidence = await VerifyAsync([command], root, "deployment", journal, ct, checks, postgres, dataDirectory: data.Path,
+                probeBootstrap: deployment.ProbeBootstrap, deploymentEnvironment: environment);
+            await journal.AppendAsync("deployment.service_verification.finished", "deployment", "orchestrator", new { evidence, environment });
             return evidence;
         }
         catch (TimeoutException ex)
         {
-            throw new RevisionRequiredException("Supervisor service probe timed out (owned processes cleaned by host): " + ex.Message);
+            throw new RevisionRequiredException($"Supervisor {environment} service probe timed out (owned processes cleaned by host): " + ex.Message);
+        }
+    }
+
+    private async Task<string> VerifyStageServiceLaunchAsync(string project, LocalDeployment stage, string source,
+        EventJournal journal, CancellationToken ct, List<VerificationRecord> checks)
+    {
+        var snapshot = Directory.CreateTempSubdirectory("sf-stage-verification-");
+        try
+        {
+            var root = snapshot.FullName;
+            var sourceHashes = StageReleaseSnapshots.CopySource(source, root);
+            var publicBasePath = FrontendMount.SupportsBasePath(root, stage.Services) ? FrontendMount.PathFor(project, "stage") : null;
+            DeploymentValidator.ValidateStageWorkingDirectories(stage, root);
+            if (stage.StagePreparation.Count > 0)
+            {
+                using var data = new ApplicationDataDirectory();
+                await VerifyAsync(stage.StagePreparation.Select(command => command with { RequireCleanExit = true }),
+                    root, "deployment", journal, ct, checks, dataDirectory: data.Path,
+                    additionalEnvironment: FrontendMount.BaseEnvironment(publicBasePath), deploymentEnvironment: "stage preparation");
+                if (!StageReleaseSnapshots.MatchesSource(root, sourceHashes))
+                    throw new RevisionRequiredException("Stage preparation changed accepted source files.");
+            }
+            return await VerifyServiceLaunchAsync(stage, root, journal, ct, checks, "stage", publicBasePath);
+        }
+        finally
+        {
+            snapshot.Delete(recursive: true);
         }
     }
 

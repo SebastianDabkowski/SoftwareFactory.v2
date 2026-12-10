@@ -12,8 +12,13 @@ Set `SELF_FIX_LOCAL=1`, point `SELF_FIX_REPO` and `SELF_FIX_BRANCH` at a local s
 
 The local deployer checks the affected files against the verified base, builds an immutable CLI release and sends a resume request to the panel. The panel checks the project, sprint, task and attempt before it queues a retry with that CLI. The active revision is stored in the Self Fix state directory. When an operator deploys a different CLI manually, remove the active revision marker to return selection to `FACTORY_CLI_DLL`.
 
+An application with all planned tasks complete can also enter deployment recovery after it exhausts the normal sprint budget with a failed deployment quality gate. The scanner records the exact deployment attempt and the host's direct-service failure. After a factory fix is verified and installed locally, the panel can authorize one correction sprint with that revision. If it fails, the last sprint records that automatic deployment recovery was used and an operator must start any further run.
+
 Failed repairs do not repeat every minute. Inspect journald for softwarefactory-self-fix.service. After resolving the cause, remove only that incident's repair receipt from /var/lib/softwarefactory-self-fix to permit one more attempt.
 
+## Public router repairs
+
+Self Fix can prepare changes to `factory/public-router/router.mjs` and `router.test.mjs`. It runs the router tests in a temporary directory, runs the configured verifier, and saves the tested patch as `candidate-<incident>.json` in the Self Fix state directory. The history shows `awaitingRouterApproval` and lists the changed files. The operator reviews the saved patch and deploys an approved version through the normal router release process. The GitHub synchronization setting does not publish router candidates.
 
 In the administrator panel, open Settings → Agent models → Self Fix to set the provider, model and reasoning. Empty overrides inherit the factory defaults. The service reads the profile from factory.json before the next Pi invocation.
 

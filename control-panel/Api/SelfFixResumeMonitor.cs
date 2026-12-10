@@ -37,14 +37,21 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
         FactoryStore.ValidateId(request.Sprint);
         FactoryStore.ValidateId(request.Task);
         var feedback = request.Feedback?.Trim();
+        var deploymentSelfFix = request.Task == DeploymentSelfFix.TaskId
+            ? new DeploymentSelfFix(request.Sprint, request.Attempts) : null;
+        if (deploymentSelfFix is not null && request.Revision is null)
+            throw new InvalidDataException("Deployment recovery requires a verified factory revision.");
         if (feedback is not null && (feedback.Length is 0 or > 1600 || request.Task == "sprint" || request.Revision is not null))
             throw new InvalidDataException("Invalid Self Fix project feedback.");
         using (store.LockProject(project))
         {
             var state = store.Load(project);
             var sprint = state.Sprints.LastOrDefault();
-            if (state.Status != ProjectStatus.Blocked || state.ActiveSprintId is not null || state.AutoResumePending
-                || sprint?.Status != SprintStatus.Blocked || sprint.Id != request.Sprint || !MatchesFailure(state, sprint, request))
+            var matches = deploymentSelfFix is not null ? deploymentSelfFix.Matches(state)
+                : state.Status == ProjectStatus.Blocked && state.ActiveSprintId is null && !state.AutoResumePending
+                    && sprint is { Status: SprintStatus.Blocked, AutomaticDeploymentRecovery: false }
+                    && sprint.Id == request.Sprint && MatchesFailure(state, sprint, request);
+            if (!matches)
             {
                 Complete(path, "superseded");
                 return;
@@ -56,7 +63,7 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
             }
         }
         // The panel keeps using the selected CLI for later jobs as well.
-        var job = queue.Submit(project, "retry", selfFixRevision: request.Revision);
+        var job = queue.Submit(project, "retry", selfFixRevision: request.Revision, deploymentSelfFix: deploymentSelfFix);
         if (job is null) return;
         Complete(path, "queued");
         log.LogInformation("Self Fix resumed {Project}/{Sprint}/{Task} (job {JobId})", project, request.Sprint, request.Task, job.Id);

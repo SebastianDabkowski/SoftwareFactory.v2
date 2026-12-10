@@ -86,7 +86,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         try
         {
             using var stream = File.OpenRead(FactoryStore.SafePath(directory, "history.json"));
-            if (stream.Length > 256 * 1024) return [];
+            if (stream.Length > 512 * 1024) return [];
             return JsonSerializer.Deserialize<SelfFixHistoryEntry[]>(stream, Json.Options) ?? [];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
@@ -96,7 +96,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     }
 
     internal sealed record SelfFixHistoryEntry(DateTimeOffset At, string Project, string Sprint, string Task,
-        int Attempts, string Outcome, string Summary, string[] Files);
+        int Attempts, string Outcome, string Summary, string[] Files, string? Problem = null);
 
     private sealed record SelfFixStatus(string Phase, string Mode, DateTimeOffset UpdatedAt, DateTimeOffset? CheckedAt,
         DateTimeOffset? NextCheckAt, string? Outcome, string? Project, string? Sprint, string? Task, string? Category);

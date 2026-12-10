@@ -131,9 +131,10 @@ public sealed class QaPreviewHostTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan(bool needsFixture)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan(bool needsFixture, bool missingCors)
     {
         using var f = new Fixture();
         var root = f.Store.ProjectPath("proj1");
@@ -142,9 +143,14 @@ public sealed class QaPreviewHostTests
             "import http from 'node:http'; http.createServer((q,s)=>s.end(process.env.VITE_DEMO_CSV_URL || 'candidate')).listen(Number(process.argv[2]),'127.0.0.1');");
         using var a = new TcpListener(IPAddress.Loopback, 0); a.Start(); var appPort = ((IPEndPoint)a.LocalEndpoint).Port; a.Stop();
         using var b = new TcpListener(IPAddress.Loopback, 0); b.Start(); var publicPort = ((IPEndPoint)b.LocalEndpoint).Port; b.Stop();
+        using var c = new TcpListener(IPAddress.Loopback, 0); c.Start(); var fixturePort = ((IPEndPoint)c.LocalEndpoint).Port; c.Stop();
+        var previewOrigin = $"http://127.0.0.1:{publicPort}";
+        var fixtureOrigin = $"http://127.0.0.1:{fixturePort}";
         using var router = new HttpListener();
-        router.Prefixes.Add($"http://127.0.0.1:{publicPort}/"); router.Start();
-        var fixtureUrl = $"http://127.0.0.1:{publicPort}/app/proj1/dev/_factory-qa/leads.csv";
+        router.Prefixes.Add(previewOrigin + "/");
+        router.Prefixes.Add(fixtureOrigin + "/");
+        router.Start();
+        var fixtureUrl = fixtureOrigin + "/app/proj1/dev/_factory-qa/leads.csv";
         var runtime = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
         var sessions = new List<string>();
         var reply = Task.Run(async () =>
@@ -159,6 +165,9 @@ public sealed class QaPreviewHostTests
                 if (request.Request.Url!.AbsoluteUri == fixtureUrl)
                 {
                     Assert.Equal("demo-csv", doc.RootElement.GetProperty("fixture").GetString());
+                    Assert.Equal(previewOrigin, doc.RootElement.GetProperty("fixtureAllowedOrigin").GetString());
+                    Assert.Equal(previewOrigin, request.Request.Headers["Origin"]);
+                    if (!missingCors) request.Response.Headers.Add("Access-Control-Allow-Origin", previewOrigin);
                     request.Response.ContentType = "text/csv";
                 }
                 request.Response.StatusCode = 200; request.Response.Close();
@@ -188,13 +197,16 @@ public sealed class QaPreviewHostTests
             return f.Agents.Default(request);
         };
         var orchestrator = new FactoryOrchestrator(f.Store,
-            new FactoryOptions { PublicAppOrigin = $"http://127.0.0.1:{publicPort}", MaxQaRetries = 0 }, f.Agents, f.Commands);
+            new FactoryOptions { PublicAppOrigin = previewOrigin, QaFixtureOrigin = fixtureOrigin, MaxQaRetries = 0 }, f.Agents, f.Commands);
         await orchestrator.PlanAsync("proj1");
         var state = await orchestrator.RunAsync("proj1", true);
         var task = Assert.Single(state.Plan!.Tasks);
-        Assert.True(task.Status == WorkStatus.Done, task.Error);
+        if (missingCors)
+            Assert.Contains("via CORS", task.Error);
+        else
+            Assert.True(task.Status == WorkStatus.Done, task.Error);
         await reply.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(needsFixture ? 2 : 1, qaCalls);
+        Assert.Equal(needsFixture && !missingCors ? 2 : 1, qaCalls);
         if (needsFixture)
         {
             Assert.NotEqual(sessions[0], sessions[1]);

@@ -23,4 +23,29 @@ public static class FrontendMount
     public static string PathFor(string project, string environment) => $"/app/{FactoryStore.ValidateId(project)}/{environment}/";
     public static string HealthUrl(LocalService service, string? prefix) => prefix is not null && IsFrontend(service)
         ? new Uri(DeploymentValidator.HealthUri(service.HealthUrl), prefix).ToString() : service.HealthUrl;
+
+    internal static string? ProxyHealthUrl(LocalService service, string? prefix)
+    {
+        if (service.ProxyHealthUrl is not { } address || prefix is null || !IsFrontend(service)) return service.ProxyHealthUrl;
+        var uri = DeploymentValidator.HealthUri(address);
+        return uri.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal) ? address
+            : new UriBuilder(uri) { Path = prefix + uri.AbsolutePath.TrimStart('/') }.Uri.ToString();
+    }
+
+    internal static Dictionary<string, string> BaseEnvironment(string? prefix) => prefix is null ? [] : new()
+    {
+        ["VITE_BASE_PATH"] = prefix,
+        ["CRM_BASE_PATH"] = prefix
+    };
+
+    internal static Dictionary<string, string> StageEnvironment(LocalService service, List<LocalService> services, string? prefix)
+    {
+        if (!IsFrontend(service) || prefix is null) return [];
+        var environment = BaseEnvironment(prefix);
+        var backend = services.FirstOrDefault(candidate => candidate.Name.Equals("backend", StringComparison.OrdinalIgnoreCase)
+            || candidate.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+        if (backend is not null)
+            environment["CRM_API_PROXY_TARGET"] = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
+        return environment;
+    }
 }

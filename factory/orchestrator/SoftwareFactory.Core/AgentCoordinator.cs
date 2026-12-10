@@ -89,8 +89,8 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
             "QA CONFIGURATION CONSULTATION ONLY. Inspect the candidate read-only. Do not execute commands, edit files, delegate, or approve QA. "
             + "Identify the missing or invalid setting and where it is supplied to the dev preview. Distinguish application changes from preview or host configuration. "
             + "Name who should act, the smallest safe change, and the exact check QA must rerun. "
-            + "If the issue is a missing VITE_DEMO_CSV_URL and a synthetic profile CSV satisfies the test, return qaPreviewFixture=\"demo-csv\". "
-            + "The host supplies the URL for that fixture and restarts the isolated dev preview. Omit qaPreviewFixture for other cases. "
+            + "If VITE_DEMO_CSV_URL is missing or unsuitable and a synthetic profile CSV satisfies the test, return qaPreviewFixture=\"demo-csv\". "
+            + "The host supplies the CSV from a separate origin with CORS and restarts the isolated dev preview. Omit qaPreviewFixture for other cases. "
             + "Do not invent endpoints, include secret values, use production data, or waive checks. "
             + "Return status=complete, approved=false, messages=[] and a concrete, nonempty summary in English.\n\nQA report:\n" + message.Body,
             ct, purpose: "consultation", relatedMessageId: message.Id);

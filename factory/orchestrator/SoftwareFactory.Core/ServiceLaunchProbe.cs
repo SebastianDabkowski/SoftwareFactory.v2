@@ -7,7 +7,7 @@ public static class ServiceLaunchProbe
     internal const string ResultPrefix = "SERVICE_PROBE_RESULT ";
     public const int StabilitySeconds = 90;
 
-    public static CommandSpec Create(LocalDeployment plan, string root, TimeSpan? observationWindow = null)
+    public static CommandSpec Create(LocalDeployment plan, string root, TimeSpan? observationWindow = null, string? stageBasePath = null)
     {
         DeploymentValidator.Validate(plan);
         foreach (var service in plan.Services)
@@ -16,7 +16,14 @@ public static class ServiceLaunchProbe
         if (seconds is < 0 or > StabilitySeconds) throw new ArgumentOutOfRangeException(nameof(observationWindow));
         return new("node", ["--input-type=module", "--eval", Script, Json.Serialize(new
         {
-            plan.Services, observationMs = (int)Math.Ceiling(seconds * 1000)
+            services = plan.Services.Select(service => new
+            {
+                service.Name, service.Command, service.StartupTimeoutSeconds, service.BrowserEntryPoint,
+                healthUrl = FrontendMount.HealthUrl(service, stageBasePath),
+                proxyHealthUrl = FrontendMount.ProxyHealthUrl(service, stageBasePath),
+                environment = FrontendMount.StageEnvironment(service, plan.Services, stageBasePath)
+            }),
+            observationMs = (int)Math.Ceiling(seconds * 1000)
         })], TimeoutSeconds: plan.Services.Sum(s => s.StartupTimeoutSeconds) + (int)Math.Ceiling(seconds) + 45,
             RequireCleanExit: true);
     }
@@ -34,7 +41,12 @@ public static class ServiceLaunchProbe
         const marker='FACTORY_DIRECT_SERVICES_PROBE';
         const {services,observationMs}=JSON.parse(process.argv[1]);
         const children=[];
-        const targets=services.flatMap(s=>[s.healthUrl,...(observationMs && s.proxyHealthUrl?[s.proxyHealthUrl]:[])]);
+        const checks=services.map(service=>[
+          {url:service.healthUrl,type:service.browserEntryPoint?'html':null},
+          ...((observationMs||service.browserEntryPoint)&&service.proxyHealthUrl
+            ?[{url:service.proxyHealthUrl,type:service.browserEntryPoint?'api':null}]:[])
+        ]);
+        const targets=checks.flat();
         const samples=[];
         let readyAt=null,elapsedMs=0,failure=null;
         const cleanupErrors=[];
@@ -49,12 +61,17 @@ public static class ServiceLaunchProbe
             socket.once('timeout',()=>{socket.destroy();reject(Error(`Port check timed out: ${url}`));});
           });
         }
-        function probe(url){
+        function probe(target){
+          const url=new URL(target.url);
           return new Promise((resolve,reject)=>{
             // No environment proxy and no redirect following, matching LocalApplicationHost.
             const req=(url.protocol==='https:'?https:http).get(url,{agent:false},res=>{
               clearTimeout(timer);
-              const result={ok:res.statusCode>=200&&res.statusCode<300,code:res.statusCode,status:`HTTP ${res.statusCode}`};
+              const contentType=(res.headers['content-type']||'').split(';',1)[0].trim().toLowerCase();
+              const html=contentType==='text/html'||contentType==='application/xhtml+xml';
+              const typeOk=target.type==='html'?html:target.type==='api'?!html:true;
+              const status=`HTTP ${res.statusCode}`+(typeOk?'':` returned ${contentType||'no content type'}; expected ${target.type==='html'?'HTML':'a non-HTML API response'}`);
+              const result={ok:res.statusCode>=200&&res.statusCode<300&&typeOk,code:res.statusCode,status};
               res.destroy();resolve(result);
             });
             const timer=setTimeout(()=>req.destroy(Error('HTTP probe timeout')),1500);
@@ -71,12 +88,12 @@ public static class ServiceLaunchProbe
         async function observe(){
           const start=performance.now();
           do {
-            const responses=await Promise.all(targets.map(url=>probe(new URL(url)).catch(e=>({ok:false,code:null,status:e.message}))));
+            const responses=await Promise.all(targets.map(target=>probe(target).catch(e=>({ok:false,code:null,status:e.message}))));
             elapsedMs=Math.floor(performance.now()-start);
             samples.push([Date.now(),elapsedMs,children.map(alive),responses.map(r=>r.code??null)]);
             assertAlive('during observation');
             const failed=responses.findIndex(r=>!r.ok);
-            if(failed>=0)fail(`${targets[failed]} during observation: ${responses[failed].status}`);
+            if(failed>=0)fail(`${targets[failed].url} during observation: ${responses[failed].status}`);
             if(elapsedMs>=observationMs)break;
             await delay(Math.min(1000,observationMs-elapsedMs));
           } while(true);
@@ -103,7 +120,7 @@ public static class ServiceLaunchProbe
           for(const service of services){
             const cwd=path.resolve(service.command.workingDirectory);
             console.log(JSON.stringify({name:service.name,command:service.command,cwd}));
-            const child=spawn(service.command.fileName,service.command.arguments,{cwd,shell:false,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});
+            const child=spawn(service.command.fileName,service.command.arguments,{cwd,env:{...process.env,...service.environment},shell:false,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});
             const item={service,child,cwd,exit:null,stopRequestedAt:null,stderrBytes:0,stderrTail:Buffer.alloc(0)};children.push(item);
             item.done=new Promise(resolve=>child.once('close',resolve));
             child.once('error',error=>{item.error=error;});
@@ -116,23 +133,22 @@ public static class ServiceLaunchProbe
               process.stderr.write(`[${service.name} stderr] ${x}`);
             });
           }
-          async function waitForHealth(item, address, end){
-            const url=new URL(address);
+          async function waitForHealth(item, target, end){
+            const url=new URL(target.url);
             let last='No HTTP response';
             while(performance.now()<end){
               assertAlive('before readiness');
               try{
-                const result=await probe(url);last=result.status;
+                const result=await probe(target);last=result.status;
                 if(result.ok){console.log(`READY [${item.service.name}]: ${url} (${last})`);return;}
               }catch(e){last=e.message;}
               await delay(100);
             }
             fail(`${item.service.name}: ${last} at ${url}; cwd=${item.cwd}. Check workingDirectory, entry point/root and health route; wrapper success does not verify service declarations.`);
           }
-          for(const item of children){
+          for(const [index,item] of children.entries()){
             const end=performance.now()+item.service.startupTimeoutSeconds*1000;
-            await waitForHealth(item,item.service.healthUrl,end);
-            if(observationMs&&item.service.proxyHealthUrl)await waitForHealth(item,item.service.proxyHealthUrl,end);
+            for(const target of checks[index])await waitForHealth(item,target,end);
           }
           assertAlive('before readiness');
           readyAt=new Date().toISOString();
@@ -156,7 +172,7 @@ public static class ServiceLaunchProbe
             readyAt,observationMs,elapsedMs,failure,cleanupErrors,teardown:'forced (not wrapper Ctrl+C)',
             services:children.map(x=>({name:x.service.name,cwd:x.cwd,pid:x.child.pid??null,stopRequestedAt:x.stopRequestedAt,
               exit:x.exit,stderrBytes:x.stderrBytes,stderrTail:x.stderrTail.toString('utf8')})),
-            targets,sampleColumns:['unixMs','elapsedMs','aliveByService','httpStatusByTarget'],samples
+            targets:targets.map(target=>target.url),sampleColumns:['unixMs','elapsedMs','aliveByService','httpStatusByTarget'],samples
           }));
         }
         """;

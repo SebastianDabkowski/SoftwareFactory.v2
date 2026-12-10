@@ -89,7 +89,7 @@ export type SelfFixStatus = {
   outcome: string | null; project: string | null; sprint: string | null; task: string | null; category: string | null;
 };
 export type SelfFixHistoryEntry = {
-  at: string; project: string; sprint: string; task: string; attempts: number; outcome: string; summary: string; files: string[];
+  at: string; project: string; sprint: string; task: string; attempts: number; outcome: string; summary: string; files: string[]; problem?: string | null;
 };
 export type Overview = { sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[]; agents: Agent[]; jobs: Job[]; selfFix?: SelfFixStatus | null; selfFixHistoryCount?: number };
 

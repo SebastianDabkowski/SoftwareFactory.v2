@@ -18,12 +18,7 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
         var devPorts = (projectState.Deployment.Plan?.Services ?? []).Select(service => DeploymentValidator.HealthUri(service.HealthUrl).Port).ToHashSet();
         if (plan.Services.Any(service => devPorts.Contains(DeploymentValidator.HealthUri(service.HealthUrl).Port)))
             throw new InvalidDataException("Stage service ports must differ from the dev service ports.");
-        foreach (var service in plan.Services)
-        {
-            _ = FactoryStore.SafePath(expected, service.Command.WorkingDirectory);
-            if (service.Command.Arguments.Any(Path.IsPathFullyQualified))
-                throw new InvalidDataException("Stage service arguments must not refer to absolute filesystem paths.");
-        }
+        DeploymentValidator.ValidateStageWorkingDirectories(plan, expected);
         var data = EnvironmentDataDirectories.GetOrCreate(store, project, FactoryEnvironment.Stage);
         var publicBasePath = FrontendMount.SupportsBasePath(expected, plan.Services) ? FrontendMount.PathFor(project, "stage") : null;
         var saved = new StageRuntimeState(project, new ApplicationRuntime
@@ -42,8 +37,8 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
         {
             foreach (var command in plan.StagePreparation)
             {
-                var environment = new Dictionary<string, string> { [ApplicationDataDirectory.EnvironmentKey] = data };
-                if (publicBasePath is not null) { environment["VITE_BASE_PATH"] = publicBasePath; environment["CRM_BASE_PATH"] = publicBasePath; }
+                var environment = FrontendMount.BaseEnvironment(publicBasePath);
+                environment[ApplicationDataDirectory.EnvironmentKey] = data;
                 var result = await (commands ?? new ProcessCommandRunner()).RunAsync(command, expected, ct, environment);
                 if (result.ExitCode != 0) throw new IOException($"Stage preparation failed ({command.FileName}, exit {result.ExitCode}). {result.Output}");
             }
@@ -64,12 +59,8 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
                 var directory = FactoryStore.SafePath(expected, service.Command.WorkingDirectory);
                 var info = VerificationProcessScope.StartInfo(ProcessTools.FindExecutable(service.Command.FileName), service.Command.Arguments, directory);
                 info.Environment[ApplicationDataDirectory.EnvironmentKey] = data;
-                if (publicBasePath is not null && FrontendMount.IsFrontend(service))
-                {
-                    info.Environment["VITE_BASE_PATH"] = publicBasePath; info.Environment["CRM_BASE_PATH"] = publicBasePath;
-                    var backend = plan.Services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
-                    if (backend is not null) info.Environment["CRM_API_PROXY_TARGET"] = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
-                }
+                foreach (var (key, value) in FrontendMount.StageEnvironment(service, plan.Services, publicBasePath))
+                    info.Environment[key] = value;
                 if (credentials is not null && plan.ProbeBootstrap is { } bootstrap)
                 {
                     info.Environment[bootstrap.LoginEnvironment] = credentials.Login;

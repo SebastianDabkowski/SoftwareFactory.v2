@@ -56,15 +56,29 @@ def main():
         raise ValueError("The verified commit is not checked out")
     state = json.loads((root / "projects" / project / ".factory/state.json").read_text(encoding="utf-8"))
     sprints = state.get("sprints") or []
-    if state.get("status") != "blocked" or state.get("activeSprintId") or not sprints or sprints[-1]["id"] != sprint or sprints[-1]["status"] != "blocked":
+    if (state.get("status") != "blocked" or state.get("activeSprintId") or state.get("autoResumePending")
+            or not sprints or sprints[-1]["id"] != sprint or sprints[-1].get("automaticDeploymentRecovery")):
         print("superseded", flush=True)
         return
-    failed = [t for t in (state.get("plan") or {}).get("tasks", [])
-              if t.get("status") == "failed" and t["id"] in (sprints[-1].get("taskIds") or [])]
-    matches = (attempts == 0 and not failed) if task == "sprint" else any(
-        t["id"] == task and t.get("attempts", 0) == attempts for t in failed)
+    latest = sprints[-1]
+    tasks = (state.get("plan") or {}).get("tasks", [])
+    if task == "deployment" and latest["status"] == "needsRework":
+        deployment = state.get("deployment") or {}
+        matches = ((state.get("error") or "").startswith("Automatic sprint limit reached (")
+                   and deployment.get("status") == "failed" and deployment.get("failureKind") == "quality"
+                   and deployment.get("attempts") == attempts and attempts > 0
+                   and tasks and all(t.get("status") == "done" for t in tasks)
+                   and not any(bug.get("taskId") != "deployment" and bug.get("status") != "resolved"
+                               for bug in (state.get("bugs") or [])))
+    elif latest["status"] == "blocked" and task != "deployment":
+        failed = [t for t in tasks if t.get("status") == "failed" and t["id"] in (latest.get("taskIds") or [])]
+        matches = (attempts == 0 and not failed) if task == "sprint" else any(
+            t["id"] == task and t.get("attempts", 0) == attempts for t in failed)
+    else:
+        matches = False
     if not matches:
-        raise ValueError("The selected task no longer matches the blocked attempt")
+        print("superseded", flush=True)
+        return
     if not request.exists() and not receipt.exists():
         rows = git("diff", "--name-status", "-z", "--no-renames", base, commit).split(b"\0")[:-1]
         if not rows or len(rows) % 2 or len(rows) > 12:

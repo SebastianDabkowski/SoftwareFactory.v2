@@ -34,7 +34,7 @@ public sealed class ManagedPostgresTests
                         var secret = environment!["POSTGRES_PASSWORD"];
                         Assert.DoesNotContain(command.Arguments, argument => argument.Contains(secret));
                         secrets.Add(secret);
-                        var id = new string(ids.Count == 0 ? 'a' : 'b', 64);
+                        var id = new string((char)('a' + ids.Count), 64);
                         ids.Add(id);
                         return new(0, id + "\r\n");
                     case "port": return new(0, "127.0.0.1:32768\n");
@@ -59,7 +59,7 @@ public sealed class ManagedPostgresTests
         var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxSprints = 1 }, f.Agents, f.Commands);
         var state = await factory.StartAsync("proj1", true);
         Assert.Equal(failProbe ? ProjectStatus.Blocked : ProjectStatus.Completed, state.Status);
-        Assert.Equal(failProbe ? 1 : 2, probes);
+        Assert.Equal(failProbe ? 1 : 4, probes);
         Assert.Equal(ids, removed);
         Assert.Equal(dataPaths.Count, dataPaths.Distinct().Count());
         Assert.All(dataPaths, path => Assert.False(Directory.Exists(path)));

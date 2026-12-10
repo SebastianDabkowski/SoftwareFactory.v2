@@ -401,6 +401,8 @@ dialog footer { display: flex; justify-content: end; gap: 8px; margin-top: 14px;
 
 .self-fix-history { display: grid; gap: 12px; list-style: none; margin: 0; padding: 0; }
 .self-fix-entry { min-width: 0; padding: 16px 18px; overflow-wrap: anywhere; }
+.self-fix-entry-intervention { border-color: #e7a5a9; border-inline-start: 4px solid #b4232e; background: #fff8f8; }
+.badge.self-fix-badge.red { background: #ffe4e6; color: #861d29; }
 .self-fix-entry-header, .self-fix-entry-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .self-fix-entry-header { justify-content: space-between; margin-bottom: 12px; }
 .self-fix-entry-header h2 a { color: var(--ink); text-underline-offset: 3px; text-decoration-color: var(--line); }
@@ -409,6 +411,9 @@ dialog footer { display: flex; justify-content: end; gap: 8px; margin-top: 14px;
 .self-fix-entry-context { margin: 3px 0 0; }
 .self-fix-entry-actions time { font-variant-numeric: tabular-nums; }
 .self-fix-entry-summary { margin: 8px 0 0; line-height: 1.55; white-space: pre-wrap; }
+.self-fix-entry-problem { margin-top: 12px; padding: 10px 12px; background: #ffedef; color: #781824; border-radius: 8px; }
+.self-fix-entry-problem h3 { font-size: 13px; }
+.self-fix-entry-problem p { margin: 4px 0 0; white-space: pre-wrap; }
 .self-fix-entry-files { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
 .self-fix-entry-files h3 { font-size: 13px; }
 .self-fix-entry-files ul { margin: 5px 0 0; padding-inline-start: 18px; }

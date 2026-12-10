@@ -2,7 +2,8 @@ namespace SoftwareFactory.Core;
 
 public sealed partial class FactoryOrchestrator
 {
-    private async Task<ProjectState> RunSprintsAsync(string project, bool retryInterrupted, EventJournal journal, CancellationToken ct)
+    private async Task<ProjectState> RunSprintsAsync(string project, bool retryInterrupted, EventJournal journal,
+        CancellationToken ct, bool automaticDeploymentRecovery)
     {
         var state = store.Load(project);
         if (state.Plan!.Tasks.Any(t => t.Status == WorkStatus.Running) || state.Sprints.Any(s => s.Status == SprintStatus.Running))
@@ -26,7 +27,8 @@ public sealed partial class FactoryOrchestrator
                 : HasQaDockerResumeCheckpoint(project, t))
             .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
         var authorizedDeploymentRetry = retryInterrupted && state.Deployment.Status == WorkStatus.Failed;
-        for (var cycle = 0; cycle < options.MaxSprints; cycle++)
+        var maxSprints = automaticDeploymentRecovery ? 1 : options.MaxSprints;
+        for (var cycle = 0; cycle < maxSprints; cycle++)
         {
             ct.ThrowIfCancellationRequested();
             state = store.Load(project);
@@ -71,7 +73,13 @@ public sealed partial class FactoryOrchestrator
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyInterrupted = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.FailureKind == FailureKind.Interrupted
                     && t.DependsOn.All(done.Contains)).Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
-            var (proposal, feedbackId) = readyQa.Count > 0
+            var (proposal, feedbackId) = automaticDeploymentRecovery
+                ? (new SprintProposal
+                {
+                    Goal = "Zweryfikuj poprawkę wdrożenia i powtórz bramki wydania.",
+                    DemoSteps = ["Sprawdź gotowość usług z planu i uruchomienie zaakceptowanej aplikacji."]
+                }, null)
+                : readyQa.Count > 0
                 ? (new SprintProposal
                 {
                     TaskIds = readyQa,
@@ -95,6 +103,7 @@ public sealed partial class FactoryOrchestrator
                 return state;
             }
             var sprint = SprintPlanner.Begin(state, selected);
+            sprint.AutomaticDeploymentRecovery = automaticDeploymentRecovery;
             sprint.Goal = proposal.Goal;
             sprint.DemoSteps = proposal.DemoSteps;
             sprint.FeedbackIds = state.Feedback.Receipts.Where(r => r.Decisions.Any(d => d.Outcome == FeedbackOutcome.Accepted
@@ -125,7 +134,7 @@ public sealed partial class FactoryOrchestrator
                     store.Save(state);
                     await journal.AppendAsync("sprint.completed", "sprint", "orchestrator", sprint);
                     journal.SprintId = null;
-                    if (new FeedbackInbox(store).HasUnread(state)) continue; // notes appended while agents worked enter the next sprint immediately
+                    if (!automaticDeploymentRecovery && new FeedbackInbox(store).HasUnread(state)) continue; // notes appended while agents worked enter the next sprint immediately
                     try
                     {
                         var reportPath = CompletionReport.Write(store, state);
@@ -226,9 +235,11 @@ public sealed partial class FactoryOrchestrator
         }
         state = store.Load(project);
         state.Status = ProjectStatus.Blocked;
-        state.Error = $"Automatic sprint limit reached ({options.MaxSprints} per start). Remaining work is preserved. Inspect sprints/bugs, then start again to authorize another bounded run.";
+        state.Error = automaticDeploymentRecovery
+            ? "Self Fix used its single deployment recovery sprint. Review the deployment failure before authorizing another run."
+            : $"{DeploymentSelfFix.SprintLimitPrefix}{maxSprints} per start). Remaining work is preserved. Inspect sprints/bugs, then start again to authorize another bounded run.";
         store.Save(state);
-        await journal.AppendAsync("sprint.limit_reached", "sprint", "orchestrator", new { options.MaxSprints, options.MaxTasksPerSprint });
+        await journal.AppendAsync("sprint.limit_reached", "sprint", "orchestrator", new { maxSprints, options.MaxTasksPerSprint });
         return state;
     }
 }

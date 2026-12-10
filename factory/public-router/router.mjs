@@ -4,10 +4,12 @@ import path from 'node:path';
 
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const sessionPattern = /^[a-f0-9]{32}$/;
+const fixturePath = /^\/app\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/dev\/_factory-qa\/leads\.csv$/;
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 
-export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
+export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtureOrigin }) {
   root = path.resolve(root);
+  const fixtureHost = URL.canParse(fixtureOrigin) ? new URL(fixtureOrigin).host.toLowerCase() : null;
   async function route(name, environment = 'production') {
     if (!idPattern.test(name)) return null;
     let state;
@@ -44,11 +46,28 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
     const backend = upstream(find(['backend', 'api']));
     return frontend ? { frontend, backend, qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
       fixture: targetEnvironment === 'qa' ? snapshot?.fixture : null,
+      fixtureAllowedOrigin: targetEnvironment === 'qa' ? snapshot?.fixtureAllowedOrigin : null,
       preserveBasePath: (targetEnvironment === 'qa' && snapshot?.preserveBasePath === true) || (targetEnvironment === environment && runtime.publicBasePath === `/app/${name}/${environment}/`) } : null;
   }
   const server = http.createServer(async (req, res) => {
     try {
       const requestUrl = new URL(req.url, 'http://localhost');
+      const fixture = fixturePath.exec(requestUrl.pathname);
+      if (fixtureHost && req.headers.host?.toLowerCase() === fixtureHost) {
+        if (!fixture) { res.writeHead(404).end(); return; }
+        const target = await route(fixture[1], 'dev');
+        if (target?.fixture !== 'demo-csv' || !sessionPattern.test(target.qaSession || '')) { res.writeHead(404).end(); return; }
+        if (!req.headers.origin || req.headers.origin !== target.fixtureAllowedOrigin) { res.writeHead(403).end(); return; }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }).end(); return; }
+        res.writeHead(200, {
+          'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff', 'x-factory-qa-session': target.qaSession,
+          'access-control-allow-origin': target.fixtureAllowedOrigin, vary: 'Origin',
+        });
+        res.end(req.method === 'HEAD' ? undefined : 'profileUrl\nhttps://www.linkedin.com/in/factory-qa-demo-001\n');
+        return;
+      }
+      if (fixture) { res.writeHead(404).end(); return; }
       if (requestUrl.pathname === '/app/apps.json') {
         const projects = await readdir(path.join(root, 'projects')).catch(() => []);
         const entries = (await Promise.all(projects.filter(name => idPattern.test(name)).map(async name =>
@@ -73,16 +92,6 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
       const rest = segment ? segment[2] : rawRest;
       const target = await route(name, environment);
       if (!target) { res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('Aplikacja nie jest uruchomiona.'); return; }
-      if (environment === 'dev' && rest === '/_factory-qa/leads.csv') {
-        if (target.fixture !== 'demo-csv' || !sessionPattern.test(target.qaSession || '')) { res.writeHead(404).end(); return; }
-        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }).end(); return; }
-        res.writeHead(200, {
-          'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store',
-          'x-content-type-options': 'nosniff', 'x-factory-qa-session': target.qaSession,
-        });
-        res.end(req.method === 'HEAD' ? undefined : 'profileUrl\nhttps://www.linkedin.com/in/factory-qa-demo-001\n');
-        return;
-      }
       const upstream = (rest === '/api' || rest.startsWith('/api/')) ? target.backend : target.frontend;
       if (!upstream) { res.writeHead(404).end('Service unavailable'); return; }
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
@@ -105,6 +114,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap }) {
     const reject = (status, text) => { if (!socket.destroyed) socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); };
     socket.on('error', () => socket.destroy());
     try {
+      if (fixtureHost && req.headers.host?.toLowerCase() === fixtureHost) { reject(404, 'Not Found'); return; }
       const url = new URL(req.url, 'http://localhost');
       const match = /^\/app\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/dev(\/.*)$/.exec(url.pathname);
       if (!match || req.headers.upgrade?.toLowerCase() !== 'websocket') { reject(404, 'Not Found'); return; }
@@ -169,5 +179,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url
   const root = process.env.FACTORY_ROOT;
   const port = Number(process.env.FACTORY_PUBLIC_ROUTER_PORT || 5098);
   if (!root || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid public router configuration');
-  createRouter({ root, legacyMap: process.env.FACTORY_PUBLIC_LEGACY_MAP }).listen(port, '127.0.0.1', () => console.log(`Public router listening on 127.0.0.1:${port}`));
+  createRouter({ root, legacyMap: process.env.FACTORY_PUBLIC_LEGACY_MAP, fixtureOrigin: process.env.FACTORY_QA_FIXTURE_ORIGIN })
+    .listen(port, '127.0.0.1', () => console.log(`Public router listening on 127.0.0.1:${port}`));
 }

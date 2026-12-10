@@ -58,11 +58,11 @@ public sealed class QaPreviewHost : IAsyncDisposable
     }
 
     public static async Task<QaPreviewHost> StartAsync(FactoryStore store, string project, string workspace,
-        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, string? fixture = null)
+        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, Uri? demoCsvUrl = null)
     {
         DeploymentValidator.ValidatePreview(plan);
-        if (fixture is not null && (fixture != DemoCsvFixture || publicAddress is null))
-            throw new InvalidDataException("A supported QA preview fixture requires a dev preview URL.");
+        if (demoCsvUrl is not null && publicAddress is null)
+            throw new InvalidDataException("A QA CSV fixture requires a dev preview URL.");
         var lockPath = FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-preview.lock");
         Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
         FileStream? lease = null;
@@ -73,12 +73,12 @@ public sealed class QaPreviewHost : IAsyncDisposable
             catch (IOException) { await Task.Delay(250, ct); }
         }
         var host = new QaPreviewHost(store, project, lease);
-        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, fixture); return host; }
+        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, demoCsvUrl); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
 
     private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress,
-        string? fixture)
+        Uri? demoCsvUrl)
     {
         var services = AllocatePreviewPorts(plan.Services);
         foreach (var service in services)
@@ -129,8 +129,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
                 info.Environment["CRM_API_PROXY_TARGET"] = target;
                 info.Environment["VITE_API_PROXY_TARGET"] = target;
             }
-            if (fixture == DemoCsvFixture && FrontendMount.IsFrontend(service))
-                info.Environment["VITE_DEMO_CSV_URL"] = new Uri(publicAddress!, DemoCsvPath).AbsoluteUri;
+            if (demoCsvUrl is not null && FrontendMount.IsFrontend(service))
+                info.Environment["VITE_DEMO_CSV_URL"] = demoCsvUrl.AbsoluteUri;
             var scope = new VerificationProcessScope();
             var process = new Process { StartInfo = info };
             try { if (!process.Start()) throw new IOException($"Cannot start QA service {service.Name}."); scope.Attach(process); }
@@ -173,7 +173,12 @@ public sealed class QaPreviewHost : IAsyncDisposable
         var runtime = new ApplicationRuntime { SessionId = session, SupervisorProcessId = Environment.ProcessId,
             SupervisorStartedAt = processInfo.StartTime.ToUniversalTime(), Status = RuntimeStatus.Running,
             Urls = services.Select(s => s.HealthUrl).ToList(), ProcessIds = children.Select(c => c.Process.Id).ToList() };
-        FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new { Project = project, Runtime = runtime, Services = services, PreserveBasePath = true, Fixture = fixture }));
+        FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new
+        {
+            Project = project, Runtime = runtime, Services = services, PreserveBasePath = true,
+            Fixture = demoCsvUrl is null ? null : DemoCsvFixture,
+            FixtureAllowedOrigin = demoCsvUrl is null ? null : publicAddress!.GetLeftPart(UriPartial.Authority)
+        }));
         published = true;
     }
 

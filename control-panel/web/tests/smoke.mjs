@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile, appendFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile, appendFile } from 'node:fs/promises';
 import { get, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -339,7 +339,45 @@ test('Self Fix feedback is saved once before resuming the blocked task', async (
   assert.equal(await send('self-fix-feedback-later', { ...request, sprint: 'sprint-0002', attempts: 7 }), 'already-forwarded');
 });
 
-test('Self Fix overview counts history and the authenticated history endpoint returns all saved entries', async () => {
+test('Self Fix queues only the verified exhausted deployment attempt', async () => {
+  const project = 'self-fix-deployment';
+  const fixture = await seedScopeProject(project);
+  const state = fixture.state;
+  state.error = 'Automatic sprint limit reached (5 per start).';
+  state.bugs = [];
+  state.plan.tasks.forEach(task => { task.status = 'done'; });
+  state.sprints[0].status = 'needsRework';
+  state.deployment = { status: 'failed', attempts: 4, failureKind: 'quality' };
+  await writeFile(fixture.statePath, JSON.stringify(state));
+  const cache = join(root, 'self-fix-test');
+  const requests = join(cache, 'resume');
+  const revision = 'a'.repeat(64);
+  const release = join(cache, 'releases', revision);
+  await mkdir(requests, { recursive: true });
+  await mkdir(release, { recursive: true });
+  await cp(dirname(cliDll), release, { recursive: true });
+  const request = { project, sprint: state.sprints[0].id, task: 'deployment', attempts: 4 };
+  async function send(id, data) {
+    const path = join(requests, id);
+    await writeFile(path + '.json', JSON.stringify(data));
+    return until(() => readFile(path + '.done', 'utf8'), Boolean);
+  }
+  try {
+    assert.equal(await send('deployment-unverified', request), 'rejected');
+    assert.equal(await send('deployment-stale', { ...request, revision, attempts: 3 }), 'superseded');
+    state.sprints[0].automaticDeploymentRecovery = true;
+    await writeFile(fixture.statePath, JSON.stringify(state));
+    assert.equal(await send('deployment-spent', { ...request, revision }), 'superseded');
+    state.sprints[0].automaticDeploymentRecovery = false;
+    await writeFile(fixture.statePath, JSON.stringify(state));
+    assert.equal(await send('deployment-verified', { ...request, revision }), 'queued');
+    await until(overview, data => data.jobs.some(job => job.project === project && job.action === 'retry'));
+  } finally {
+    await rm(join(cache, 'active-revision'), { force: true });
+  }
+});
+
+test('Self Fix history exposes intervention details and counts old and new entries', async () => {
   const directory = join(root, 'self-fix-test');
   await mkdir(directory, { recursive: true });
   const entries = Array.from({ length: 10 }, (_, index) => ({
@@ -347,6 +385,8 @@ test('Self Fix overview counts history and the authenticated history endpoint re
     project: 'sample-app', sprint: 'sprint-0002', task: 'task-001', attempts: index + 1,
     outcome: 'verified', summary: `Naprawa ${index + 1}`, files: ['factory/agents/deployer.md'],
   }));
+  entries[0] = { ...entries[0], outcome: 'noChange', files: [], problem: 'Podgląd QA odrzucił adres testowego CSV.' };
+  entries[1] = { ...entries[1], outcome: 'failed' };
   const file = join(directory, 'history.json');
   await writeFile(file, JSON.stringify(entries));
   try {
@@ -359,7 +399,32 @@ test('Self Fix overview counts history and the authenticated history endpoint re
     const history = await response.json();
     assert.equal(history.length, entries.length);
     assert.equal(history[0].summary, entries[0].summary);
+    assert.equal(history[0].problem, entries[0].problem);
+    assert.equal(history[1].problem ?? null, null);
     assert.deepEqual(history.at(-1).files, entries.at(-1).files);
+    if (process.env.PANEL_TEST_BROWSER === '1') {
+      const { chromium } = await import('playwright');
+      const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
+      try {
+        const page = await browser.newPage({ viewport: { width: 360, height: 900 } });
+        await page.addInitScript(() => {
+          Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: async text => { window.copiedSelfFixLog = text; } },
+          });
+        });
+        await gotoAsAdmin(page, api + '/#/self-fix/history');
+        const intervention = page.locator('.self-fix-entry-intervention').first();
+        await intervention.getByText('Wymaga interwencji', { exact: true }).waitFor();
+        await intervention.getByText(entries[0].problem, { exact: true }).waitFor();
+        assert.equal(await page.locator('.self-fix-entry-intervention').count(), 2);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        await intervention.getByRole('button', { name: 'Kopiuj log' }).click();
+        const copied = await page.evaluate(() => window.copiedSelfFixLog);
+        assert.ok(copied.includes(entries[0].problem));
+        assert.ok(copied.includes(history[0].at));
+        assert.ok(copied.includes('Wymaga interwencji'));
+      } finally { await browser.close(); }
+    }
   } finally { await rm(file, { force: true }); }
 });
 

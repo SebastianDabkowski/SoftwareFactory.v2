@@ -26,7 +26,7 @@ internal static class FactoryCli
                 "create" => ["root", "project", "goal", "goal-file"],
                 "plan" => ["root", "project", "file"],
                 "run" => ["root", "project", "allow-exec", "retry-failed", "parallel"],
-                "start" => ["root", "project", "allow-exec", "retry-failed", "parallel", "max-sprints", "tasks-per-sprint", "foreground", "no-log-agent", "log-reviews"],
+                "start" => ["root", "project", "allow-exec", "retry-failed", "self-fix-deployment", "parallel", "max-sprints", "tasks-per-sprint", "foreground", "no-log-agent", "log-reviews"],
                 "launch" => ["root", "project", "allow-exec", "foreground", "no-log-agent", "log-reviews"],
                 "runtime-host" => ["root", "project", "session", "watch-logs", "allow-exec", "log-reviews"],
                 "stage-prepare" => ["root", "project"],
@@ -109,11 +109,20 @@ internal static class FactoryCli
                     break;
                 case "start":
                     var startProject = ResolveProject(flags, store);
+                    DeploymentSelfFix? deploymentSelfFix = null;
+                    if (flags.TryGetValue("self-fix-deployment", out var recovery))
+                    {
+                        if (recovery?.Split('/') is not [var failedSprint, var failedAttempt]
+                            || !int.TryParse(failedAttempt, out var attempt) || attempt < 1
+                            || !flags.ContainsKey("retry-failed"))
+                            throw new ArgumentException("Deployment recovery requires --self-fix-deployment <sprint>/<attempt> and --retry-failed.");
+                        deploymentSelfFix = new(FactoryStore.ValidateId(failedSprint), attempt);
+                    }
                     _ = store.ReadGoal(startProject); // fail before any consent prompt or model call for an empty template
                     EnsureRoleFiles(store);
                     Console.WriteLine($"LogAnalyst: do {options.MaxLogAnalysesPerRun} analiz podejrzanych logow na sesje aplikacji; normalne info/SQL/HTTP 200 bez wywolan modelu. --no-log-agent wylacza analizy.");
                     Console.WriteLine("Podejrzane fragmenty logow trafia do modelu i publicznej historii; nie zapisuj w nich sekretow.");
-                    Console.WriteLine($"Automatyczny przebieg: do {options.MaxSprints} sprintow, do {options.MaxTasksPerSprint} zadan/sprint, do {options.MaxAttempts} prob/zadanie/sprint. QA/Reviewer i regresja tworza bugi; poprawki przechodza do kolejnych sprintow.");
+                    Console.WriteLine($"Automatyczny przebieg: do {(deploymentSelfFix is null ? options.MaxSprints : 1)} sprintow, do {options.MaxTasksPerSprint} zadan/sprint, do {options.MaxAttempts} prob/zadanie/sprint. QA/Reviewer i regresja tworza bugi; poprawki przechodza do kolejnych sprintow.");
                     var consent = flags.ContainsKey("allow-exec") || options.AllowUnattendedStart;
                     if (options.MaxQaRetries > 0)
                         Console.WriteLine($"QA: do {options.MaxQaRetries} dodatkowych prob po blokadzie srodowiska, bez ponawiania implementacji.");
@@ -129,7 +138,7 @@ internal static class FactoryCli
                         consent = answer is "tak" or "t" or "yes" or "y";
                         if (!consent) throw new InvalidOperationException("Start cancelled: no execution consent.");
                     }
-                    var started = await CreateOrchestrator().StartAsync(startProject, consent, flags.ContainsKey("retry-failed"), ct);
+                    var started = await CreateOrchestrator().StartAsync(startProject, consent, flags.ContainsKey("retry-failed"), ct, deploymentSelfFix);
                     PrintStatus(started);
                     if (started.Status != ProjectStatus.Completed) return 2;
                     if (AutomaticLaunchGuard.BlockReason(store, startProject) is { } launchBlock)

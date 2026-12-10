@@ -11,6 +11,32 @@ public sealed class DeploymentHandoffTests
         new FactoryOptions { MaxSprints = sprints }, f.Agents, f.Commands);
 
     [Fact]
+    public async Task DeploymentSelfFixMatchesExactExhaustedAttemptAndRunsOneSprint()
+    {
+        using var f = new Fixture();
+        f.Commands.OnRun = (command, _) => ServiceLaunchProbeTests.IsServiceProbe(command)
+            ? new(1, "todo: HTTP 404 at the UI entry point") : new(0, "pass");
+        var blocked = await Factory(f).StartAsync("proj1", true);
+        var last = blocked.Sprints[^1];
+        var recovery = new DeploymentSelfFix(last.Id, blocked.Deployment.Attempts);
+        Assert.Equal(SprintStatus.NeedsRework, last.Status);
+        Assert.True(recovery.Matches(blocked));
+        Assert.False((recovery with { Attempt = recovery.Attempt + 1 }).Matches(blocked));
+        Assert.DoesNotContain(f.Commands.Calls, c => DeploymentValidator.LaunchHarnessFile == c.Arguments.FirstOrDefault());
+
+        var recovered = await Factory(f, sprints: 5).StartAsync("proj1", true, retryFailed: true, deploymentSelfFix: recovery);
+        var final = recovered.Sprints[^1];
+        Assert.True(final.AutomaticDeploymentRecovery);
+        Assert.Equal(last.Number + 1, final.Number);
+        Assert.Equal(recovery.Attempt + 1, recovered.Deployment.Attempts);
+        Assert.Equal(ProjectStatus.Blocked, recovered.Status);
+        Assert.False(new DeploymentSelfFix(final.Id, recovered.Deployment.Attempts).Matches(recovered));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Factory(f).StartAsync("proj1", true, retryFailed: true, deploymentSelfFix: recovery));
+        Assert.Equal(final.Id, f.Store.Load("proj1").Sprints[^1].Id);
+    }
+
+    [Fact]
     public async Task DirectProbeGetsIsolatedBootstrapWithoutLeakingThePassword()
     {
         using var f = new Fixture();
@@ -34,8 +60,8 @@ public sealed class DeploymentHandoffTests
         };
         var result = await Factory(f).StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Completed, result.Status);
-        Assert.Equal(2, passwords.Count);
-        Assert.NotEqual(passwords[0], passwords[1]);
+        Assert.Equal(4, passwords.Count);
+        Assert.Equal(passwords.Count, passwords.Distinct().Count());
         var journal = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Contains("[REDACTED]", journal);
         Assert.All(passwords, password => Assert.DoesNotContain(password, journal));
@@ -93,7 +119,8 @@ public sealed class DeploymentHandoffTests
                 Assert.Contains("launchEvidence", request.Prompt);
                 Assert.Contains("serviceEvidence", request.Prompt);
                 Assert.Contains("HOST_DIRECT_SERVICE_HTTP_EVIDENCE", request.Prompt);
-                Assert.Single(f.Commands.Calls, ServiceLaunchProbeTests.IsServiceProbe);
+                Assert.Contains("stageServiceEvidence", request.Prompt);
+                Assert.Equal(2, f.Commands.Calls.Count(ServiceLaunchProbeTests.IsServiceProbe));
                 Assert.Single(f.Commands.Calls, c => c.Arguments.Contains(DeploymentValidator.LaunchHarnessFile));
             }
             return Task.FromResult(result);
@@ -103,10 +130,56 @@ public sealed class DeploymentHandoffTests
         var probes = f.Commands.Calls.Where(c => c.Arguments.Contains(DeploymentValidator.LaunchHarnessFile)).ToArray();
         Assert.Equal(2, probes.Length);
         Assert.All(probes, c => Assert.True(c.RequireCleanExit));
-        Assert.Equal(2, f.Commands.Calls.Count(ServiceLaunchProbeTests.IsServiceProbe));
+        Assert.Equal(4, f.Commands.Calls.Count(ServiceLaunchProbeTests.IsServiceProbe));
         var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Contains("deployment.handoff", log);
         Assert.Contains("deployment.launch_verification.finished", log);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StagePreparationUsesACleanSnapshotAndStageFailurePreventsReview(bool changeSource)
+    {
+        using var f = new Fixture();
+        string? stageRoot = null;
+        var stageProbed = false;
+        f.Agents.OnRun = request =>
+        {
+            var result = f.Agents.Default(request);
+            if (request.Role == AgentRole.Deployer)
+                result.Deployment!.StagePreparation = [new("node", ["scripts/prepare-stage.mjs"])];
+            return Task.FromResult(result);
+        };
+        f.Commands.OnRun = (command, root) =>
+        {
+            if (command.Arguments.Contains("scripts/prepare-stage.mjs"))
+            {
+                stageRoot = root;
+                Assert.True(command.RequireCleanExit);
+                Assert.DoesNotContain(f.Store.ProjectPath("proj1"), root);
+                Assert.True(File.Exists(Path.Combine(root, "scripts", "start.sh")));
+                Assert.False(Directory.Exists(Path.Combine(root, "dist")));
+                var target = changeSource ? "scripts/start.sh" : "dist/stage-build";
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(root, target), "stage preparation");
+            }
+            if (ServiceLaunchProbeTests.IsServiceProbe(command) && command.Arguments[^1].Contains(":18100/"))
+            {
+                stageProbed = true;
+                Assert.Equal(stageRoot, root);
+                Assert.True(File.Exists(Path.Combine(root, "dist", "stage-build")));
+                return new(1, "Stage returned HTTP 404");
+            }
+            return new(0, "pass");
+        };
+        var state = await Factory(f).StartAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, state.Status);
+        Assert.Equal(!changeSource, stageProbed);
+        Assert.Contains(changeSource ? "changed accepted source files" : "[stage]", state.Deployment.Error);
+        Assert.NotNull(stageRoot);
+        Assert.False(Directory.Exists(stageRoot));
+        Assert.DoesNotContain(f.Agents.Calls, request => request is { Role: AgentRole.Reviewer, TaskId: "deployment" });
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "scripts", "start.sh")));
     }
 
     [Theory]

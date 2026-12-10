@@ -255,10 +255,12 @@ const selfFixOutcomes: Record<string, string> = {
   noIssues: 'Brak zablokowanych sprintów do analizy', detected: 'Wykryto zablokowany sprint',
   noChange: 'Analiza zakończona bez zmiany kodu', verified: 'Poprawka przeszła weryfikację',
   failed: 'Przebieg zakończył się błędem', awaitingSync: 'Poprawka zweryfikowana, czeka na synchronizację',
+  awaitingRouterApproval: 'Testy routera przeszły. Poprawka czeka na akceptację operatora.',
   resumed: 'Poprawka wdrożona, sprint wznowiony', superseded: 'Sprint zmienił stan przed publikacją',
   handedOff: 'Feedback przekazany Developerowi, wznowienie zlecone',
   alreadyForwarded: 'Zadanie wykorzystało automatyczne wznowienie z feedbackiem',
 };
+const selfFixInterventionOutcomes = new Set(['noChange', 'failed', 'alreadyForwarded', 'awaitingSync', 'awaitingRouterApproval']);
 
 function SelfFixActivity({ status, historyCount }: { status?: SelfFixStatus | null; historyCount?: number }) {
   const [now, setNow] = useState(Date.now);
@@ -310,8 +312,9 @@ function SelfFixHistoryPage({ notify }: {
       `Sprint: ${entry.sprint}`,
       entry.task !== 'sprint' ? `Zadanie: ${entry.task}` : '',
       entry.attempts > 0 ? `Próba: ${entry.attempts}` : '',
-      `Wynik: ${outcome}`,
+      `Wynik: ${selfFixInterventionOutcomes.has(entry.outcome) ? 'Wymaga interwencji · ' : ''}${outcome}`,
       entry.summary,
+      entry.problem ? `Błąd blokujący sprint:\n${entry.problem}` : '',
       entry.files.length ? `Zmienione pliki:\n${entry.files.map(file => `- ${file}`).join('\n')}` : '',
     ].filter(Boolean).join('\n');
     try {
@@ -331,10 +334,11 @@ function SelfFixHistoryPage({ notify }: {
         history.value.length === 0 ? <p className="panel empty">Nie ma jeszcze zapisanych decyzji.</p> :
           <ul className="self-fix-history" role="list">{history.value.map((entry, index) => {
             const outcome = selfFixOutcomes[entry.outcome] ?? entry.outcome;
-            const tone = entry.outcome === 'failed' ? 'amber'
+            const requiresIntervention = selfFixInterventionOutcomes.has(entry.outcome);
+            const tone = requiresIntervention ? 'red'
               : ['resumed', 'verified'].includes(entry.outcome) ? 'green'
               : ['handedOff', 'detected'].includes(entry.outcome) ? 'blue' : 'gray';
-            return <li className="panel self-fix-entry" key={`${entry.at}/${entry.project}/${entry.task}/${index}`}>
+            return <li className={`panel self-fix-entry${requiresIntervention ? ' self-fix-entry-intervention' : ''}`} key={`${entry.at}/${entry.project}/${entry.task}/${index}`}>
               <div className="self-fix-entry-header">
                 <div>
                   <h2><a href={href(entry.project)}>{entry.project}</a></h2>
@@ -348,8 +352,13 @@ function SelfFixHistoryPage({ notify }: {
                   </button>
                 </div>
               </div>
-              <span className={`badge self-fix-badge ${tone}`}><span className="dot" />{outcome}</span>
+              <span className={`badge self-fix-badge ${tone}`}><span className="dot" />{requiresIntervention ? 'Wymaga interwencji' : outcome}</span>
+              {entry.outcome === 'awaitingRouterApproval' && <p className="self-fix-entry-context">{outcome}</p>}
               <p className="self-fix-entry-summary">{entry.summary}</p>
+              {entry.problem && <div className="self-fix-entry-problem">
+                <h3>Błąd blokujący sprint</h3>
+                <p>{entry.problem}</p>
+              </div>}
               {entry.files.length > 0 && <div className="self-fix-entry-files">
                 <h3>Zmienione pliki</h3>
                 <ul>{entry.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>

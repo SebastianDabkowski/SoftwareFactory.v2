@@ -39,22 +39,14 @@ public static class StageReleaseSnapshots
         var fingerprint = SprintReports.SourceFingerprint(source);
         if (fingerprint.Length == 0 || state.ApplicationVersion.Fingerprint != fingerprint)
             throw new InvalidOperationException("Accepted source fingerprint is missing or changed; verify the project before creating a stage snapshot.");
-        var hashes = WorkspaceManager.Hashes(source);
         var id = Guid.NewGuid().ToString("N");
         var container = FactoryStore.SafePath(source, ".factory/stage-releases/" + id);
         var snapshot = FactoryStore.SafePath(container, "source");
         Directory.CreateDirectory(snapshot);
         try
         {
-            foreach (var (relative, _) in hashes)
-            {
-                var target = FactoryStore.SafePath(snapshot, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(FactoryStore.SafePath(source, relative), target);
-            }
-            var copied = WorkspaceManager.Hashes(snapshot);
-            if (copied.Count != hashes.Count || hashes.Any(pair => !copied.TryGetValue(pair.Key, out var hash) || hash != pair.Value)
-                || SprintReports.SourceFingerprint(source) != fingerprint)
+            CopySource(source, snapshot);
+            if (SprintReports.SourceFingerprint(source) != fingerprint)
                 throw new IOException("Accepted sources changed while the stage snapshot was being copied.");
             FactoryStore.AtomicWrite(FactoryStore.SafePath(container, "release.json"), Json.Serialize(new
             {
@@ -68,5 +60,25 @@ public static class StageReleaseSnapshots
             if (Directory.Exists(container)) Directory.Delete(container, recursive: true);
             throw;
         }
+    }
+
+    internal static Dictionary<string, string> CopySource(string source, string snapshot)
+    {
+        var hashes = WorkspaceManager.Hashes(source);
+        foreach (var relative in hashes.Keys)
+        {
+            var target = FactoryStore.SafePath(snapshot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(FactoryStore.SafePath(source, relative), target);
+        }
+        if (!MatchesSource(snapshot, hashes))
+            throw new IOException("Stage sources changed while the snapshot was being copied.");
+        return hashes;
+    }
+
+    internal static bool MatchesSource(string root, Dictionary<string, string> expected)
+    {
+        var current = WorkspaceManager.Hashes(root);
+        return current.Count == expected.Count && expected.All(pair => current.GetValueOrDefault(pair.Key) == pair.Value);
     }
 }

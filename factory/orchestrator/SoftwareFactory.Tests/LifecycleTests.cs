@@ -204,4 +204,32 @@ public sealed class LifecycleTests
         deployment.Services = [deployment.Services[0] with { Command = new("npm", ["run", "dev"]) }];
         Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(deployment));
     }
+
+    [UnixFact]
+    public void UnixVerificationRequiresExactTestScriptArgumentFromProjectRoot()
+    {
+        var deployment = FakeAgents.TestDeployment();
+        var wrapper = new CommandSpec("bash", ["scripts/test.sh"], ".", 600);
+        deployment.Verification = [wrapper];
+        DeploymentValidator.Validate(deployment);
+
+        foreach (var invalid in new[]
+        {
+            wrapper with { Arguments = ["./scripts/test.sh"] },
+            wrapper with { WorkingDirectory = "scripts" }
+        })
+        {
+            deployment.Verification = [invalid];
+            var error = Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(deployment));
+            Assert.Equal("Deployment verification must execute scripts/test.sh from project root.", error.Message);
+        }
+    }
+
+    private sealed class UnixFactAttribute : FactAttribute
+    {
+        public UnixFactAttribute()
+        {
+            if (OperatingSystem.IsWindows()) Skip = "The Bash deployment contract applies only on Unix.";
+        }
+    }
 }

@@ -11,6 +11,11 @@ public sealed class QaPreviewPlanningTests
     public async Task PreviewPlanningUsesSeparateReadOnlyContractAndKeepsValidation(string summary, string error)
     {
         using var f = new Fixture();
+        var frontend = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "src/frontend");
+        FactoryStore.AtomicWrite(Path.Combine(frontend, "package.json"), """{"devDependencies":{"vite":"6.0.0"}}""");
+        FactoryStore.AtomicWrite(Path.Combine(frontend, "package-lock.json"), """{"lockfileVersion":3,"packages":{"":{"devDependencies":{"vite":"6.0.0"}},"node_modules/vite":{"version":"6.0.0"}}}""");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(frontend, "node_modules/vite/bin/vite.js"), "installed entry");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(frontend, "dist/index.html"), "built asset");
         f.Plan.Tasks[0].AcceptanceCriteria.Add("Use /app/proj1/dev/ for browser QA.");
         var options = new FactoryOptions { PublicAppOrigin = "http://127.0.0.1" };
         var factory = new FactoryOrchestrator(f.Store, options, f.Agents, f.Commands);
@@ -28,6 +33,14 @@ public sealed class QaPreviewPlanningTests
         Assert.Contains("messages=[]", request.Instructions);
         Assert.Contains("\"run\", \"--project\"", request.Prompt);
         Assert.Contains("relative argument paths resolve from workingDirectory", request.Prompt);
+        var candidate = FactoryStore.SafePath(request.WorkingDirectory, "src/frontend");
+        Assert.True(File.Exists(Path.Combine(candidate, "package.json")));
+        Assert.True(File.Exists(Path.Combine(candidate, "package-lock.json")));
+        Assert.False(Directory.Exists(Path.Combine(candidate, "node_modules")));
+        Assert.False(Directory.Exists(Path.Combine(candidate, "dist")));
+        Assert.Contains("package-lock.json or npm-shrinkwrap.json", request.Prompt);
+        Assert.Contains("missing node_modules and dist do not block planning", request.Prompt);
+        Assert.Contains("After plan validation the host restores missing Vite dependencies with npm ci --include=dev --ignore-scripts", request.Prompt);
         Assert.DoesNotContain("Test role Deployer", request.Instructions);
         Assert.Single(f.Commands.Calls);
         Assert.Equal(ProjectStatus.Blocked, state.Status);

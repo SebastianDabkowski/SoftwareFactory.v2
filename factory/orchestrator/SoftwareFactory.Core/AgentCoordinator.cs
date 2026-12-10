@@ -105,10 +105,12 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         var result = await InvokeAsync(AgentRole.Deployer, taskId, workspace,
             "For a successful plan, deployment must contain services:[{name,command:{fileName,arguments,workingDirectory,timeoutSeconds},"
             + "healthUrl,startupTimeoutSeconds}]. Use direct foreground processes and distinct free loopback ports. "
-            + "Use the existing built candidate and dependencies; workingDirectory is relative to the workspace and relative argument paths resolve from workingDirectory. "
+            + "Use the candidate workspace; workingDirectory is relative to the workspace and relative argument paths resolve from workingDirectory. "
             + "A service named frontend must serve the application at the host-provided VITE_BASE_PATH, and proxy API requests to the candidate backend. "
             + "The host supplies VITE_API_PROXY_TARGET and CRM_API_PROXY_TARGET with the candidate backend origin. "
             + "For Vite use node with node_modules/vite/bin/vite.js in src/frontend and explicit --host 127.0.0.1 --port, --strictPort and --base /app/" + project + "/dev/. "
+            + "For this standard Vite launch, if src/frontend/package.json declares Vite and a compatible package-lock.json or npm-shrinkwrap.json is present there, missing node_modules and dist do not block planning. "
+            + "After plan validation the host restores missing Vite dependencies with npm ci --include=dev --ignore-scripts --no-audit --no-fund; do not install or build during planning. "
             + "For an ASP.NET Core project use fileName=dotnet with arguments [\"run\", \"--project\", \"<actual .csproj path>\", \"--no-launch-profile\", \"--\", \"--urls\", \"http://127.0.0.1:<port>\"]. "
             + "Match the loopback binding to the healthUrl port and use the real project path relative to workingDirectory. "
             + "Never pass a .csproj as the first dotnet argument; direct execution takes a compiled .dll instead. "

@@ -254,6 +254,73 @@ public sealed class QaPreviewHostTests
         Assert.Throws<InvalidDataException>(() => DeploymentValidator.ValidatePreview(plan));
     }
 
+    [Theory]
+    [InlineData("package-lock.json")]
+    [InlineData("npm-shrinkwrap.json")]
+    public async Task VitePreviewRestoresDependenciesBeforeStarting(string lockfile)
+    {
+        using var f = new Fixture();
+        var workspace = CreateViteCandidate(f);
+        var frontend = FactoryStore.SafePath(workspace, "src/frontend");
+        FactoryStore.AtomicWrite(Path.Combine(frontend, lockfile), """{"lockfileVersion":3}""");
+        var entry = FactoryStore.SafePath(frontend, "node_modules/vite/bin/vite.js");
+        f.Commands.OnRun = (command, root) =>
+        {
+            Assert.Equal(workspace, root);
+            Assert.Equal("npm", command.FileName);
+            Assert.Equal("src/frontend", command.WorkingDirectory);
+            Assert.Equal(new[] { "ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund" }, command.Arguments);
+            Assert.False(File.Exists(entry));
+            FactoryStore.AtomicWrite(entry, """
+                const http = require('node:http');
+                const args = process.argv.slice(2);
+                const base = args[args.indexOf('--base') + 1];
+                const port = Number(args[args.indexOf('--port') + 1]);
+                http.createServer((req, res) => {
+                    res.writeHead(req.url === base && base === process.env.VITE_BASE_PATH ? 200 : 404);
+                    res.end('fake Vite');
+                }).listen(port, '127.0.0.1');
+                """);
+            return new CommandResult(0, "fake npm ci");
+        };
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", workspace, VitePlan(), f.Commands, CancellationToken.None);
+
+        Assert.Single(f.Commands.Calls);
+        Assert.True(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), ".factory/qa-runtime.json")));
+    }
+
+    [Fact]
+    public async Task VitePreviewRequiresLockfileBeforeInstallOrStart()
+    {
+        using var f = new Fixture();
+        var workspace = CreateViteCandidate(f);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", workspace, VitePlan(), f.Commands, CancellationToken.None);
+        });
+
+        Assert.Contains("package.json and an npm lockfile are required", error.Message);
+        Assert.Empty(f.Commands.Calls);
+        Assert.False(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), ".factory/qa-runtime.json")));
+    }
+
+    private static string CreateViteCandidate(Fixture f)
+    {
+        var workspace = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace, "src/frontend/package.json"), """{"devDependencies":{"vite":"6.0.0"}}""");
+        return workspace;
+    }
+
+    private static LocalDeployment VitePlan() => new()
+    {
+        Services =
+        [
+            new("frontend", new("node", ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "5173", "--strictPort", "--base", "/app/proj1/dev/"], "src/frontend"), "http://127.0.0.1:5173/app/proj1/dev/", 10)
+        ]
+    };
+
     [Fact]
     public async Task CrashReportsServiceExitAndRedactedOutput()
     {

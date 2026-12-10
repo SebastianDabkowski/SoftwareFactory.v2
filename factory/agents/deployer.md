@@ -36,8 +36,65 @@ Return direct foreground service commands separately. The HOST, not you, starts 
 
 ## Response contract
 Return ONLY one JSON object:
-{"status":"needsVerification","summary":"Candidate prepared; checks executed by agent and their limitations; host probes requested without claiming they passed","approved":false,"messages":[],"plan":null,"deployment":{"verification":[{"fileName":"pwsh","arguments":["-NoProfile","-File","scripts/test.ps1"],"workingDirectory":".","timeoutSeconds":600}],"launchVerification":[{"fileName":"node","arguments":["scripts/verify-launch.mjs"],"workingDirectory":".","timeoutSeconds":900}],"services":[{"name":"backend","command":{"fileName":"dotnet","arguments":["run","--project","src/backend/Backend.csproj","--no-launch-profile","--","--urls","http://127.0.0.1:5080"],"workingDirectory":".","timeoutSeconds":300},"healthUrl":"http://127.0.0.1:5080/api/tasks","startupTimeoutSeconds":90}]}}
-Adapt actual project paths/commands/services. On Unix verification must include bash scripts/test.sh instead; prepare both OS script sets regardless. Max 5 services, startup timeout 1-300s. Include the REAL test script invocation from project root in verification. Extra verification may parse/check the other OS scripts, but do not claim cross-platform execution unless actually performed.
+```json
+{
+  "status": "needsVerification",
+  "summary": "Candidate prepared; host verification pending.",
+  "approved": false,
+  "messages": [],
+  "plan": null,
+  "deployment": {
+    "verification": [{"fileName":"pwsh","arguments":["-NoProfile","-File","scripts/test.ps1"],"workingDirectory":".","timeoutSeconds":600}],
+    "launchVerification": [{"fileName":"node","arguments":["scripts/verify-launch.mjs"],"workingDirectory":".","timeoutSeconds":900}],
+    "services": [
+      {
+        "name": "backend",
+        "command": {"fileName":"node","arguments":["server.mjs","--host","127.0.0.1","--port","5080"],"workingDirectory":"src/backend","timeoutSeconds":300},
+        "healthUrl": "http://127.0.0.1:5080/api/tasks",
+        "startupTimeoutSeconds": 90
+      },
+      {
+        "name": "frontend",
+        "command": {"fileName":"node","arguments":["server.mjs","--host","127.0.0.1","--port","5173","--api-origin","http://127.0.0.1:5080"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+        "healthUrl": "http://127.0.0.1:5173/",
+        "browserEntryPoint": true,
+        "proxyHealthUrl": "http://127.0.0.1:5173/api/tasks",
+        "startupTimeoutSeconds": 90
+      }
+    ],
+    "stageServices": [
+      {
+        "name": "backend",
+        "command": {"fileName":"node","arguments":["server.mjs","--host","127.0.0.1","--port","6080"],"workingDirectory":"src/backend","timeoutSeconds":300},
+        "healthUrl": "http://127.0.0.1:6080/api/tasks",
+        "startupTimeoutSeconds": 90
+      },
+      {
+        "name": "frontend",
+        "command": {"fileName":"node","arguments":["server.mjs","--host","127.0.0.1","--port","6173","--api-origin","http://127.0.0.1:6080"],"workingDirectory":"src/frontend","timeoutSeconds":300},
+        "healthUrl": "http://127.0.0.1:6173/",
+        "browserEntryPoint": true,
+        "proxyHealthUrl": "http://127.0.0.1:6173/api/tasks",
+        "startupTimeoutSeconds": 90
+      }
+    ],
+    "stagePreparation": []
+  }
+}
+```
+This example assumes existing, dependency-free Node servers that support the shown flags, including `--api-origin` to configure the frontend API proxy. Use only paths, commands and configuration supported by the accepted application. Prepare both OS script sets regardless of the current OS. Each service list has 1–5 entries with startup timeouts of 1–300 seconds.
+
+For an ordinary deployment handoff, `deployment.stageServices` must be a non-empty, independent foreground launch plan for the release source snapshot, in the same format as `deployment.services`. All stage ports must be loopback ports distinct from every development port. If the frontend proxies the API, configure it to target the stage backend and declare `proxyHealthUrl` on the frontend stage origin; keep `healthUrl` browser-usable. Do not depend on running development services or development data.
+
+Always include `deployment.stagePreparation`: use finite install/build commands that run in the snapshot without changing tracked source or touching development data, or `[]` if none are needed. Do not include secrets.
+
+On Unix, use this entry in `deployment.verification` instead of the PowerShell entry above:
+```json
+{"fileName":"bash","arguments":["scripts/test.sh"],"workingDirectory":".","timeoutSeconds":600}
+```
+Pass `scripts/test.sh` as a separate, exact argument (not `./scripts/test.sh`) and set `workingDirectory` to `.` (the project root).
+
+Include the REAL test script invocation from project root in verification. Extra verification may parse/check the other OS scripts, but do not claim cross-platform execution unless actually performed.
 
 If the accepted backend requires PostgreSQL through ASP.NET Core, include `"postgres":{"connectionStringEnv":"ConnectionStrings__YourActualKey","majorVersion":17}` inside `deployment` (versions 15–18, use the actual supported version and configuration key). The host provisions PostgreSQL on an automatically chosen `127.0.0.1` port. Direct-service probes use disposable databases; the supervised runtime reuses a project-specific named Docker volume. Document that stop ends the processes but preserves the volume, and that major-version changes require a backup and explicit migration. No fixed port, credentials in plans, or manually running database is needed for `factory start`. For file-backed storage the host provides absolute `FACTORY_DATA_DIR` to runtime and a different temporary path to direct probes. Wrapper probes must still use their own disposable database/directory. Document independent standalone wrapper prerequisites and never delete the runtime store. On a supported host, a missing external PostgreSQL listener or connection string is not a reason to return `blocked` when this contract applies: hand off with `needsVerification`. A genuine unavailable Docker engine or unsupported source configuration is still an external blocker.
 

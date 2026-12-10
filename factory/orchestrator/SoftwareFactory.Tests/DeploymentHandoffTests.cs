@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using SoftwareFactory.Core;
 using Xunit;
 
@@ -34,6 +36,82 @@ public sealed class DeploymentHandoffTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             Factory(f).StartAsync("proj1", true, retryFailed: true, deploymentSelfFix: recovery));
         Assert.Equal(final.Id, f.Store.Load("proj1").Sprints[^1].Id);
+    }
+
+    [Fact]
+    public void DocumentedHandoffPassesStagePlanValidation()
+    {
+        var instructions = File.ReadAllText(FindDeployerInstructions());
+        var examples = Regex.Matches(instructions, @"(?ms)^```json\r?\n(.*?)\r?\n```\r?$");
+        Assert.True(examples.Count >= 2, "Expected a response example and a Unix verification command.");
+        var example = examples[0].Groups[1].Value;
+        var fields = Json.Parse<JsonElement>(example).GetProperty("deployment");
+        Assert.Equal(JsonValueKind.Array, fields.GetProperty("stagePreparation").ValueKind);
+        var deployment = Assert.IsType<LocalDeployment>(PiAgentRunner.ParseResult(example).Deployment);
+        if (!OperatingSystem.IsWindows())
+            deployment.Verification = [Json.Parse<CommandSpec>(examples[1].Groups[1].Value)];
+
+        DeploymentValidator.Validate(deployment);
+        var stage = DeploymentValidator.StagePlan(deployment);
+        Assert.Empty(stage.StagePreparation);
+        var backend = new Uri(Assert.Single(stage.Services, s => s.Name == "backend").HealthUrl);
+        var frontend = Assert.Single(stage.Services, s => s.Name == "frontend");
+        Assert.True(frontend.BrowserEntryPoint);
+        Assert.True(Assert.Single(deployment.Services, s => s.Name == "frontend").BrowserEntryPoint);
+        Assert.Equal(new Uri(new Uri(frontend.HealthUrl), backend.PathAndQuery).AbsoluteUri, frontend.ProxyHealthUrl);
+        Assert.Contains(backend.GetLeftPart(UriPartial.Authority), frontend.Command.Arguments);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("null")]
+    [InlineData("empty")]
+    [InlineData("dev-port")]
+    public async Task InvalidStageServicesStopDeploymentBeforeVerificationReviewOrIntegration(string variant)
+    {
+        using var f = new Fixture();
+        var commandsAtHandoff = -1;
+        f.Agents.OnRun = request =>
+        {
+            var result = f.Agents.Default(request);
+            if (request.Role != AgentRole.Deployer || request.TaskId != "deployment") return Task.FromResult(result);
+
+            commandsAtHandoff = f.Commands.Calls.Count;
+            result.Status = "needsVerification";
+            var response = JsonSerializer.SerializeToNode(result, Json.Options)!.AsObject();
+            var deployment = response["deployment"]!.AsObject();
+            switch (variant)
+            {
+                case "missing": deployment.Remove("stageServices"); break;
+                case "null": deployment["stageServices"] = null; break;
+                case "empty": deployment["stageServices"] = new JsonArray(); break;
+                case "dev-port": deployment["stageServices"] = deployment["services"]!.DeepClone(); break;
+                default: throw new ArgumentOutOfRangeException(nameof(variant));
+            }
+            return Task.FromResult(PiAgentRunner.ParseResult(response.ToJsonString()));
+        };
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => Factory(f).StartAsync("proj1", true));
+        Assert.Equal(variant == "dev-port"
+            ? "Stage services must use different ports from development services."
+            : "Stage deployment plan is missing; the Deployer must prepare stageServices.", error.Message);
+        Assert.Equal(commandsAtHandoff, f.Commands.Calls.Count);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Reviewer && r.TaskId == "deployment");
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "scripts", "start.ps1")));
+        var state = f.Store.Load("proj1");
+        Assert.Equal(ProjectStatus.Blocked, state.Status);
+        Assert.Equal(WorkStatus.Failed, state.Deployment.Status);
+        Assert.Null(state.Deployment.Plan);
+    }
+
+    private static string FindDeployerInstructions()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var path = Path.Combine(dir.FullName, "factory", "agents", "deployer.md");
+            if (File.Exists(path)) return path;
+        }
+        throw new FileNotFoundException("Cannot find the checked-in factory/agents/deployer.md.");
     }
 
     [Fact]

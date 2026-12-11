@@ -20,7 +20,8 @@ public static class CompletionReport
         var finished = state.Sprints.LastOrDefault(s => s.Status == SprintStatus.Completed)?.FinishedAt;
         var totals = VerificationTotals.Read(FactoryStore.SafePath(store.HistoryPath(state.Name), "events.jsonl"), finished, ct);
         var done = state.Plan!.Tasks.Count;
-        var closed = state.Bugs.Count(b => b.Status == BugStatus.Resolved);
+        var bugs = state.Bugs.Where(bug => bug.MergedIntoBugId is null).ToArray();
+        var closed = bugs.Count(b => b.Status == BugStatus.Resolved);
         var html = new StringBuilder($$"""
             <!doctype html>
             <html lang="pl">
@@ -53,9 +54,9 @@ public static class CompletionReport
             """);
         Metric("Ukończone zadania", done);
         Metric("Sprinty łącznie", state.Sprints.Count);
-        Metric("Błędy łącznie", state.Bugs.Count);
+        Metric("Błędy łącznie", bugs.Length);
         Metric("Odnotowane wykonania testów", totals.HasTestSummary ? (totals.CasesPassed + totals.CasesFailed).ToString() : "brak danych");
-        html.AppendLine($"</div><p>Błędy: {closed} rozwiązanych, {state.Bugs.Count - closed} nierozwiązanych.</p>");
+        html.AppendLine($"</div><p>Błędy: {closed} rozwiązanych, {bugs.Length - closed} nierozwiązanych.</p>");
         if (state.RetiredTasks.Count > 0)
             html.AppendLine($"<p>Zadania wycofane i niewliczone do ukończonych: {state.RetiredTasks.Count}.</p>");
         html.AppendLine("</section>");

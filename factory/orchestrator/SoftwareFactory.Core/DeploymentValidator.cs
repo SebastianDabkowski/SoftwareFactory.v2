@@ -80,14 +80,39 @@ public static class DeploymentValidator
         return plan;
     }
 
-    internal static void ValidateStageWorkingDirectories(LocalDeployment plan, string root)
+    internal static void ValidateStageCommands(LocalDeployment plan, string root)
     {
         foreach (var service in plan.Services)
         {
             _ = FactoryStore.SafePath(root, service.Command.WorkingDirectory);
-            if (service.Command.Arguments.Any(Path.IsPathFullyQualified))
-                throw new InvalidDataException("Stage service arguments must not refer to absolute filesystem paths.");
+            var arguments = service.Command.Arguments;
+            for (var index = 0; index < arguments.Length; index++)
+            {
+                var argument = arguments[index];
+                var separator = argument.StartsWith("--", StringComparison.Ordinal) ? argument.IndexOf('=') : -1;
+                var value = separator < 0 ? argument : argument[(separator + 1)..];
+                var option = separator >= 0 ? argument[..separator] : index == 0 ? "" : arguments[index - 1];
+                if (IsAbsoluteStagePath(value) && !IsDeclaredBrowserPath(service, option, value))
+                    throw new InvalidDataException($"Stage service '{service.Name}' argument {index + 1} must not refer to an absolute filesystem path. Use a path relative to the application or its working directory.");
+            }
         }
+    }
+
+    private static bool IsAbsoluteStagePath(string value) =>
+        value.StartsWith('/') || value.StartsWith('\\')
+        || value is [var drive, ':', '/' or '\\', ..] && char.IsAsciiLetter(drive);
+
+    private static bool IsDeclaredBrowserPath(LocalService service, string option, string value)
+    {
+        if (!service.BrowserEntryPoint || !value.StartsWith('/') || value.StartsWith("//", StringComparison.Ordinal)
+            || value.TrimEnd('/') != HealthUri(service.HealthUrl).AbsolutePath.TrimEnd('/'))
+            return false;
+        if (option.Equals("--path-base", StringComparison.OrdinalIgnoreCase)
+            || option.Equals("--pathbase", StringComparison.OrdinalIgnoreCase)
+            || (option.StartsWith("--", StringComparison.Ordinal) && option.EndsWith("_PATH_BASE", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return option == "--base" && Path.GetFileNameWithoutExtension(service.Command.FileName).Equals("node", StringComparison.OrdinalIgnoreCase)
+            && service.Command.Arguments[0].Replace('\\', '/') is "node_modules/vite/bin/vite.js" or "./node_modules/vite/bin/vite.js";
     }
 
     internal static bool IsTestWrapper(CommandSpec command, bool windows)

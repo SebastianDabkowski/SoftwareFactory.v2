@@ -24,9 +24,9 @@ internal static partial class DeploymentRegressionRecovery
             || testPath.Split('/').Any(part => part is "." or "..")
             || !plan.Tasks.Any(t => t.OwnedPaths.Any(p => testPath == p || testPath.StartsWith(p + "/", StringComparison.Ordinal)))) return null;
 
-        var bug = state.Bugs.SingleOrDefault(b => b.Id.Equals(report.BugId, StringComparison.OrdinalIgnoreCase)
-            && b.TaskId == "deployment" && b.ReportedBy is null && b.Status == BugStatus.Open && b.SourceRepairTaskId is null);
-        if (bug is null || !HasHostEvidence(bug.Description, testPath, plan)) return null;
+        var bug = BugTracker.FindTicket(state, report.BugId);
+        if (bug is not { TaskId: "deployment", Status: BugStatus.Open, SourceRepairTaskId: null }
+            || !BugTracker.Findings(bug).Any(f => f.Author is null && HasHostEvidence(f.Body, testPath, plan))) return null;
 
         try
         {

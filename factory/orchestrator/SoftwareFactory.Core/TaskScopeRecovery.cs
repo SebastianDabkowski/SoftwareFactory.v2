@@ -36,7 +36,8 @@ internal static class TaskScopeRecovery
             || request.Paths.Any(path => !IsEligibleFile(path))
             || request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).Count() != request.Paths.Count)
             return "Use distinct, safe project file paths and a concrete reason.";
-        if (request.BugId is not null && !state.Bugs.Any(b => b.Id == request.BugId && b.TaskId == task.Id && b.Status != BugStatus.Resolved))
+        if (request.BugId is not null && (BugTracker.FindTicket(state, request.BugId) is not { Status: not BugStatus.Resolved } bug
+            || bug.TaskId != task.Id))
             return "If supplied, the bug ID must identify an open bug linked to this task.";
         return null;
     }

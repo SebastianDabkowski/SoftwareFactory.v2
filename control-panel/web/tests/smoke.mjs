@@ -651,6 +651,32 @@ test('bug usage counts only Pi records uniquely attributable to one active bug',
   }
 });
 
+test('merged bug appears as one card with findings and accounted historical usage', async () => {
+  const project = 'merged-bugs';
+  const directory = join(root, 'projects', project, '.factory', 'history');
+  await mkdir(directory, { recursive: true });
+  const comment = { id: 'original-bug-0002', at: new Date().toISOString(),
+    author: null, kind: 'changesRequested', body: 'Stage still returns 404.', attempt: 2 };
+  await writeFile(join(directory, '..', 'state.json'), JSON.stringify({ name: project, status: 'blocked',
+    bugs: [
+      { id: 'bug-0001', taskId: 'deployment', title: 'Deploy', description: 'First failure', reportedBy: null, status: 'open', comments: [comment] },
+      { id: 'bug-0002', taskId: 'deployment', title: 'Duplicate', status: 'resolved', mergedIntoBugId: 'bug-0001' },
+    ] }));
+  const event = (kind, data) => ({ kind, taskId: 'deployment', data });
+  const usage = totalTokens => event('token.usage', { accountingVersion: 1, source: 'assistant', totalTokens });
+  const rows = [event('bug.inprogress', { id: 'bug-0002' }), usage(100),
+    event('bug.merged', { id: 'bug-0002', mergedIntoBugId: 'bug-0001' }), usage(200)];
+  await writeFile(join(directory, 'events.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const response = await fetch(api + '/api/projects/' + project);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  const cards = data.board.cards.filter(card => card.kind === 'bug');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].id, 'bug-0001');
+  assert.equal(cards[0].usage.totalTokens, 300);
+  assert.deepEqual(cards[0].comments.map(c => [c.body, c.author, c.attempt]), [[comment.body, 'Host', 2]]);
+});
+
 test('Snyk breakdown reports distinct totals, per-project rows, and no fabricated breakdown for old scans', async () => {
   const totals = severityCounts(1, 2, 3, 4);
   const summary = await seedSnykReport('snyk-breakdown', { status: 'findings', findingCount: 10, severityTotals: totals, scannedProjects: scanProjects });

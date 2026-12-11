@@ -21,6 +21,8 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
         var session = FactoryStore.ValidateId(sessionId ?? Guid.NewGuid().ToString("N"));
         var options = runtimeOptions ?? new FactoryOptions { MaxLogAnalysesPerRun = 0 };
         var publicBasePath = FrontendMount.SupportsBasePath(store.ProjectPath(project), plan.Services) ? FrontendMount.PathFor(project, "dev") : null;
+        var buildDirectory = FrontendMount.PublicBuildDirectory(store, project);
+        var buildBasePath = buildDirectory is null ? null : FrontendMount.PathFor(project, "dev");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
         var ct = lifetime.Token;
         using var journal = new EventJournal(store.HistoryPath(project)) { SprintId = state.Sprints.LastOrDefault(s => s.Status == SprintStatus.Completed)?.Id };
@@ -47,6 +49,12 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
             foreach (var service in plan.Services)
                 if (await PortInUseAsync(DeploymentValidator.HealthUri(service.HealthUrl), ct))
                     throw new IOException($"Port already occupied: {service.HealthUrl}. Stop the existing application first; factory will not kill an unrelated process.");
+            if (buildDirectory is not null)
+            {
+                var build = new CommandSpec("npm", ["run", "build"], buildDirectory, FrontendMount.PublicBuildTimeoutSeconds, RequireCleanExit: true);
+                var result = await new ProcessCommandRunner().RunAsync(build, store.ProjectPath(project), ct, FrontendMount.BaseEnvironment(buildBasePath));
+                if (result.ExitCode != 0) throw new IOException($"Public dev frontend build failed ({result.ExitCode}). {result.Output}");
+            }
             var dataDirectory = ApplicationDataDirectory.ForRuntime(store, project);
             if (plan.ProbeBootstrap is not null) stageAdmin = new StageAdminCredentialStore(store).GetOrCreate(project);
             postgres = await DockerPostgresLease.StartRuntimeAsync(plan.Postgres, store, project, new ProcessCommandRunner(), ct);
@@ -123,11 +131,11 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
             state.Runtime.Status = RuntimeStatus.Running;
             SprintReports.ObserveRuntime(state);
             store.Save(state);
-            if (publicBasePath is not null)
+            if ((publicBasePath ?? buildBasePath) is { } verifiedPath)
             {
                 await PublicEntryVerification.VerifyAsync(store, project, "dev", options, plan, ct);
                 ThrowIfExited();
-                await journal.AppendAsync("app.public_entry.verified", "runtime", "orchestrator", new { path = publicBasePath });
+                await journal.AppendAsync("app.public_entry.verified", "runtime", "orchestrator", new { path = verifiedPath });
             }
             RuntimeControl.Acknowledge(store, project, session, "running");
             await journal.AppendAsync("app.running", "runtime", "Deployer", state.Runtime);

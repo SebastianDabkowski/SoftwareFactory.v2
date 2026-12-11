@@ -102,6 +102,8 @@ public sealed class BugTicket
     public List<string> LogEvidenceIds { get; set; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SourceRepairTaskId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MergedIntoBugId { get; set; }
     internal bool AppliesToTask(string id) => TaskId == id || SourceRepairTaskId == id;
     public string? CreatedInSprintId { get; set; }
     public List<string> SprintIds { get; set; } = [];
@@ -155,7 +157,7 @@ public sealed record CommandResult(int ExitCode, string Output)
     internal JsonElement? ServiceProbeResult { get; init; }
 }
 public sealed record OutgoingMessage(AgentRole To, string Body);
-public sealed record TicketComment(string Id, DateTimeOffset At, AgentRole Author, string Kind, string Body, int Attempt);
+public sealed record TicketComment(string Id, DateTimeOffset At, AgentRole? Author, string Kind, string Body, int Attempt);
 public sealed record TeamMessage(string Id, DateTimeOffset At, AgentRole From, AgentRole To,
     string TaskId, string Body, string? ReplyTo = null, string Purpose = "consultation");
 

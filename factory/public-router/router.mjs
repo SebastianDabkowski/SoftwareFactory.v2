@@ -34,21 +34,35 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
     const services = targetEnvironment === 'dev' ? state.deployment?.plan?.services : snapshot?.services;
     if (!Array.isArray(services)) return null;
     const allowed = new Set(runtime.urls || []);
-    const find = names => services.find(service => names.includes(service.name?.toLowerCase()) && allowed.has(service.healthUrl));
-    function upstream(service) {
+    function upstream(address) {
       try {
-        const url = new URL(service?.healthUrl);
+        const url = new URL(address);
         if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password) return null;
         return url;
       } catch { return null; }
     }
-    const frontend = upstream(find(['frontend', 'web', 'ui']));
-    const backend = upstream(find(['backend', 'api']));
-    return frontend ? { frontend, backend, qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
+    const active = services.flatMap(service => {
+      const url = allowed.has(service.healthUrl) && upstream(service.healthUrl);
+      return url ? [{ service, url }] : [];
+    });
+    const named = (entry, names) => names.includes(entry.service.name?.toLowerCase());
+    const browser = active.find(entry => entry.service.browserEntryPoint === true)
+      ?? active.find(entry => named(entry, ['frontend', 'web', 'ui']));
+    if (!browser) return null;
+    const frontend = browser.url;
+    const separateApi = active.find(entry => entry !== browser && named(entry, ['backend', 'api']));
+    const apiProbe = browser.service.browserEntryPoint === true ? upstream(browser.service.proxyHealthUrl) : null;
+    const prefix = `/app/${name}/${environment}`;
+    const prefixedApi = apiProbe && isApiPath(apiProbe.pathname.slice(prefix.length)) && apiProbe.pathname.startsWith(prefix);
+    const combinedApi = apiProbe?.origin === frontend.origin && (isApiPath(apiProbe.pathname) || prefixedApi);
+    const backend = separateApi?.url ?? (combinedApi ? frontend : null);
+    return { frontend, backend, preserveApiBasePath: !separateApi && combinedApi && prefixedApi,
+      qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
       fixture: targetEnvironment === 'qa' ? snapshot?.fixture : null,
       fixtureAllowedOrigin: targetEnvironment === 'qa' ? snapshot?.fixtureAllowedOrigin : null,
-      preserveBasePath: (targetEnvironment === 'qa' && snapshot?.preserveBasePath === true) || (targetEnvironment === environment && runtime.publicBasePath === `/app/${name}/${environment}/`) } : null;
+      preserveBasePath: (targetEnvironment === 'qa' && snapshot?.preserveBasePath === true) || (targetEnvironment === environment && runtime.publicBasePath === `${prefix}/`) };
   }
+  function isApiPath(pathname) { return pathname === '/api' || pathname.startsWith('/api/'); }
   const server = http.createServer(async (req, res) => {
     try {
       const requestUrl = new URL(req.url, 'http://localhost');
@@ -92,13 +106,14 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       const rest = segment ? segment[2] : rawRest;
       const target = await route(name, environment);
       if (!target) { res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('Aplikacja nie jest uruchomiona.'); return; }
-      const upstream = (rest === '/api' || rest.startsWith('/api/')) ? target.backend : target.frontend;
+      const api = isApiPath(rest);
+      const upstream = api ? target.backend : target.frontend;
       if (!upstream) { res.writeHead(404).end('Service unavailable'); return; }
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
       headers.host = upstream.host;
       headers['x-forwarded-prefix'] = prefix;
       const proxy = http.request({ hostname: upstream.hostname.replace(/^\[|\]$/g, ''), port: upstream.port || 80,
-        method: req.method, path: (target.preserveBasePath && upstream === target.frontend ? prefix + rest : rest) + requestUrl.search, headers }, response => {
+        method: req.method, path: ((api ? target.preserveApiBasePath : target.preserveBasePath) ? prefix + rest : rest) + requestUrl.search, headers }, response => {
         const out = Object.fromEntries(Object.entries(response.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
         delete out['x-factory-qa-session'];
         if (target.qaSession && sessionPattern.test(target.qaSession)) out['x-factory-qa-session'] = target.qaSession;
@@ -119,7 +134,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       const match = /^\/app\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/dev(\/.*)$/.exec(url.pathname);
       if (!match || req.headers.upgrade?.toLowerCase() !== 'websocket') { reject(404, 'Not Found'); return; }
       const [, name, rest] = match;
-      if (rest === '/api' || rest.startsWith('/api/')) { reject(404, 'Not Found'); return; }
+      if (isApiPath(rest)) { reject(404, 'Not Found'); return; }
       const target = await route(name, 'dev');
       if (!target) { reject(503, 'Service Unavailable'); return; }
       const prefix = `/app/${name}/dev`;

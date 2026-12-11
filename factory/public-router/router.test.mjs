@@ -97,6 +97,33 @@ test('routes active project frontend and API; rejects stopped and untrusted targ
 });
 
 
+test('routes dev and stage HTML and API through a declared browser service with a custom name', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-combined-'));
+  const app = http.createServer((req, res) => res.end(req.url));
+  const appOrigin = `http://127.0.0.1:${await listen(app)}`;
+  const router = createRouter({ root, isAlive: async () => true });
+  const base = `http://127.0.0.1:${await listen(router)}/app/ToDo-v2`;
+  const dir = path.join(root, 'projects', 'ToDo-v2', '.factory');
+  const runtime = { status: 'running', urls: [`${appOrigin}/`] };
+  const dev = { name: 'todo-dev', browserEntryPoint: true, healthUrl: `${appOrigin}/`, proxyHealthUrl: `${appOrigin}/api/tasks` };
+  const save = () => writeFile(path.join(dir, 'state.json'), JSON.stringify({ name: 'ToDo-v2', runtime, deployment: { plan: { services: [dev] } } }));
+  try {
+    await mkdir(dir, { recursive: true });
+    await save();
+    const stage = { ...dev, name: 'todo-stage', proxyHealthUrl: `${appOrigin}/app/ToDo-v2/stage/api/tasks` };
+    await writeFile(path.join(dir, 'stage-runtime.json'), JSON.stringify({ project: 'ToDo-v2',
+      runtime: { ...runtime, publicBasePath: '/app/ToDo-v2/stage/' }, services: [stage] }));
+    assert.equal(await (await fetch(`${base}/dev/`)).text(), '/');
+    assert.equal(await (await fetch(`${base}/dev/api/tasks?q=1`)).text(), '/api/tasks?q=1');
+    assert.equal(await (await fetch(`${base}/stage/`)).text(), '/app/ToDo-v2/stage/');
+    assert.equal(await (await fetch(`${base}/stage/api/tasks`)).text(), '/app/ToDo-v2/stage/api/tasks');
+    dev.proxyHealthUrl = 'http://example.test/api/tasks';
+    await save();
+    assert.equal((await fetch(`${base}/dev/`)).status, 200);
+    assert.equal((await fetch(`${base}/dev/api/tasks`)).status, 404);
+  } finally { await Promise.all([close(router), close(app)]); await rm(root, { recursive: true, force: true }); }
+});
+
 test('proxies the Vite WebSocket only to the active dev frontend', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-ws-'));
   const front = http.createServer((req, res) => res.writeHead(200).end('http'));

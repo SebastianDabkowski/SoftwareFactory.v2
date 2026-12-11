@@ -3,6 +3,18 @@ namespace SoftwareFactory.Core;
 /// <summary>Recognizes an application that explicitly supports a configurable Vite base path.</summary>
 public static class FrontendMount
 {
+    internal const int PublicBuildTimeoutSeconds = 120;
+
+    internal static string? PublicBuildDirectory(FactoryStore store, string project)
+    {
+        var root = store.ProjectPath(project);
+        var path = FactoryStore.SafePath(root, ".factory/public-vite-build.json");
+        if (!File.Exists(path)) return null;
+        var directory = Json.Parse<string>(File.ReadAllText(path));
+        _ = FactoryStore.SafePath(root, directory);
+        return directory;
+    }
+
     public static bool SupportsBasePath(string root, IReadOnlyList<LocalService> services)
     {
         foreach (var service in services.Where(IsFrontend))

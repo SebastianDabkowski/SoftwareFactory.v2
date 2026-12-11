@@ -170,7 +170,9 @@ public sealed partial class FactoryStore(string root)
             ValidateId(bug.TaskId);
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/tasks/bugs/{bug.Id}.json"), Json.Serialize(bug));
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/tasks/bugs/{bug.Id}.md"),
-                $"# {bug.Id}: {bug.Title}\n\nType: bug\nStatus: {bug.Status}\nTask: {bug.TaskId}\nReported by: {bug.ReportedBy?.ToString() ?? "Host verification"}\nCreated in sprint: {bug.CreatedInSprintId}\nSprints: {string.Join(", ", bug.SprintIds)}\nAttempt: {bug.ReportedAtAttempt}\nCreated: {bug.CreatedAt:O}\n\n## Required corrections / evidence\n\n{bug.Description}\n\n"
+                $"# {bug.Id}: {bug.Title}\n\nType: bug\nStatus: {(bug.MergedIntoBugId is { } primary ? $"Merged into {primary}" : bug.Status.ToString())}\nTask: {bug.TaskId}\nReported by: {bug.ReportedBy?.ToString() ?? "Host verification"}\nCreated in sprint: {bug.CreatedInSprintId}\nSprints: {string.Join(", ", bug.SprintIds)}\nAttempt: {bug.ReportedAtAttempt}\nCreated: {bug.CreatedAt:O}\n\n## Required corrections / evidence\n\n{bug.Description}\n\n"
+                + (bug.Comments.Count == 0 ? "" : "## Comments\n\n" + string.Join("\n\n", bug.Comments.Select(c =>
+                    $"### {c.Author?.ToString() ?? "Host"}, attempt {c.Attempt}, {c.At:O}\n\n{c.Body}")) + "\n\n")
                 + (bug.LogFingerprint is null ? "" : $"## Runtime log correlation\n\nFingerprint: {bug.LogFingerprint}\nEvidence IDs: {string.Join(", ", bug.LogEvidenceIds)}\n\n")
                 + (bug.SourceRepairTaskId is null ? "" : $"## Linked source correction\n\nTask: {bug.SourceRepairTaskId}. The original deployment failure remains open until deployment acceptance.\n\n")
                 + "## Closure criteria\n\n"

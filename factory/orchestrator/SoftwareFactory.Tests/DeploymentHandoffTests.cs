@@ -215,6 +215,42 @@ public sealed class DeploymentHandoffTests
     }
 
     [Theory]
+    [InlineData("--TODO_PATH_BASE /", "/", true)]
+    [InlineData("--TODO_PATH_BASE=/", "/", true)]
+    [InlineData("--TODO_PATH_BASE /app/todo/stage/", "/app/todo/stage/", true)]
+    [InlineData("--TODO_PATH_BASE /other/", "/", false)]
+    [InlineData("--TODO_WEB_ROOT /", "/", false)]
+    [InlineData("--TODO_WEB_ROOT=/opt/workspace/dist", "/", false)]
+    [InlineData("--TODO_WEB_ROOT C:/workspace/dist", "/", false)]
+    public async Task StageAcceptsMatchingHttpBasePathsAndRejectsAbsoluteFilesystemPaths(string option, string healthPath, bool valid)
+    {
+        using var f = new Fixture();
+        f.Agents.OnRun = request =>
+        {
+            var result = f.Agents.Default(request);
+            if (request is { Role: AgentRole.Deployer, TaskId: "deployment" })
+            {
+                var args = new[] { "bin/Release/net10.0/ToDo.Api.dll", "--TODO_WEB_ROOT", "../frontend/dist" }
+                    .Concat(option.Split(' ')).ToArray();
+                result.Deployment!.StageServices = [new("todo-stage", new("dotnet", args, "src/backend"),
+                    "http://127.0.0.1:5180" + healthPath) { BrowserEntryPoint = true }];
+            }
+            return Task.FromResult(result);
+        };
+        var state = await Factory(f).StartAsync("proj1", true);
+        Assert.Equal(valid ? WorkStatus.Done : WorkStatus.Failed, state.Deployment.Status);
+        if (valid)
+            Assert.Contains(f.Commands.Calls, command => ServiceLaunchProbeTests.IsServiceProbe(command) && command.Arguments[^1].Contains(":5180"));
+        else
+        {
+            Assert.Contains("Stage service 'todo-stage' argument", state.Deployment.Error);
+            Assert.Contains("absolute filesystem path", state.Deployment.Error);
+            Assert.NotNull(state.Deployment.ReworkWorkspace);
+            Assert.DoesNotContain(f.Commands.Calls, ServiceLaunchProbeTests.IsServiceProbe);
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task StagePreparationUsesACleanSnapshotAndStageFailurePreventsReview(bool changeSource)

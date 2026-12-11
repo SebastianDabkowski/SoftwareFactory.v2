@@ -166,7 +166,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         var alive = SupervisorProbe.Alive(store, state.Name, runtime);
         return new(state.Name, ProjectDisplayName.Read(store, state.Name), state.Status, state.UpdatedAt, state.Sprints.Count, state.ActiveSprintId,
             latest is null ? null : new(latest.Id, latest.Number, latest.Status, latest.Kind),
-            state.ApplicationVersion.Version, state.Bugs.Count(b => b.Status != BugStatus.Resolved), taskCount, state.Bugs.Count, usage, usagePartial,
+            state.ApplicationVersion.Version, state.Bugs.Count(b => b.Status != BugStatus.Resolved), taskCount,
+            state.Bugs.Count(b => b.MergedIntoBugId is null), usage, usagePartial,
             state.Status == ProjectStatus.Completed && state.Deployment is { Status: WorkStatus.Done, Plan: not null },
             LockState(state.Name), new(runtime.Status, alive, runtime.Version, runtime.Urls, RuntimeLinks(state), runtime.Error));
     }

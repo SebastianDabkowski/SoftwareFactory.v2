@@ -50,6 +50,8 @@ public static class RuntimeControl
             DeploymentValidator.Validate(state.Deployment.Plan);
             startupSeconds = state.Deployment.Plan.Services.Sum(s => s.StartupTimeoutSeconds) + 80
                 + (state.Deployment.Plan.Postgres is null ? 0 : DockerPostgresLease.StartupBudgetSeconds);
+            if (FrontendMount.PublicBuildDirectory(store, project) is not null)
+                startupSeconds += FrontendMount.PublicBuildTimeoutSeconds;
         }
         var session = Guid.NewGuid().ToString("N");
         var sessionDirectory = DirectoryPath(store, project, session);

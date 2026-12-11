@@ -163,7 +163,7 @@ public sealed partial class FactoryOrchestrator
                 state.Deployment.FailureKind = FailureKind.Quality;
                 state.Deployment.Error = ex.Message;
                 await new BugTracker(store, journal).ReportAsync(state,
-                    new WorkItem { Id = "deployment", Title = "Supervisor service commands" }, null, ex.Message);
+                    new WorkItem { Id = "deployment", Title = "Supervisor service commands", Attempts = state.Deployment.Attempts }, null, ex.Message);
                 store.Save(state);
                 throw;
             }
@@ -222,7 +222,7 @@ public sealed partial class FactoryOrchestrator
                 + (state.CodeQuality is { } quality ? $"Latest host Code Quality report in the project (not part of this workspace): {quality.Path} ({quality.At:O}, {quality.Findings} advisory findings).\n" : "")
                 + $"Previous deployment outcome (not an approval):\n{previousOutcome ?? "First preparation"}\nRestored checkpoint: {workspace.ReworkFrom ?? "none"}. Preserve existing correct scripts and regression checks.\n"
                 + (architectDecision is null ? "" : $"ARCHITECT DECISION FOR THIS FAILURE:\n{architectDecision}\nFollow this diagnosis within your permitted scope. If it asks for host-owned stage evidence and you can supply a runnable plan, hand it off as needsVerification; the host obtains that evidence after your response. Report a blocker only if no runnable plan can be handed off.\n")
-                + "OPEN DEPLOYMENT BUG TICKETS (fix these incrementally and preserve existing correct scripts):\n"
+                + "OPEN DEPLOYMENT BUG TICKETS (fix the existing ticket incrementally; use its latest failure comments and preserve already verified behavior):\n"
                 + Json.Serialize(state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList()) + "\n"
                 + "Inspect the actual accepted application. Only change scripts/ and docs/run.md. "
                 + "Prepare scripts/start.ps1, scripts/test.ps1, scripts/start.sh, scripts/test.sh, and docs/run.md. Scripts must resolve paths relative to themselves, run from any cwd, propagate failures, bind to loopback and clean up children on exit. "
@@ -240,7 +240,7 @@ public sealed partial class FactoryOrchestrator
                 + "If a fresh isolated database requires bootstrap credentials before startup, include deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?}, using exact application-scoped environment variable names (e.g. Crm__BootstrapAdminLogin). The host supplies generated test-only credentials and the temporary data directory to the direct probe, never the runtime. No secret values in the plan. "
                 + $"Current OS: {(OperatingSystem.IsWindows() ? "Windows" : "Unix")}. Include a real host invocation of scripts/test.{(OperatingSystem.IsWindows() ? "ps1" : "sh")} in verification. "
                 + "Services must be direct foreground executable commands (dotnet/node, not npm shell shims or detached launchers), one long-running service per entry. "
-                + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Calling a nested vite.js does not set the Vite app root. Check the effective working directory of the launched application: dotnet run --project can start the app in the .csproj directory. For a combined .NET/Vite host, resolve the frontend build path from that effective directory, e.g. ../frontend/dist from src/backend. Never embed an absolute task workspace path in the plan. "
+                + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Calling a nested vite.js does not set the Vite app root. Check the effective working directory of the launched application: dotnet run --project can start the app in the .csproj directory. For a combined .NET/Vite host, resolve the frontend build path from that effective directory, e.g. ../frontend/dist from src/backend. Never embed an absolute task workspace path in the plan. For an explicit browser base-path argument, such as --TODO_PATH_BASE /, use the same HTTP path as the service healthUrl. "
                 + "The host independently probes the EXACT dev and stage service declarations before review and after integration, sampling process liveness and both HTTP targets for 90 seconds after readiness. Stage preparation and its probe run on a clean source snapshot with disposable data and separate ports. The host records separate dev and stage results; supply the complete plan even if stage previously lacked independent host evidence. Keep the wrapper and direct paths equivalent. All URLs must be HTTP(S) loopback. "
                 + "Do NOT start persistent services through agent tools. This is NOT a ban on finite startup tests: return their commands in launchVerification; the HOST executes them BEFORE Reviewer approval, records stdout/exit codes, then stops all probe processes. "
                 + "Do not return blocked merely because the host has not yet executed your candidate probes. Do not request execution from Architect/team consultation (read-only). Return blocked only for a genuine external/source blocker. "
@@ -259,6 +259,7 @@ public sealed partial class FactoryOrchestrator
                 DeploymentValidator.ValidateLaunchVerification(deployment, workspace.Root);
                 DeploymentValidator.ValidateBrowserEntryPoint(deployment, workspace.Root);
                 DeploymentValidator.ValidateBrowserEntryPoint(stage, workspace.Root);
+                DeploymentValidator.ValidateStageCommands(stage, workspace.Root);
             }
             catch (InvalidDataException ex) { throw new RevisionRequiredException("Deployment launch verification: " + ex.Message); }
             state.Deployment.Execution.Phase = WorkPhase.ReadyToTest;
@@ -325,6 +326,8 @@ public sealed partial class FactoryOrchestrator
             }
             else
             {
+                if (ex is not OperationCanceledException && BugTracker.HasOpenRepair(state, task.Id))
+                    await tracker.ReportAsync(state, task, null, ex.Message);
                 state.Deployment.ReworkWorkspace = null;
                 if (ex is AgentBlockedException { Role: AgentRole.Deployer } blocked && rejectedWorkspace is not null)
                 {
@@ -380,13 +383,13 @@ public sealed partial class FactoryOrchestrator
             var root = snapshot.FullName;
             var sourceHashes = StageReleaseSnapshots.CopySource(source, root);
             var publicBasePath = FrontendMount.SupportsBasePath(root, stage.Services) ? FrontendMount.PathFor(project, "stage") : null;
-            DeploymentValidator.ValidateStageWorkingDirectories(stage, root);
+            var buildBasePath = FrontendMount.PublicBuildDirectory(store, project) is null ? publicBasePath : FrontendMount.PathFor(project, "stage");
             if (stage.StagePreparation.Count > 0)
             {
                 using var data = new ApplicationDataDirectory();
                 await VerifyAsync(stage.StagePreparation.Select(command => command with { RequireCleanExit = true }),
                     root, "deployment", journal, ct, checks, dataDirectory: data.Path,
-                    additionalEnvironment: FrontendMount.BaseEnvironment(publicBasePath), deploymentEnvironment: "stage preparation");
+                    additionalEnvironment: FrontendMount.BaseEnvironment(buildBasePath), deploymentEnvironment: "stage preparation");
                 if (!StageReleaseSnapshots.MatchesSource(root, sourceHashes))
                     throw new RevisionRequiredException("Stage preparation changed accepted source files.");
             }

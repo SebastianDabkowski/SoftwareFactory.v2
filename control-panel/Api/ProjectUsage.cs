@@ -134,7 +134,7 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
             var raw = row.Span.IndexOf("\"pi.event\""u8) >= 0 && row.Span.IndexOf("\"message_end\""u8) >= 0;
             var bugEvent = row.Span.IndexOf("\"bug.inprogress\""u8) >= 0
                 || row.Span.IndexOf("\"bug.created\""u8) >= 0 || row.Span.IndexOf("\"bug.open\""u8) >= 0
-                || row.Span.IndexOf("\"bug.resolved\""u8) >= 0;
+                || row.Span.IndexOf("\"bug.resolved\""u8) >= 0 || row.Span.IndexOf("\"bug.merged\""u8) >= 0;
             if (!normalized && !raw && !bugEvent) return;
             try
             {
@@ -143,13 +143,13 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
                 var data = Property(ev, "data");
                 var kind = Text(ev, "kind");
                 var taskId = Text(ev, "taskId") ?? "";
-                if (kind is "bug.inprogress" or "bug.created" or "bug.open" or "bug.resolved")
+                if (kind is "bug.inprogress" or "bug.created" or "bug.open" or "bug.resolved" or "bug.merged")
                 {
                     var id = Text(data, "id");
                     if (id is null || taskId.Length == 0) return;
                     if (!_activeBugs.TryGetValue(taskId, out var active)) _activeBugs[taskId] = active = new(StringComparer.Ordinal);
                     if (kind == "bug.inprogress" || (kind == "bug.created" && active.Count > 0)) active.Add(id);
-                    else active.Remove(id);
+                    else if (active.Remove(id) && kind == "bug.merged" && Text(data, "mergedIntoBugId") is { } primary) active.Add(primary);
                     return;
                 }
                 UsageTotals entry;

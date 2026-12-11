@@ -67,7 +67,7 @@ internal sealed partial class ScopeApproval(FactoryStore store)
         var evidence = await CurrentDenialAsync(project, task, sprint, ct)
             ?? throw Conflict("Brak kwalifikującej się odmowy z ostatniej próby. Panel może zatwierdzić tylko jeden dokładnie wskazany test TypeScript (.spec.ts) w tests/browser/, odrzucony przez automatyczną regułę zakresu.");
         var path = evidence.Path;
-        if (!state.Bugs.Any(b => b.Id == evidence.BugId && b.TaskId == taskId && b.Status != BugStatus.Resolved))
+        if (BugTracker.FindTicket(state, evidence.BugId) is not { Status: not BugStatus.Resolved } bug || bug.TaskId != taskId)
             throw Conflict("Wniosek nie wskazuje otwartego zgłoszenia powiązanego z tym zadaniem.");
         if (Owns(task, path)) throw Conflict("Ten plik należy już do zakresu zadania. Możesz użyć „Wznów po błędzie”.");
         if (task.AutoGrantedPaths.Count >= MaxExtraPaths) throw Conflict("Osiągnięto limit dodatkowych plików dla zadania.");

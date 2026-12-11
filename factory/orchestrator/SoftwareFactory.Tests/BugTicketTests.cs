@@ -20,8 +20,86 @@ public sealed class BugTicketTests
         Assert.Equal(first.Id, second.Id);
         Assert.Equal(2, second.Occurrences);
         Assert.Single(state.Bugs);
-        await tracker.ReportAsync(state, task, null, "FACTORY_DIRECT_SERVICES_PROBE\nUnhandled exception. Other.Exception: Missing configuration\n");
-        Assert.Equal(2, state.Bugs.Count);
+        var third = await tracker.ReportAsync(state, task, AgentRole.Reviewer, "The wrapper still does not start reliably.");
+        await tracker.ReportAsync(state, task, AgentRole.Reviewer, "The wrapper still does not start reliably.\n");
+        Assert.Equal(first.Id, third.Id);
+        Assert.Equal(2, third.Occurrences);
+        Assert.Equal(3, third.Comments.Count);
+        Assert.Equal(AgentRole.Reviewer, third.Comments[^1].Author);
+        Assert.Single(state.Bugs);
+    }
+
+    [Fact]
+    public async Task LegacyHostAndReviewerTicketsMergeAndKeepTheirFindingsAndLinks()
+    {
+        using var f = new Fixture();
+        var state = f.Store.Load("proj1");
+        var at = DateTimeOffset.UtcNow;
+        var sprint = new SprintRecord { Id = "sprint-0001", Number = 1, Status = SprintStatus.Blocked,
+            BugIds = ["bug-0001", "bug-0002", "bug-0003"], RemainingBugIds = ["bug-0002", "bug-0003"] };
+        state.Sprints.Add(sprint);
+        state.Bugs =
+        [
+            Ticket("bug-0001", null, 1, "The frontend returned 404."),
+            Ticket("bug-0002", AgentRole.Reviewer, 2, "Stage evidence is missing."),
+            Ticket("bug-0003", null, 3, "The stage API returned 503."),
+            new() { Id = "bug-0004", TaskId = "deployment", Title = "Właściciel: inny problem", Description = "A user report." }
+        ];
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var tracker = new BugTracker(f.Store, journal);
+        await tracker.ImportFailedQaAsync(state);
+        await tracker.ImportFailedQaAsync(state);
+        var bug = state.Bugs[0];
+        Assert.Equal(new[] { "Stage evidence is missing.", "The stage API returned 503." }, bug.Comments.Select(c => c.Body));
+        Assert.Equal(new AgentRole?[] { AgentRole.Reviewer, null }, bug.Comments.Select(c => c.Author));
+        Assert.Equal(3, bug.Occurrences);
+        Assert.All(state.Bugs.Skip(1).Take(2), duplicate =>
+        {
+            Assert.Equal(bug.Id, duplicate.MergedIntoBugId);
+            Assert.Equal(BugStatus.Resolved, duplicate.Status);
+            Assert.Null(duplicate.ResolvedAt);
+        });
+        Assert.Null(state.Bugs[^1].MergedIntoBugId);
+        Assert.Same(bug, BugTracker.FindTicket(state, "bug-0002"));
+        Assert.Equal(new[] { bug.Id }, sprint.BugIds);
+        Assert.Equal(new[] { bug.Id }, sprint.RemainingBugIds);
+
+        var next = await tracker.ReportAsync(state, new WorkItem { Id = "deployment", Title = "Deploy", Attempts = 4 },
+            AgentRole.Reviewer, "The stage API now returns HTML instead of JSON.");
+        Assert.Equal(bug.Id, next.Id);
+        Assert.Equal(4, next.Occurrences);
+        Assert.Contains("instead of JSON", next.Comments[^1].Body);
+        await tracker.TransitionAsync(state, "deployment", BugStatus.Resolved);
+        Assert.NotNull(bug.ResolvedAt);
+
+        BugTicket Ticket(string id, AgentRole? role, int attempt, string description) => new()
+        {
+            Id = id, TaskId = "deployment", Title = $"{role?.ToString() ?? "Host"}: poprawki do deployment — Deploy",
+            Description = description, ReportedBy = role, ReportedAtAttempt = attempt, CreatedAt = at.AddMinutes(attempt),
+            CreatedInSprintId = sprint.Id, SprintIds = [sprint.Id]
+        };
+    }
+
+    [Fact]
+    public async Task ResolvedDuplicatesMergeOnlyWithinTheSameRepairCycle()
+    {
+        using var f = new Fixture();
+        var state = f.Store.Load("proj1");
+        var at = DateTimeOffset.UtcNow;
+        state.Bugs = [Closed("bug-0001", 1, 4), Closed("bug-0002", 2, 4), Closed("bug-0003", 5, 6)];
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        await new BugTracker(f.Store, journal).ImportFailedQaAsync(state);
+        Assert.Equal("bug-0001", state.Bugs[1].MergedIntoBugId);
+        Assert.Equal(BugStatus.Resolved, state.Bugs[0].Status);
+        Assert.Equal(at.AddMinutes(4), state.Bugs[0].ResolvedAt);
+        Assert.Null(state.Bugs[2].MergedIntoBugId);
+
+        BugTicket Closed(string id, int start, int end) => new()
+        {
+            Id = id, TaskId = "deployment", Title = "Host: poprawki do deployment — Deploy",
+            Description = id, ReportedBy = null, ReportedAtAttempt = start, CreatedAt = at.AddMinutes(start),
+            Status = BugStatus.Resolved, ResolvedAt = at.AddMinutes(end)
+        };
     }
     [Fact]
     public async Task QaRejectionCreatesBugAndPreservesTestsForIncrementalFix()
@@ -183,9 +261,11 @@ public sealed class BugTicketTests
         await f.Orchestrator.PlanAsync("proj1");
         var state = await f.Orchestrator.RunAsync("proj1", true);
         Assert.Equal(ProjectStatus.Blocked, state.Status);
-        Assert.Equal(2, state.Bugs.Count); // original QA rejection plus canonical host verification
-        Assert.All(state.Bugs, bug => Assert.Equal(BugStatus.Open, bug.Status));
-        Assert.All(state.Bugs, bug => Assert.Null(bug.ResolvedAt));
+        var bug = Assert.Single(state.Bugs);
+        Assert.Equal(BugStatus.Open, bug.Status);
+        Assert.Null(bug.ResolvedAt);
+        Assert.Contains("Add a regression test", bug.Description);
+        Assert.Contains(bug.Comments, comment => comment.Author is null && comment.Body.Contains("Canonical verification failed"));
         Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src/task-101/code.txt")));
     }
 

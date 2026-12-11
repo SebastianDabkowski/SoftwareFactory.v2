@@ -182,8 +182,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 try
                 {
                     task.Comments.Add(comment);
-                    foreach (var bug in state.Bugs.Where(b => b.AppliesToTask(task.Id) && b.Status != BugStatus.Resolved))
-                        bug.Comments.Add(comment);
+                    if (kind != "changesRequested")
+                        foreach (var bug in state.Bugs.Where(b => b.AppliesToTask(task.Id) && b.Status != BugStatus.Resolved))
+                            bug.Comments.Add(comment);
                     store.Save(state);
                 }
                 finally { _stateGate.Release(); }
@@ -257,8 +258,6 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     try
                     {
                         bug = await bugs.ReportAsync(state, task, role, result.Summary);
-                        var comment = task.Comments.LastOrDefault(c => c.Author == role && c.Body == result.Summary && c.Attempt == task.Attempts);
-                        if (comment is not null && !bug.Comments.Any(c => c.Id == comment.Id)) { bug.Comments.Add(comment); store.Save(state); }
                     }
                     finally { _stateGate.Release(); }
                     if (result.ScopeRequest is { } request)
@@ -478,7 +477,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                 : "This is a fresh snapshot of accepted code. Implement the complete task.\n")
                         + (feedback.Length == 0 ? "" : "Accumulated rejection feedback (recheck against current code and TASK scope):\n" + feedback)
                         + (revision == 0 ? "" : $"\nAttempt {revision + 1}/{options.MaxAttempts}: diagnose the previous failure and try an actionable correction within current ownedPaths. Do not just repeat the last report or weaken acceptance criteria.\n")
-                        + "\nBUG TICKETS TO FIX (only host verification and approval can resolve them):\n"
+                        + "\nBUG TICKETS TO FIX (use the latest failure comments; only host verification and approval can resolve them):\n"
                         + bugContext
                         + "\nOWNER FEEDBACK LINKED TO THIS TASK (requirements, not permission to skip gates):\n" + ownerFeedbackContext;
                     var resumedQa = developerSummary is not null;
@@ -736,7 +735,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         if (lastWorkspace is not null)
                             task.ReworkWorkspace = ex is RevisionRequiredException || preserveBlockedWorkspace || timeoutCheckpoint
                                 ? Path.GetFileName(lastWorkspace.Root) : null;
-                        if (ex is RevisionRequiredException { ReportedBy: null })
+                        if (ex is RevisionRequiredException { ReportedBy: null }
+                            || ex is not (RevisionRequiredException or OperationCanceledException) && BugTracker.HasOpenRepair(state, task.Id))
                             await bugs.ReportAsync(state, task, null, error);
                         await bugs.TransitionAsync(state, task.Id, BugStatus.Open);
                         store.Save(state);

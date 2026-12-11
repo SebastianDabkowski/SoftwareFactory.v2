@@ -374,7 +374,7 @@ internal static class FactoryCli
                     else
                     {
                         if (bugState.Bugs.Count == 0) Console.WriteLine("No bug tickets. Use bugs <project> --sync to import an existing failed QA report.");
-                        foreach (var bug in bugState.Bugs)
+                        foreach (var bug in bugState.Bugs.Where(bug => bug.MergedIntoBugId is null))
                             Console.WriteLine($"{bug.Id,-12} type={bug.Type} status={bug.Status,-10} task={bug.TaskId} sprints=[{string.Join(",", bug.SprintIds)}] | {bug.Title}");
                         Console.WriteLine($"Tickets: {Path.Combine(store.ProjectPath(bugProject), "docs", "tasks", "bugs")}");
                     }

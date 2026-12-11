@@ -18,9 +18,10 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
         var devPorts = (projectState.Deployment.Plan?.Services ?? []).Select(service => DeploymentValidator.HealthUri(service.HealthUrl).Port).ToHashSet();
         if (plan.Services.Any(service => devPorts.Contains(DeploymentValidator.HealthUri(service.HealthUrl).Port)))
             throw new InvalidDataException("Stage service ports must differ from the dev service ports.");
-        DeploymentValidator.ValidateStageWorkingDirectories(plan, expected);
+        DeploymentValidator.ValidateStageCommands(plan, expected);
         var data = EnvironmentDataDirectories.GetOrCreate(store, project, FactoryEnvironment.Stage);
         var publicBasePath = FrontendMount.SupportsBasePath(expected, plan.Services) ? FrontendMount.PathFor(project, "stage") : null;
+        var buildBasePath = FrontendMount.PublicBuildDirectory(store, project) is null ? publicBasePath : FrontendMount.PathFor(project, "stage");
         var saved = new StageRuntimeState(project, new ApplicationRuntime
         {
             PublicBasePath = publicBasePath, SessionId = FactoryStore.ValidateId(sessionId ?? Guid.NewGuid().ToString("N")), SupervisorProcessId = Environment.ProcessId,
@@ -37,7 +38,7 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
         {
             foreach (var command in plan.StagePreparation)
             {
-                var environment = FrontendMount.BaseEnvironment(publicBasePath);
+                var environment = FrontendMount.BaseEnvironment(buildBasePath);
                 environment[ApplicationDataDirectory.EnvironmentKey] = data;
                 var result = await (commands ?? new ProcessCommandRunner()).RunAsync(command, expected, ct, environment);
                 if (result.ExitCode != 0) throw new IOException($"Stage preparation failed ({command.FileName}, exit {result.ExitCode}). {result.Output}");
@@ -94,7 +95,7 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
             }
             saved.Runtime.Status = RuntimeStatus.Running;
             states.Save(project, saved);
-            if (publicBasePath is not null)
+            if (buildBasePath is not null)
             {
                 var options = Json.Parse<FactoryOptions>(await File.ReadAllTextAsync(FactoryStore.SafePath(store.Root, "factory.json"), ct));
                 await PublicEntryVerification.VerifyAsync(store, project, "stage", options, plan, ct);

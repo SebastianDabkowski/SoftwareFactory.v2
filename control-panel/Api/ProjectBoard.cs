@@ -6,6 +6,9 @@ internal static class ProjectBoard
         IReadOnlyDictionary<string, UsageTotals> bugUsage)
     {
         var tasks = state.Plan?.Tasks ?? [];
+        var bugs = state.Bugs.Where(bug => bug.MergedIntoBugId is null).ToArray();
+        var mergedBugIds = state.Bugs.Where(bug => bug.MergedIntoBugId is not null)
+            .ToLookup(bug => bug.MergedIntoBugId!, bug => bug.Id, StringComparer.Ordinal);
         var tasksById = tasks.ToDictionary(task => task.Id, StringComparer.Ordinal);
         var sprints = state.Sprints.OrderByDescending(sprint => sprint.Number).ToArray();
         var decisions = state.Feedback.Receipts.SelectMany(receipt => receipt.Notes.Where(n => n.Submission is not null)
@@ -34,14 +37,14 @@ internal static class ProjectBoard
             // A request merged into an existing task does not retroactively change its author.
             var author = task.FeedbackId is not null ? "Owner" : task.IsRepair ? "Host" : "Architect";
             var sprint = sprints.FirstOrDefault(s => s.TaskIds.Contains(task.Id));
-            var related = state.Bugs.Where(b => b.TaskId == task.Id || b.SourceRepairTaskId == task.Id).Select(b => b.Id).ToArray();
+            var related = bugs.Where(b => b.TaskId == task.Id || b.SourceRepairTaskId == task.Id).Select(b => b.Id).ToArray();
             cards.Add(new(task.Id, task.Id, "task", task.Title, FactoryDiagnostics.Clip(task.Description), Column(task.Status, task.Execution.Phase),
                 author, sprint?.Id, task.Status == WorkStatus.Done, task.Status == WorkStatus.Failed ? "Wymaga poprawki lub wznowienia" : null,
                 FactoryDiagnostics.Clip(task.Error), task.AcceptanceCriteria.Take(20).Select(c => FactoryDiagnostics.Clip(c)).OfType<string>().ToArray(),
                 task.DependsOn, related, linked.Select(s => s.Id).ToArray(), task.Execution.CodeQuality, usage.GetValueOrDefault(task.Id),
                 task.StartTask, task.EndTask, task.SessionStart, task.SessionEnd, TaskComments(task)));
         }
-        foreach (var bug in state.Bugs)
+        foreach (var bug in bugs)
         {
             // Structured owner-bug tickets retain this submission marker in their description,
             // including older tickets and aggregated deployment feedback. Do not match by title alone.
@@ -59,7 +62,9 @@ internal static class ProjectBoard
             cards.Add(new(bug.Id, bug.Id, "bug", linked.Length == 1 ? linked[0].Title : bug.Title, FactoryDiagnostics.Clip(bug.Description), column,
                 linked.Length > 0 ? "Owner" : bug.ReportedBy switch { AgentRole.Qa => "QA", null => "Host", var reporter => reporter.ToString()! },
                 sprint?.Id ?? bug.CreatedInSprintId, resolved, null, null, [], [],
-                bug.SourceRepairTaskId is { } repair ? [bug.TaskId, repair] : [bug.TaskId], linked.Select(s => s.Id).ToArray(), Usage: bugUsage.GetValueOrDefault(bug.Id),
+                bug.SourceRepairTaskId is { } repair ? [bug.TaskId, repair] : [bug.TaskId], linked.Select(s => s.Id).ToArray(),
+                Usage: mergedBugIds[bug.Id].Select(id => bugUsage.GetValueOrDefault(id)).OfType<UsageTotals>()
+                    .Aggregate(bugUsage.GetValueOrDefault(bug.Id), (sum, entry) => (sum ?? new()).Add(entry)),
                 StartTask: bug.StartTask, EndTask: bug.EndTask, SessionStart: bug.SessionStart, SessionEnd: bug.SessionEnd,
                 Comments: BugComments(bug)));
         }
@@ -84,7 +89,8 @@ internal static class ProjectBoard
         }
         cards = cards.Select(card =>
         {
-            var replies = entries.Where(item => item.ReplyTo == card.Id || card.SubmissionIds.Any(id => item.ReplyTo == "owner-" + id))
+            var replies = entries.Where(item => item.ReplyTo == card.Id || mergedBugIds[card.Id].Contains(item.ReplyTo)
+                    || card.SubmissionIds.Any(id => item.ReplyTo == "owner-" + id))
                 .OrderBy(item => item.CreatedAt).ToArray();
             var last = replies.LastOrDefault();
             var latestDecision = last is null ? null : decisions.GetValueOrDefault(last.Id).Decision;
@@ -96,7 +102,7 @@ internal static class ProjectBoard
                     ? new[] { owner, new BoardComment("question-" + item.Id, null, "Architect", "question", response.Reason, null) }
                     : new[] { owner };
             });
-            return card with { Comments = (card.Comments ?? []).Concat(discussion).ToArray(),
+            return card with { Comments = (card.Comments ?? []).Concat(discussion).OrderBy(comment => comment.At).ToArray(),
                 NeedsReply = latestDecision?.Outcome == FeedbackOutcome.NeedsClarification };
         }).ToList();
         return new(cards, Count("task"), Count("bug"), submissions);
@@ -137,12 +143,13 @@ internal static class ProjectBoard
     private static IReadOnlyList<BoardComment> BugComments(BugTicket bug)
     {
         var comments = bug.Comments.Select(ToBoardComment).ToList();
-        if (bug.ReportedBy is AgentRole.Qa or AgentRole.Reviewer && !comments.Any(c => c.Author.Equals(bug.ReportedBy.ToString(), StringComparison.OrdinalIgnoreCase) && c.Body == bug.Description))
-            comments.Insert(0, new("original-report", bug.CreatedAt, bug.ReportedBy.ToString()!, "changesRequested", bug.Description, bug.ReportedAtAttempt));
+        if (bug.ReportedBy is AgentRole.Qa or AgentRole.Reviewer && !bug.Comments.Any(c => c.Author == bug.ReportedBy && c.Body == bug.Description))
+            comments.Insert(0, new("original-report", bug.CreatedAt, bug.ReportedBy.ToString()!, "changesRequested", FactoryDiagnostics.Clip(bug.Description)!, bug.ReportedAtAttempt));
         return comments;
     }
 
-    private static BoardComment ToBoardComment(TicketComment comment) => new(comment.Id, comment.At, comment.Author.ToString(), comment.Kind, comment.Body, comment.Attempt);
+    private static BoardComment ToBoardComment(TicketComment comment) => new(comment.Id, comment.At, comment.Author?.ToString() ?? "Host",
+        comment.Kind, FactoryDiagnostics.Clip(comment.Body) ?? "", comment.Attempt);
 }
 
 internal sealed record BoardCard(string Id, string Number, string Kind, string Title, string? Description, string Column, string Author,

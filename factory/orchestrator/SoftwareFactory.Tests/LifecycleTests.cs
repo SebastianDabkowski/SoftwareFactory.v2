@@ -30,14 +30,44 @@ public sealed class LifecycleTests
         Assert.Equal(RuntimeStatus.Stopped, state.Runtime.Status); // CLI starts the supervised runtime, not the preparation API
         var calls = f.Agents.Calls.ToArray();
         Assert.Equal(AgentRole.Ba, calls[0].Role);
-        Assert.Equal(AgentRole.Architect, calls[1].Role);
+        Assert.Equal("business-research", calls[0].Purpose);
+        Assert.Equal(AgentRole.Ba, calls[1].Role);
+        Assert.Equal("business-decision", calls[1].Purpose);
+        Assert.Equal(AgentRole.Architect, calls[2].Role);
         Assert.Contains("The latest goal", calls[0].Prompt);
         Assert.Contains("BA context", calls[1].Prompt);
+        Assert.Contains("BA context", calls[2].Prompt);
+        Assert.Contains("BINDING BA DECISION", calls[2].Prompt);
         Assert.Contains(calls, r => r.Role == AgentRole.Developer && r.Prompt.Contains("BA context"));
         Assert.Equal(AgentRole.Deployer, calls[^2].Role);
         Assert.Equal(AgentRole.Reviewer, calls[^1].Role);
         Assert.Contains("BA context", File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "docs/business/context.md")));
         Assert.All(DeploymentValidator.RequiredFiles, path => Assert.True(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), path))));
+    }
+
+    [Fact]
+    public async Task InitialResearchRequestsAndPersistsTenPolishRequirementAreas()
+    {
+        using var f = new Fixture();
+        string[] headings =
+        [
+            "## 01. Wizja projektu", "## 02. Problem biznesowy", "## 03. Cele biznesowe", "## 04. Użytkownicy i role",
+            "## 05. Zakres projektu", "## 06. Procesy biznesowe", "## 07. Wymagania funkcjonalne",
+            "## 08. Reguły biznesowe", "## 09. Wymagania niefunkcjonalne", "## 10. Kryteria akceptacji",
+            "## Porównanie produktów", "## Ryzyka i założenia"
+        ];
+        var context = string.Join("\n\n", headings.Select(h => h + "\nOpis obszaru dla listy zadań."));
+        f.Agents.OnRun = request => Task.FromResult(request.Purpose == "business-research"
+            ? new AgentResult { Summary = "Requirements", BusinessResearch = new() { Context = context, Limitations = "Desk analysis" } }
+            : f.Agents.Default(request));
+
+        await f.Orchestrator.StartAsync("proj1", true);
+
+        var research = Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Ba, Purpose: "business-research" });
+        Assert.Contains("businessResearch.context in Polish", research.Prompt);
+        Assert.Equal(headings, research.Prompt.ReplaceLineEndings("\n").Split('\n').Where(line => line.StartsWith("## ", StringComparison.Ordinal)));
+        Assert.Equal(context, f.Store.Load("proj1").Business.Research!.Context);
+        Assert.StartsWith(context, File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "docs/business/context.md")));
     }
 
     [Fact]
@@ -138,9 +168,11 @@ public sealed class LifecycleTests
             if (r.Role == AgentRole.Deployer) File.WriteAllText(Path.Combine(r.WorkingDirectory, "src/task-101/code.txt"), "overwritten");
             return Task.FromResult(result);
         };
-        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.StartAsync("proj1", true));
+        var error = await Assert.ThrowsAsync<UnownedPathException>(() => f.Orchestrator.StartAsync("proj1", true));
+        Assert.Equal("src/task-101/code.txt", error.Path);
         Assert.Equal("implementation task-101", File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "src/task-101/code.txt")));
         Assert.Equal(WorkStatus.Failed, f.Store.Load("proj1").Deployment.Status);
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "scripts/start.ps1")));
     }
 
     [Fact]

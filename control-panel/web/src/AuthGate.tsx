@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { postJson, request, sessionEnded, type Account, type Session } from './api';
+import { FactoryMark } from './AgentArt';
+import { ThemePicker } from './Theme';
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Nie udało się połączyć z panelem.';
 
@@ -47,7 +49,10 @@ function Login({ onLogin }: { onLogin: (account: Account | null) => void }) {
   }
 
   return <main className="auth-page"><section className="panel inset" aria-labelledby="auth-title">
-    <p className="eyebrow">SOFTWARE FACTORY / V2</p>
+    <div className="auth-heading">
+      <div className="brand"><FactoryMark/><span>Software<span>Factory</span></span></div>
+      <ThemePicker />
+    </div>
     <h1 id="auth-title">{register ? 'Zarejestruj się' : 'Zaloguj się'}</h1>
     <p className="muted">{register ? 'Poproś administratora o jednorazowy kod rejestracyjny.' : 'Zaloguj się, aby uzyskać dostęp do projektów fabryki.'}</p>
     <form key={String(register)} onSubmit={submit}>

@@ -50,6 +50,11 @@ public sealed class QaPreviewHost : IAsyncDisposable
     internal const string DemoCsvPath = "_factory-qa/leads.csv";
     public const string TestLogin = "factory-qa-preview";
     public const string TestPassword = "QaPreviewOnly!2468";
+    public string? BootstrapLogin { get; private set; }
+
+    internal string BootstrapInstructions => BootstrapLogin is null
+        ? "No host bootstrap account is configured. Use only a documented disposable fixture if login is required. "
+        : $"Use test-only login {BootstrapLogin} and password {TestPassword} only in this disposable preview. Never include these values in logs or reports. ";
 
     private QaPreviewHost(FactoryStore store, string project, FileStream lease)
     {
@@ -58,7 +63,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
     }
 
     public static async Task<QaPreviewHost> StartAsync(FactoryStore store, string project, string workspace,
-        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, Uri? demoCsvUrl = null)
+        LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, Uri? demoCsvUrl = null,
+        bool emailRequired = false)
     {
         DeploymentValidator.ValidatePreview(plan);
         if (demoCsvUrl is not null && publicAddress is null)
@@ -73,12 +79,12 @@ public sealed class QaPreviewHost : IAsyncDisposable
             catch (IOException) { await Task.Delay(250, ct); }
         }
         var host = new QaPreviewHost(store, project, lease);
-        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, demoCsvUrl); return host; }
+        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, demoCsvUrl, emailRequired); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
 
     private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress,
-        Uri? demoCsvUrl)
+        Uri? demoCsvUrl, bool emailRequired)
     {
         var services = AllocatePreviewPorts(plan.Services);
         foreach (var service in services)
@@ -92,12 +98,15 @@ public sealed class QaPreviewHost : IAsyncDisposable
             await PrepareViteAsync(workspace, service.Command, commands, ct);
         postgres = await DockerPostgresLease.StartAsync(plan.Postgres, workspace, commands, ct);
         var environment = new Dictionary<string, string>(ApplicationDataDirectory.ForProbe(data.Path, postgres));
-        if (plan.ProbeBootstrap is { } bootstrap)
+        var bootstrap = QaPreviewBootstrap.Resolve(workspace, plan.ProbeBootstrap, emailRequired);
+        if (bootstrap is not null)
         {
-            environment[bootstrap.LoginEnvironment] = TestLogin;
-            environment[bootstrap.PasswordEnvironment] = TestPassword;
+            BootstrapLogin = bootstrap.TestIdentifier(TestLogin, emailRequired);
             if (bootstrap.DataDirectoryEnvironment is { } dataName) environment[dataName] = data.Path;
         }
+        var backend = services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+        if (backend is null && bootstrap is not null && QaPreviewBootstrap.AdminNameKey(bootstrap) is not null)
+            throw new InvalidDataException("A preview admin bootstrap account requires a service named backend or api.");
         foreach (var service in services)
         {
             var directory = FactoryStore.SafePath(workspace, service.Command.WorkingDirectory);
@@ -106,9 +115,23 @@ public sealed class QaPreviewHost : IAsyncDisposable
             // Vite's conventional base setting and CRM's documented alias; harmless if unused.
             info.Environment["VITE_BASE_PATH"] = BasePath;
             info.Environment["CRM_BASE_PATH"] = BasePath;
-            var backend = services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+            if (bootstrap is not null && (backend is null || ReferenceEquals(service, backend)))
+            {
+                info.Environment[bootstrap.LoginEnvironment] = BootstrapLogin;
+                info.Environment[bootstrap.PasswordEnvironment] = TestPassword;
+                if (QaPreviewBootstrap.AdminNameKey(bootstrap) is { } displayName)
+                    info.Environment[displayName] = "Factory QA";
+            }
             if (ReferenceEquals(service, backend))
             {
+                if (bootstrap?.LoginEnvironment == "CRM_BOOTSTRAP_ADMIN_EMAIL")
+                {
+                    // This disposable CRM backend only accepts loopback HTTP in a
+                    // test environment. Never apply these settings to a live runtime.
+                    info.Environment["CRM_PATH_BASE"] = BasePath.TrimEnd('/');
+                    info.Environment["DOTNET_ENVIRONMENT"] = "Testing";
+                    info.Environment["ASPNETCORE_ENVIRONMENT"] = "Testing";
+                }
                 // Applications that bind LocalAccess keep exact host and origin checks in QA.
                 var binding = DeploymentValidator.HealthUri(service.HealthUrl);
                 info.Environment["LocalAccess__AllowedHosts__0"] = binding.Authority;
@@ -128,6 +151,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
                 var target = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
                 info.Environment["CRM_API_PROXY_TARGET"] = target;
                 info.Environment["VITE_API_PROXY_TARGET"] = target;
+                info.Environment["CRM_DEV_API_ORIGIN"] = target;
             }
             if (demoCsvUrl is not null && FrontendMount.IsFrontend(service))
                 info.Environment["VITE_DEMO_CSV_URL"] = demoCsvUrl.AbsoluteUri;

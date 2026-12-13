@@ -10,10 +10,25 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
     internal const string NoFinalTextError = "Pi returned no final assistant text.";
     internal const string OutputLimitError = "Pi reached the model output token limit before completing the report.";
 
-    public Task<AgentResult> RunAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken) =>
-        RunCoreAsync(request, journal, cancellationToken, repair: false);
+    public async Task<AgentResult> RunAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken)
+    {
+        using var capture = request is { Role: AgentRole.Qa, Purpose: "qa" }
+            ? PlaywrightCapture.Start(request.WorkingDirectory) : null;
+        AgentResult? result = null;
+        try { return result = await RunCoreAsync(request, journal, cancellationToken, repair: false, capture); }
+        finally
+        {
+            if (capture is not null)
+            {
+                var reports = capture.Read();
+                await TestRunRecorder.SaveQaAsync(journal, request.TaskId, reports);
+                if (result is not null) result.PlaywrightRuns = reports;
+            }
+        }
+    }
 
-    private async Task<AgentResult> RunCoreAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken, bool repair)
+    private async Task<AgentResult> RunCoreAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken, bool repair,
+        PlaywrightCapture? capture = null)
     {
         var readOnly = repair || request.Role is AgentRole.Architect or AgentRole.Reviewer or AgentRole.LogAnalyst or AgentRole.CodeQuality
             || request.Instructions.Contains("READ_ONLY_CONSULTATION", StringComparison.Ordinal);
@@ -38,6 +53,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         if (!string.IsNullOrWhiteSpace(profile.Model)) { args.Add("--model"); args.Add(profile.Model); }
         if (!string.IsNullOrWhiteSpace(profile.Provider)) { args.Add("--provider"); args.Add(profile.Provider); }
         var info = ProcessTools.PiStartInfo(options, request.WorkingDirectory, args);
+        if (capture is not null)
+            foreach (var (variable, value) in capture.Environment) info.Environment[variable] = value;
         if (useContext7 && Environment.GetEnvironmentVariable("CONTEXT7_API_KEY")?.Trim() is { Length: > 0 and <= 2048 } key
             && key.All(c => c is >= '!' and <= '~')) info.Environment["CONTEXT7_API_KEY"] = key;
         using var process = new Process { StartInfo = info };

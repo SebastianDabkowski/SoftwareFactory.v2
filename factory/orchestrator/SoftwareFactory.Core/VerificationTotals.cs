@@ -44,14 +44,17 @@ internal sealed partial class VerificationTotals
         return totals;
     }
 
-    public static TestCaseCounts? ParseCases(string output)
+    public static TestCaseCounts? ParseCases(string output, bool includePlaywright = true)
+        => ParseCases(output, includePlaywright, out _);
+
+    public static TestCaseCounts? ParseCases(string output, bool includePlaywright, out bool sawPlaywright)
     {
         var totals = new VerificationTotals();
-        totals.CountCases(output);
+        sawPlaywright = totals.CountCases(output, includePlaywright);
         return totals.HasTestSummary ? new(totals.CasesPassed, totals.CasesFailed, totals.CasesNotRun) : null;
     }
 
-    private void CountCases(string output)
+    private bool CountCases(string output, bool includePlaywright = true)
     {
         var playwright = false;
         using var reader = new StringReader(output);
@@ -67,9 +70,10 @@ internal sealed partial class VerificationTotals
             else if (Vitest().Match(line) is { Success: true } vitest)
                 foreach (Match part in Outcome().Matches(vitest.Groups[1].Value)) Add(part.Groups[2].Value, part.Groups[1].Value);
             else if (PlaywrightStart().IsMatch(line)) playwright = true;
-            else if (playwright && PlaywrightSummary().Match(line) is { Success: true } pw)
+            else if (playwright && includePlaywright && PlaywrightSummary().Match(line) is { Success: true } pw)
                 Add(pw.Groups[2].Value, pw.Groups[1].Value);
         }
+        return playwright;
     }
 
     private void Add(string status, string count)

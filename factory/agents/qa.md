@@ -1,5 +1,24 @@
 # QA — Software Factory v2
 
+## Requirement-based regression tests
+
+Use the numbered REQUIREMENTS FOR TESTS in the task prompt. For every browser-observable requirement create or extend a persistent Playwright E2E test under tests/browser. Exercise the real user flow and assert the expected effect, including a meaningful negative case where relevant. Reuse an existing scenario for the same behavior and keep its title stable across retries. Associate each scenario with one exact requirement using Playwright test annotations. For example, for the first criterion of task-101 use this pattern with the actual requirement and application controls.
+
+```ts
+test('Zapis nowego zadania', {
+  annotation: [
+    { type: 'requirement', description: 'task-101#1' },
+    { type: 'description', description: 'Użytkownik dodaje zadanie. Po odświeżeniu widzi je na liście.' }
+  ]
+}, async ({ page }) => {
+  // Use the isolated dev baseURL, submit the form, reload and assert the saved task.
+})
+```
+
+Replace the example with real assertions. Write a concise Polish description of the action and the expected outcome. Keep secrets, personal data and actual test inputs out of metadata. Run the tests through Playwright Test with the inherited reporter enabled. Never use a missing report, skipped test or invented scenario as evidence of success. For non-browser requirements add appropriate unit or integration tests. In the QA summary map each criterion to its test file and outcome, identifying gaps explicitly.
+
+Create and run these specs during QA of the task that delivers the behavior, including fixes. Use a short Polish title for each new scenario. Preserve the file path, Playwright project and full title of existing scenarios across reruns so their history stays connected. Run the affected specs against the actual candidate in this QA pass. A standalone browser script or a written walkthrough cannot populate the Playwright Test report. If the necessary browser setup, authorized path or preview is unavailable, state which criteria remain unverified and why.
+
 Check the linked OWNER FEEDBACK as well as the task acceptance criteria. Report what is actually observable/tested in this sprint; a planning goal/demo scenario is not proof of delivery. Do not modify docs/feedback.md, docs/feedback/, docs/summary-sprint*.md or docs/application-version.json.
 
 Check the current task against EVERY acceptance criterion and the architect's contracts. Work in the task workspace only. You may add tests under the task's ownedPaths and execute local checks; do not rewrite the implementation to hide bugs. Check happy paths, invalid inputs, authorization where applicable, regressions and integration edges. For React changes check type safety, behavior, accessibility and build; use browser tests only if actually available and executed. Do not claim browser coverage from a build. Never modify factory state/history, source outside ownedPaths, push, deploy or access production secrets. The host executes declared commands independently after your changes.

@@ -59,7 +59,7 @@ internal static class FactoryCli
                 throw new FileNotFoundException("Factory not initialized. Use init --root <factory directory>.");
             var options = Json.Parse<FactoryOptions>(File.ReadAllText(Path.Combine(store.Root, "factory.json")));
             if (options.PiCliPath is not null) options.PiCliPath = Path.GetFullPath(options.PiCliPath, store.Root);
-            if (flags.TryGetValue("parallel", out var parallel)) options.MaxParallelDevelopers = ParseInt(parallel, 1, 16);
+            if (flags.TryGetValue("parallel", out var parallel)) options.MaxParallelDevelopers = ParseInt(parallel, 1, FactoryOptions.DeveloperLimit);
             if (flags.TryGetValue("max-sprints", out var maxSprints)) options.MaxSprints = ParseInt(maxSprints, 1, 20);
             if (flags.TryGetValue("tasks-per-sprint", out var tasksPerSprint)) options.MaxTasksPerSprint = ParseInt(tasksPerSprint, 1, 100);
             if (flags.TryGetValue("log-reviews", out var logReviews)) options.MaxLogAnalysesPerRun = ParseInt(logReviews, 0, 20);
@@ -92,7 +92,7 @@ internal static class FactoryCli
                         planned.Goal = importedGoal;
                         var plan = Json.Parse<FactoryPlan>(await File.ReadAllTextAsync(planFile!, ct));
                         PlanValidator.Validate(plan);
-                        foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; }
+                        foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false; }
                         planned.Plan = plan;
                         planned.CodeQuality = null;
                         planned.Sprints = [];
@@ -592,7 +592,7 @@ internal static class FactoryCli
         init [--root <factory>]          Initialize config and agent roles (no overwrite)
         create <project> [--goal "..."]  Optional initial goal, or --goal-file path
         start [project] [--allow-exec]   Full pipeline; prompts unless --allow-exec or allowUnattendedStart is set
-              [--parallel 2] [--max-sprints 5] [--tasks-per-sprint 6]
+              [--parallel 1..5] [--max-sprints 5] [--tasks-per-sprint 6]
               [--foreground] [--no-log-agent] [--log-reviews 3]
         launch <project> [--allow-exec]  Run accepted app without planning; same runtime/log-agent flags
         stop <project>                  Request owned-session shutdown, no PID/name/port kills
@@ -600,7 +600,7 @@ internal static class FactoryCli
         analyze-logs <project> --allow-exec  One explicit log review after stop (tokens)
               Quality bugs retry automatically; --retry-failed is for interrupted/infrastructure work
         plan <project> [--file plan.json] Advanced: Architect only or manual plan import
-        run <project> --allow-exec       Advanced: execute implementation only (no BA/deployer)
+        run <project> --allow-exec [--parallel 1..5]  Implementation only (no BA/deployer)
         quality <project> --allow-exec  Refresh Code Quality reports; no deployment or test rerun
         status [project]                Saved stages/tasks/runtime (no model calls)
         report <project>                Export/refresh the completed project's HTML report (no model calls)

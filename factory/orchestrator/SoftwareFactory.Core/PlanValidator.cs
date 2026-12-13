@@ -65,5 +65,11 @@ public static class PlanValidator
     public static bool PathsOverlap(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase)
         || a.StartsWith(b + "/", StringComparison.OrdinalIgnoreCase) || b.StartsWith(a + "/", StringComparison.OrdinalIgnoreCase);
 
-    public static bool Conflicts(WorkItem a, WorkItem b) => a.OwnedPaths.Any(x => b.OwnedPaths.Any(y => PathsOverlap(x, y)));
+    // The host grants every attempt access to browser tests. Only an explicit claim on
+    // that directory (or on one of its files) reserves it for scheduling purposes.
+    private static IEnumerable<string> Reservations(WorkItem task) => task.OwnedPaths.Where(path =>
+        !path.Equals("tests/browser", StringComparison.OrdinalIgnoreCase)
+        || !task.PreGrantedPaths.Contains(path, StringComparer.OrdinalIgnoreCase));
+
+    public static bool Conflicts(WorkItem a, WorkItem b) => Reservations(a).Any(x => Reservations(b).Any(y => PathsOverlap(x, y)));
 }

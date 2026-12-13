@@ -13,6 +13,7 @@ public sealed class ProjectWideAccessTests
         using var f = new Fixture();
         var first = f.Plan.Tasks[0];
         var second = Fixture.Task("task-102");
+        first.OwnedPaths.Add("tests/backend/Shared.cs");
         second.OwnedPaths.Add("tests/backend/Shared.cs");
         f.Plan.Tasks.Add(second);
         var project = f.Store.ProjectPath("proj1");

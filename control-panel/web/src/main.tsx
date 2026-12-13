@@ -1,18 +1,32 @@
+/// <reference types="vite/client" />
 import { StrictMode, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
 import { Kanban } from './Kanban';
 import { QualityPanel } from './QualityPanel';
-import { TestReportPanel } from './TestReportPanel';
-import { UsagePanel, UsageSummary } from './UsagePanel';
+import { RequirementsPanel } from './RequirementsPanel';
+import { ScenarioReportPanel, TestReportPanel } from './TestReportPanel';
+import { price, shortPrice, tokenMillions, tokens, UsagePanel, UsageSummary } from './UsagePanel';
 import { SettingsPage } from './SettingsPage';
 import { AuthGate } from './AuthGate';
+import { ThemePicker, ThemeProvider } from './Theme';
+import { AgentAvatar, FactoryMark } from './AgentArt';
+import { CommunicationMap } from './CommunicationMap';
+import '@fontsource-variable/inter';
 import './style.css';
+import './workspace.css';
+import './communication.css';
+import './theme.css';
 
 const glyphs = {
-  logo: 'M3 21V8l6 4V8l6 4V3h4v18H3Zm4-5h1m3 0h1m3 0h1', overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  logout: 'M10 4H4v16h6M10 12h11m-5-5 5 5-5 5',
+  panel: 'M3 6q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2ZM9 4v16',
+  refresh: 'M20 5v6h-6M4 19v-6h6M5 9a7.5 7.5 0 0 1 13-3l2 4M4 14l2 4a7.5 7.5 0 0 0 13-3',
   projects: 'M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11H3V7Z', agents: 'M8 4h8m-4 0v3M4 10H2v6h2m16-6h2v6h-2M4 8h16v11H4z M8 13h1m6 0h1',
   sprint: 'm12 2-7 12h6l-1 8 9-12h-6l1-8', runtime: 'M3 12h4l3-7 4 14 3-7h4',
+  tokens: 'm12 3 10 5-10 5L2 8l10-5ZM2 12l10 5 10-5M2 16l10 5 10-5',
+  cost: 'M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15V8m0 4h-4a2 2 0 1 0 0 4h4',
   arrow: 'M4 12h15m-6-6 6 6-6 6', left: 'M20 12H5m6-6-6 6 6 6', plus: 'M12 5v14M5 12h14', close: 'm6 6 12 12M18 6 6 18', clock: 'M12 7v5l3 2 M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z',
   search: 'M16 16l5 5M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z', chevron: 'm6 9 6 6 6-6', lock: 'M6 11h12v10H6z M8 11V7a4 4 0 0 1 8 0v4',
   settings: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
@@ -109,6 +123,7 @@ function usePolling<T>(path: string | null) {
 }
 
 const selfFixHistoryPath = '#/self-fix/history';
+const grafanaEnabled = import.meta.env.VITE_FACTORY_GRAFANA === '1';
 
 const nav = [
   { path: '#/', label: 'Przegląd', icon: 'overview' },
@@ -156,31 +171,58 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     return () => controller.abort();
   }, []);
   const data = overview.value;
+  const agents = data ? agentsWithSelfFix(data) : [];
+  const activeRoles = agents.filter(agent => agent.invocations.length > 0).length;
   const observedJob = data?.jobs.find(job => job.id === submittedJob?.id);
   const pendingJob = submittedJob && !observedJob ? submittedJob : undefined;
   const jobs = pendingJob ? [pendingJob, ...(data?.jobs ?? [])] : data?.jobs ?? [];
   useEffect(() => {
     if (observedJob) setSubmittedJob(undefined);
   }, [observedJob]);
-  const active = data?.agents.reduce((sum, role) => sum + role.invocations.length, 0) ?? 0;
+  const [collapsed, setCollapsed] = useState(false);
+  const recentlyUpdated = data?.projects.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 5);
+  const signOut = () => logout().catch(err => notify('Nie udało się wylogować', errorText(err), 'error'));
   const stage = name ? 'Szczegóły projektu' : page === 'selfFixHistory' ? 'Historia Self Fix' : page === 'settings' ? 'Ustawienia' : page === 'agents' ? 'Agenty' : page === 'projects' ? 'Projekty' : 'Przegląd';
   const create = () => setModal({ action: 'create' });
-  return <div className="app-shell">
+  return <div className={collapsed ? 'app-shell collapsed' : 'app-shell'}>
     <a className="skip" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>Przejdź do treści</a>
     <aside className="sidebar">
-      <a className="brand" href="#/"><span className="brand-icon"><Icon name="logo" /></span><span>SoftwareFactory<small>PANEL OPERACYJNY</small></span></a>
-      <nav aria-label="Nawigacja główna">
-        <p className="nav-label">OBSZAR ROBOCZY</p>
-        {nav.map(item => <a key={item.icon} href={item.path} aria-current={(item.path === selfFixHistoryPath ? page === 'selfFixHistory' : page === item.icon) ? 'page' : undefined}><Icon name={item.icon} size={18} />{item.label}</a>)}
+      <a className="brand" href="#/" aria-label="SoftwareFactory"><FactoryMark/><span>Software<span>Factory</span></span></a>
+      <nav aria-label="Nawigacja główna" style={grafanaEnabled ? { flexWrap: 'wrap' } : undefined}>
+        <p className="nav-label">Menu</p>
+        {nav.map(item => <a key={item.icon} href={item.path} title={item.label} aria-label={item.label} aria-current={(item.path === selfFixHistoryPath ? page === 'selfFixHistory' : page === item.icon) ? 'page' : undefined}>
+          <Icon name={item.icon} size={19} /><span>{item.label}</span>
+        </a>)}
+        {grafanaEnabled && <a href="/api/grafana/" target="_blank" rel="noopener noreferrer" aria-label="Grafana" title="Grafana (nowa karta)">
+          <Icon name="runtime" size={19} /><span>Grafana</span>
+        </a>}
       </nav>
-      <div className="sidebar-footer"><span className="version">V2</span><span>Konsola fabryki<small>ŚRODOWISKO LOKALNE</small></span></div>
+      {!!recentlyUpdated?.length && <div className="recent-projects">
+        <p className="nav-label">Ostatnie projekty</p>
+        {recentlyUpdated.map(project => <a key={project.name} href={href(project.name)} aria-label={'Otwórz projekt ' + project.name}
+          aria-current={project.name === name ? 'page' : undefined}>
+          <ProjectIcon project={project}/><span>{project.displayName ?? project.name}</span>
+        </a>)}
+      </div>}
+      <div className="sidebar-footer">
+        <ThemePicker />
+        <span className="user-avatar" aria-hidden="true">{account.username.slice(0, 2).toUpperCase()}</span>
+        <span className="account-name" title={account.username}>{account.username}<small>{account.isAdmin ? 'Administrator' : 'Operator'}</small></span>
+        <button type="button" className="plain-icon" aria-label="Wyloguj" title="Wyloguj" onClick={signOut}><Icon name="logout" size={18}/></button>
+      </div>
     </aside>
     <div className="workbench">
-      <header className="topbar"><span>Fabryka <span className="slash">/</span> <strong>{stage}</strong></span>
+      <header className="topbar"><div className="breadcrumbs">
+        <button type="button" className="plain-icon" onClick={() => setCollapsed(!collapsed)}
+          aria-label={collapsed ? 'Rozwiń menu' : 'Zwiń menu'} aria-expanded={!collapsed}><Icon name="panel" size={19}/></button>
+        <a href="#/">Fabryka</a><Icon name="chevron" size={14}/><strong>{stage}</strong>
+      </div>
         <div className="topbar-session">
-          <span className="connection"><span className={`dot ${data && !overview.error ? 'online' : ''}`} />{overview.error ? 'Brak połączenia' : data ? `Odczyt ${time(data.sampledAt)}` : 'Łączenie…'}</span>
-          <strong className="account-name" title={account.username}>{account.username}</strong>
-          <button type="button" className="button" onClick={() => logout().catch(err => notify('Nie udało się wylogować', errorText(err), 'error'))}>Wyloguj</button>
+          <ThemePicker />
+          <span className="connection"><span className={`dot ${data && !overview.error ? 'online' : ''}`} />{overview.error ? 'Brak połączenia' : data ? `Odczyt o ${time(data.sampledAt)}` : 'Łączenie…'}</span>
+          <button className="plain-icon refresh" title="Odśwież dane" aria-label="Odśwież dane" onClick={() => {
+            overview.refresh.current(); server.refresh.current(); detail.refresh.current();
+          }}><Icon name="refresh" size={17}/></button>
         </div>
       </header>
       <main id="main-content" tabIndex={-1}>
@@ -205,25 +247,23 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
             }} />
             : !detail.error && <p className="empty">Wczytuję projekt…</p>}
         </> : page === 'selfFixHistory' ? <SelfFixHistoryPage notify={notify} /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
-          <div className="page-head"><div><p className="eyebrow">SOFTWARE FACTORY / V2</p>
+          <div className="page-head"><div>
             <h1>{page === 'overview' ? 'Centrum operacyjne' : stage}</h1>
-            <p className="subtitle">{page === 'agents' ? 'Role fabryki i zaobserwowana aktywność w projektach.' : 'Stan projektów, sprintów i aplikacji w jednym miejscu.'}</p>
-          </div>{page === 'agents' && account.isAdmin && <a className="button" href="#/settings">Ustawienia modeli</a>}
+            {page === 'agents' && data && <p className="subtitle agent-counts">
+              <span>Cała fabryka</span><span>{activeRoles > 0 && <i className="dot"/>}Aktywne role <strong>{activeRoles}/{agents.length}</strong></span>
+            </p>}
+          </div>{page === 'agents' && account.isAdmin && <a className="button" href="#/settings"><Icon name="settings" size={16}/>Ustawienia modeli</a>}
           {page !== 'agents' && data && <div className="page-actions">
             <button className="button primary" disabled={!data.controlsEnabled || !!overview.error} onClick={create}><Icon name="plus" size={17} />Nowy projekt</button>
             {!data.controlsEnabled && <p>Tryb tylko do odczytu. Na Windows uruchom <code>start-panel.cmd</code>, aby włączyć sterowanie.</p>}
           </div>}</div>
           {data ? <>
-            {page === 'overview' && <div className="stats">
-              <Metric icon="projects" label="Projekty" count={data.projects.length} caption="w katalogu fabryki" />
-              <Metric icon="agents" label="Wywołania agentów" count={active} caption="zaobserwowane w toku" />
-              <Metric icon="sprint" label="Sprinty" count={data.projects.reduce((sum, p) => sum + p.sprintCount, 0)} caption="łącznie we wszystkich projektach" />
-              <Metric icon="runtime" label="Aplikacje działające" count={data.projects.filter(p => runtimeStatus(p.runtime) === 'running').length} caption="z działającym supervisorem" />
-            </div>}
+            {page === 'overview' && <FactoryMetrics data={data} />}
+            {page !== 'projects' && <CommunicationMap key={page} agents={agents} communications={data.communications} projects={data.projects} overview={page === 'overview'}/>}
+            {page === 'agents' && <Agents agents={agents} />}
+            {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} />}
             {page === 'overview' && <ServerStatus metrics={server.value} error={server.error} />}
             {page !== 'projects' && <SelfFixActivity status={data.selfFix} historyCount={data.selfFixHistoryCount} />}
-            {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} />}
-            {page !== 'projects' && <Agents agents={data.agents} />}
             {page !== 'agents' && <Jobs jobs={data.jobs.slice(0, 10)} />}
             {!data.controlsEnabled && <p className="mode"><Icon name="lock" size={16} /> Tryb tylko do odczytu. Sterowanie włącza operator serwera.</p>}
           </> : !overview.error && <p className="empty">Wczytuję dane fabryki…</p>}
@@ -239,8 +279,37 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
   </div>;
 }
 
-function Metric({ icon, label, count, caption }: { icon: IconName; label: string; count: number; caption: string }) {
-  return <div className="metric"><div className="metric-head"><span className="tile-icon"><Icon name={icon} size={18} /></span><span>{label}</span></div><strong>{count}</strong><small>{caption}</small></div>;
+function FactoryMetrics({ data }: { data: Overview }) {
+  const { projects, factoryUsage: usage, factoryUsagePartial: partial } = data;
+  return <section className="stats" aria-label="Podsumowanie fabryki">
+    <Metric icon="tokens" label="Tokeny łącznie" count={tokenMillions(usage.totalTokens)}
+      title={usage.totalTokens === null ? 'Brak zapisanej liczby tokenów' : `Wszystkie projekty · ${tokens(usage.totalTokens)} tokenów`}
+      partial={partial || usage.tokenRecords < usage.records} />
+    <Metric icon="cost" label="Koszt wg Pi" count={usage.costUsd === null ? '—' : shortPrice(usage.costUsd)}
+      title={usage.costUsd === null ? 'Brak zapisanych kwot' : `Wszystkie projekty · ${price(usage.costUsd)} · Kwota może obejmować wyceny Pi.`}
+      partial={partial || usage.costRecords < usage.records} />
+    <Metric icon="projects" label="Projekty" count={projects.length} />
+    <Metric icon="sprint" label="Sprinty" count={projects.reduce((sum, p) => sum + p.sprintCount, 0)} />
+    <Metric icon="runtime" label="Działające aplikacje" count={projects.filter(p => runtimeStatus(p.runtime) === 'running').length} />
+  </section>;
+}
+
+function Metric({ icon, label, count, title, partial }: {
+  icon: IconName; label: string; count: number | string; title?: string; partial?: boolean;
+}) {
+  return <div className={'metric metric-' + icon} title={title}>
+    <span className="tile-icon"><Icon name={icon} size={22} /></span>
+    <span className="metric-label">{label}</span>
+    <strong>{count}</strong>
+    {partial && <small>Dane częściowe</small>}
+  </div>;
+}
+
+function ProjectIcon({ project }: { project: Project }) {
+  const hue = Array.from(project.name).reduce((sum, letter) => sum + letter.charCodeAt(0) * 13, 0) % 360;
+  return <span aria-hidden="true" className="project-icon" style={{ backgroundColor: `light-dark(hsl(${hue} 72% 95%), hsl(${hue} 38% 23%))`, color: `light-dark(hsl(${hue} 46% 35%), hsl(${hue} 78% 82%))` }}>
+    {(project.displayName || project.name).slice(0, 1).toUpperCase()}
+  </span>;
 }
 
 const selfFixPhases: Record<string, string> = {
@@ -248,17 +317,41 @@ const selfFixPhases: Record<string, string> = {
   diagnosing: 'Diagnozuje blokadę', planning: 'Planuje naprawę', repairing: 'Przygotowuje poprawkę',
   retrying: 'Ponawia naprawę za 30 sekund', blocked: 'Naprawa zatrzymana — wymaga sprawdzenia', awaitingSync: 'Poprawka czeka na synchronizację',
   verifying: 'Weryfikuje poprawkę', publishing: 'Synchronizuje z GitHubem', deploying: 'Wdraża poprawkę',
-  resuming: 'Wznawia sprint', forwarding: 'Przekazuje feedback Developerowi',
+  resuming: 'Wznawia sprint', forwarding: 'Przekazuje naprawę Architektowi do konsultacji z BA',
 };
 const selfFixWorkingPhases = new Set(['preparing', 'diagnosing', 'planning', 'repairing', 'verifying', 'retrying', 'publishing', 'deploying', 'resuming', 'forwarding']);
+
+function selfFixActivityState(status: SelfFixStatus | null | undefined, now: number) {
+  if (!status) return { stale: false, working: false };
+  const timestamp = Date.parse(status.nextCheckAt ?? status.updatedAt);
+  const stale = !Number.isFinite(timestamp) || now - timestamp > (status.nextCheckAt ? 15_000 : 51 * 60_000);
+  return { stale, working: !stale && selfFixWorkingPhases.has(status.phase) };
+}
+
+function agentsWithSelfFix({ agents, selfFix }: Overview): Agent[] {
+  // The repair service reports outside the project journal. Waiting retains the previous incident.
+  if (!selfFix?.project || !selfFixActivityState(selfFix, Date.now()).working) return agents;
+  const { project, sprint, task, updatedAt } = selfFix;
+  return agents.map(agent => {
+    if (agent.id !== 'selffix' || agent.invocations.some(call => call.project === project)) return agent;
+    return { ...agent, invocations: [...agent.invocations, {
+      id: `self-fix:${project}:${sprint}:${task}`, project, sprintId: sprint, taskId: task, startedAt: null, lastAt: updatedAt,
+    }] };
+  });
+}
+
 const selfFixOutcomes: Record<string, string> = {
   noIssues: 'Brak zablokowanych sprintów do analizy', detected: 'Wykryto zablokowany sprint',
   noChange: 'Analiza zakończona bez zmiany kodu', verified: 'Poprawka przeszła weryfikację',
   failed: 'Przebieg zakończył się błędem', awaitingSync: 'Poprawka zweryfikowana, czeka na synchronizację',
   awaitingRouterApproval: 'Testy routera przeszły. Poprawka czeka na akceptację operatora.',
   resumed: 'Poprawka wdrożona, sprint wznowiony', superseded: 'Sprint zmienił stan przed publikacją',
-  handedOff: 'Feedback przekazany Developerowi, wznowienie zlecone',
-  alreadyForwarded: 'Zadanie wykorzystało automatyczne wznowienie z feedbackiem',
+  handedOff: 'Zlecono naprawę Architektowi · wymagana decyzja BA',
+  alreadyForwarded: 'Zlecono już automatyczne wznowienie tego zadania',
+};
+const selfFixOwners = {
+  factory: 'Self Fix · kod fabryki', project: 'Architekt projektu · decyzję biznesową podejmuje BA',
+  provider: 'Dostawca usługi', operator: 'Operator',
 };
 const selfFixInterventionOutcomes = new Set(['noChange', 'failed', 'alreadyForwarded', 'awaitingSync', 'awaitingRouterApproval']);
 
@@ -270,8 +363,7 @@ function SelfFixActivity({ status, historyCount }: { status?: SelfFixStatus | nu
   }, []);
   const next = status?.nextCheckAt ? Date.parse(status.nextCheckAt) : null;
   const seconds = next === null ? null : Math.max(0, Math.ceil((next - now) / 1000));
-  const stale = status && (next === null ? now - Date.parse(status.updatedAt) > 51 * 60_000 : now - next > 15_000);
-  const working = status && !stale && selfFixWorkingPhases.has(status.phase);
+  const { stale, working } = selfFixActivityState(status, now);
   return <section className="panel server-status" aria-labelledby="self-fix-activity">
     <div className="section-head"><div><h2 id="self-fix-activity">Self Fix</h2>
       <p>{!status ? 'Brak odczytu z usługi Self Fix' : status.mode === 'monitor' ? 'Monitorowanie sprintów' : 'Automatyczne naprawy fabryki'}</p>
@@ -304,6 +396,13 @@ function SelfFixHistoryPage({ notify }: {
   notify: (title: string, detail?: string, tone?: PanelNotification['tone']) => void;
 }) {
   const history = usePolling<SelfFixHistoryEntry[]>('/self-fix/history');
+  function decisionSteps(entry: SelfFixHistoryEntry) {
+    return [
+      { label: 'Przyczyna', value: entry.diagnosis },
+      { label: 'Plan naprawy', value: entry.plan },
+      { label: 'Odpowiedzialność', value: entry.owner && selfFixOwners[entry.owner] },
+    ].filter(step => step.value);
+  }
   async function copyLog(entry: SelfFixHistoryEntry, outcome: string) {
     const text = [
       'Historia Self Fix',
@@ -314,6 +413,7 @@ function SelfFixHistoryPage({ notify }: {
       entry.attempts > 0 ? `Próba: ${entry.attempts}` : '',
       `Wynik: ${selfFixInterventionOutcomes.has(entry.outcome) ? 'Wymaga interwencji · ' : ''}${outcome}`,
       entry.summary,
+      ...decisionSteps(entry).map(step => `${step.label}:\n${step.value}`),
       entry.problem ? `Błąd blokujący sprint:\n${entry.problem}` : '',
       entry.files.length ? `Zmienione pliki:\n${entry.files.map(file => `- ${file}`).join('\n')}` : '',
     ].filter(Boolean).join('\n');
@@ -333,7 +433,9 @@ function SelfFixHistoryPage({ notify }: {
       {!history.value ? !history.error && <p className="panel empty">Wczytuję historię…</p> :
         history.value.length === 0 ? <p className="panel empty">Nie ma jeszcze zapisanych decyzji.</p> :
           <ul className="self-fix-history" role="list">{history.value.map((entry, index) => {
-            const outcome = selfFixOutcomes[entry.outcome] ?? entry.outcome;
+            const outcome = entry.outcome === 'handedOff' && !entry.owner
+              ? 'Zlecono wznowienie z uwagami Self Fix' : selfFixOutcomes[entry.outcome] ?? entry.outcome;
+            const steps = decisionSteps(entry);
             const requiresIntervention = selfFixInterventionOutcomes.has(entry.outcome);
             const tone = requiresIntervention ? 'red'
               : ['resumed', 'verified'].includes(entry.outcome) ? 'green'
@@ -353,8 +455,12 @@ function SelfFixHistoryPage({ notify }: {
                 </div>
               </div>
               <span className={`badge self-fix-badge ${tone}`}><span className="dot" />{requiresIntervention ? 'Wymaga interwencji' : outcome}</span>
-              {entry.outcome === 'awaitingRouterApproval' && <p className="self-fix-entry-context">{outcome}</p>}
+              {requiresIntervention && <p className="self-fix-entry-context">{outcome}</p>}
               <p className="self-fix-entry-summary">{entry.summary}</p>
+              {steps.length > 0 && <details className="self-fix-path">
+                <summary className="section-toggle">{entry.diagnosis && entry.plan ? 'Diagnoza i plan naprawy' : 'Szczegóły decyzji'}</summary>
+                <dl>{steps.map(step => <div key={step.label}><dt>{step.label}</dt><dd>{step.value}</dd></div>)}</dl>
+              </details>}
               {entry.problem && <div className="self-fix-entry-problem">
                 <h3>Błąd blokujący sprint</h3>
                 <p>{entry.problem}</p>
@@ -397,13 +503,13 @@ function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
   const visible = projects.filter(project =>
     project.displayName?.toLowerCase().includes(search) || project.name.toLowerCase().includes(search));
   return <section className="panel" aria-labelledby="project-list">
-    <div className="section-head"><div><h2 id="project-list">Projekty</h2><p>Kliknij nazwę, aby zobaczyć szczegóły projektu.</p>
+    <div className="section-head"><div><h2 id="project-list">Projekty</h2>
       <p className="project-table-mobile-hint">Przewiń tabelę w bok, aby zobaczyć wszystkie kolumny.</p></div>
       <label className="search"><Icon name="search" size={17} /><input type="search" aria-label="Szukaj projektu" placeholder="Szukaj projektu…" value={query} onChange={event => setQuery(event.target.value)} /></label></div>
     {visible.length ? <div className="table-scroll project-table-scroll" role="region" aria-label="Tabela projektów" tabIndex={0}><table className="project-table">
       <thead><tr><th scope="col">Projekt</th><th scope="col">Stan procesu</th><th scope="col">Zadania / błędy / sprinty</th><th scope="col">Tokeny / koszt wg Pi</th><th scope="col">Aplikacja</th><th scope="col">Wersja</th></tr></thead>
       <tbody>{visible.map(project => <tr key={project.name}>
-        <td><a className="project-link" href={href(project.name)}><span className="tile-icon"><Icon name="projects" size={16} /></span><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
+        <td><a className="project-link" href={href(project.name)}><ProjectIcon project={project}/><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
         <td><ProcessBadge project={project} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
         <td className="project-counts" title="Unikalne zadania z planu i historii sprintów; błędy z rejestru projektu, w tym rozwiązane; wszystkie zapisane sprinty.">
           <strong>{project.taskCount} / {project.bugCount} / {project.sprintCount}</strong>
@@ -419,11 +525,19 @@ function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
 }
 
 function Agents({ agents }: { agents: Agent[] }) {
-  return <section className="panel" aria-labelledby="agent-list">
-    <div className="section-head"><div><h2 id="agent-list">Agenty</h2><p>Konfiguracja modelu i reasoning oraz aktywność z dziennika. Ostatni model może pochodzić z wcześniejszej konfiguracji.</p></div></div>
-    <div className="agent-grid">{agents.map(agent => <article className="agent" key={agent.id}>
+  const [onlyActive, setOnlyActive] = useState(false);
+  const visible = agents.filter(agent => !onlyActive || agent.invocations.length > 0);
+  return <section className="directory" aria-labelledby="agent-list">
+    <div className="directory-head"><h2 id="agent-list">Zespół agentów</h2>
+      <div className="switch-group">
+        <button aria-pressed={!onlyActive} onClick={() => setOnlyActive(false)}>Wszystkie</button>
+        <button aria-pressed={onlyActive} onClick={() => setOnlyActive(true)}>Aktywne</button>
+      </div>
+    </div>
+    {!visible.length && <p className="empty panel">Brak agentów w tej grupie.</p>}
+    <div className="agent-grid">{visible.map(agent => <article className="agent" key={agent.id}>
       <div className="agent-head">
-        <span className="tile-icon"><Icon name="agents" size={18} /></span>
+        <span className="tile-icon"><AgentAvatar role={agent.id} working={agent.invocations.length > 0}/></span>
         <div className="agent-identity">
           <h3>{agent.name}</h3>
           {agent.invocations.length > 0 ? <Badge status="running" text={`Pracuje: ${agent.invocations.length}`} />
@@ -561,7 +675,15 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
         </div>
       </section>
     </div>
-    <details className="panel inset goal"><summary className="section-toggle">Plan wdrożenia stage</summary>
+    <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
+    <RequirementsPanel areas={data.requirements} cards={board.cards} />
+    <Kanban project={project.name} cards={board.cards} submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
+    <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
+      canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
+      canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
+    <ScenarioReportPanel report={data.testReport} cards={board.cards} />
+    <TestReportPanel report={data.testReport} bugs={board.bugs} feedbackIncomplete={Boolean(data.feedbackError)} />
+    <details className="panel inset goal stage-plan"><summary className="section-toggle">Plan wdrożenia stage</summary>
       <p>Stan stage: <strong>{data.stageRuntime?.alive && data.stageRuntime.status === 'running' ? 'Uruchomiona' : data.stageRuntime?.status === 'failed' ? 'Błąd uruchomienia' : data.stageRuntime?.status === 'starting' && data.stageRuntime.alive ? 'Uruchamianie' : 'Nie działa'}</strong>{data.stageRuntime?.version && <> · wersja {data.stageRuntime.version}</>}</p>
       {data.stagePlanError && <p className="notice">Nie udało się przygotować planu stage: {data.stagePlanError}</p>}
       {data.stageRuntime?.error && <p className="notice">{data.stageRuntime.error}</p>}
@@ -570,12 +692,6 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
         <ul>{data.stagePlan.map(service => <li key={service.name}><strong>{service.name}</strong> · {service.executable} · katalog: {service.workingDirectory} · kontrola: {service.healthUrl}{service.proxyHealthUrl && <> · kontrola proxy: {service.proxyHealthUrl}</>}</li>)}</ul></>
         : <p className="muted">Brak planu stage. Wdrożeniowiec przygotuje go podczas kolejnego przygotowania wdrożenia.</p>}
     </details>
-    <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
-    <Kanban project={project.name} cards={board.cards} submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
-    <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
-      canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
-      canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
-    <TestReportPanel report={data.testReport} bugs={board.bugs} feedbackIncomplete={Boolean(data.feedbackError)} />
     <UsagePanel report={data.usage} />
     <details className="panel sprint-history"><summary className="section-head section-toggle"><h2>Historia sprintów <span className="count">{sprints.length}</span></h2></summary>
       {sprints.length ? sprints.map(sprint => <SprintRow key={sprint.id} sprint={sprint} project={project.name} bugs={bugs} />) : <p className="empty">Brak zapisanych sprintów dla tego projektu.</p>}
@@ -925,5 +1041,7 @@ function CommandDialog({ action, name, close, submitted }: { action: Action; nam
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode>
-  <AuthGate>{(account, logout) => <App account={account} logout={logout} />}</AuthGate>
+  <ThemeProvider>
+    <AuthGate>{(account, logout) => <App account={account} logout={logout} />}</AuthGate>
+  </ThemeProvider>
 </StrictMode>);

@@ -1,8 +1,16 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace SoftwareFactory.Core;
 
-public sealed record WorkspaceSnapshot(string Root, Dictionary<string, string> BaseHashes, string? ReworkFrom = null);
+public sealed record WorkspaceSnapshot(string Root, Dictionary<string, string> BaseHashes, string? ReworkFrom = null)
+{
+    public List<string> RefreshPaths { get; } = [];
+    internal bool RejectedReferences { get; init; }
+}
+internal sealed class ConcurrentEditException(string path) : Exception(
+    $"Integration conflict: a parallel task changed {path}. Reapply this task to the latest accepted source and preserve the other task's changes.");
 public sealed class UnownedPathException(string taskId, string path) : InvalidOperationException($"{taskId} changed unowned path: {path}")
 {
     public string Path { get; } = path;
@@ -16,9 +24,24 @@ public sealed class WorkspaceManager(FactoryStore store)
         { "bin", "obj", "node_modules", "dist", "build", ".git", ".factory", ".pi", "coverage", ".next",
           "App_Data", ".artifacts", "test-results", "playwright-report" };
 
-    public WorkspaceSnapshot Create(string project, WorkItem task, string? reworkFrom = null)
+    public WorkspaceSnapshot Create(string project, WorkItem task, string? reworkFrom = null,
+        IReadOnlyDictionary<string, string?>? acceptedChanges = null)
+        => CreateSnapshot(project, task, reworkFrom, acceptedChanges, null, false);
+
+    public static bool IsReworkConflict(WorkItem task) =>
+        !string.IsNullOrWhiteSpace(task.ReworkWorkspace) && task.Error is { } error
+        && Regex.IsMatch(error, @"\ARework conflict: \S(?:[^\r\n]*\S)? changed in the accepted project\. Inspect the rejected workspace before retrying\.\z",
+            RegexOptions.NonBacktracking);
+
+    internal WorkspaceSnapshot Reconcile(ProjectState state, WorkItem task, bool reviewOnly,
+        IReadOnlyDictionary<string, string?>? acceptedChanges = null)
+        => CreateSnapshot(state.Name, task, task.ReworkWorkspace, acceptedChanges, state, reviewOnly);
+
+    private WorkspaceSnapshot CreateSnapshot(string project, WorkItem task, string? reworkFrom,
+        IReadOnlyDictionary<string, string?>? acceptedChanges, ProjectState? reconciliation, bool reviewOnly)
     {
-        var root = FactoryStore.SafePath(store.WorkspacePath(project, task.Id), $"attempt-{task.Attempts:D2}-{Guid.NewGuid():N}");
+        var targetTask = reviewOnly ? "self-fix-review" : task.Id;
+        var root = FactoryStore.SafePath(store.WorkspacePath(project, targetTask), $"attempt-{task.Attempts:D2}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
         var source = store.ProjectPath(project);
         var baseline = Hashes(source);
@@ -29,6 +52,7 @@ public sealed class WorkspaceManager(FactoryStore store)
             File.Copy(FactoryStore.SafePath(source, path), destination);
         }
         FactoryStore.AtomicWrite(Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root) + ".baseline.json"), Json.Serialize(baseline));
+        var snapshot = new WorkspaceSnapshot(root, baseline, reworkFrom) { RejectedReferences = reconciliation is not null };
         if (reworkFrom is not null)
         {
             FactoryStore.ValidateId(reworkFrom);
@@ -37,11 +61,32 @@ public sealed class WorkspaceManager(FactoryStore store)
             var previousBaseline = Json.Parse<Dictionary<string, string>>(File.ReadAllText(FactoryStore.SafePath(taskRoot, reworkFrom + ".baseline.json")));
             var previous = new WorkspaceSnapshot(previousRoot, new(previousBaseline, StringComparer.OrdinalIgnoreCase));
             var changes = Changes(previous, task); // reject unowned changes, including changed metadata
-            foreach (var change in changes)
-                if (baseline.GetValueOrDefault(change.Path) != change.OriginalHash)
-                    throw new InvalidOperationException($"Rework conflict: {change.Path} changed in the accepted project. Inspect the rejected workspace before retrying.");
+            var history = reconciliation is null ? null : AcceptedReworkChanges(reconciliation, task);
             foreach (var change in changes)
             {
+                var current = baseline.GetValueOrDefault(change.Path);
+                if (current == change.OriginalHash) continue;
+                // Manual edits and mismatched baselines still block replay.
+                var acceptedNow = acceptedChanges is not null && acceptedChanges.TryGetValue(change.Path, out var accepted) && accepted == current;
+                var acceptedEarlier = history is not null && history.TryGetValue(change.Path, out var recorded)
+                    && recorded.OriginalHash == change.OriginalHash && recorded.NewHash == current;
+                if (!acceptedNow && !acceptedEarlier)
+                    throw new InvalidOperationException($"Rework conflict: {change.Path} changed in the accepted project. Inspect the rejected workspace before retrying.");
+                snapshot.RefreshPaths.Add(change.Path);
+            }
+            foreach (var change in changes)
+            {
+                if (snapshot.RefreshPaths.Contains(change.Path))
+                {
+                    if (reconciliation is not null && change.NewHash is not null)
+                    {
+                        // Reference only. This ignored directory is never integrated or used as source.
+                        var reference = FactoryStore.SafePath(root, $".artifacts/rejected-source/{change.Path}.txt");
+                        Directory.CreateDirectory(Path.GetDirectoryName(reference)!);
+                        File.Copy(FactoryStore.SafePath(previousRoot, change.Path), reference);
+                    }
+                    continue;
+                }
                 var target = FactoryStore.SafePath(root, change.Path);
                 if (change.NewHash is null) File.Delete(target);
                 else
@@ -51,7 +96,38 @@ public sealed class WorkspaceManager(FactoryStore store)
                 }
             }
         }
-        return new WorkspaceSnapshot(root, baseline, reworkFrom);
+        return snapshot;
+    }
+
+    // Only the orchestrator's most recent integration of a path can confirm the accepted bytes.
+    // A task name, a permission to edit, or an agent's own description is not proof of integration.
+    private Dictionary<string, FileChange> AcceptedReworkChanges(ProjectState state, WorkItem task)
+    {
+        var result = new Dictionary<string, FileChange>(StringComparer.Ordinal);
+        var completed = state.Plan!.Tasks.Where(t => t.Id != task.Id && t.Status == WorkStatus.Done)
+            .ToDictionary(t => t.Id, StringComparer.Ordinal);
+        var path = FactoryStore.SafePath(store.HistoryPath(state.Name), "events.jsonl");
+        if (!File.Exists(path)) return result;
+        foreach (var line in File.ReadLines(path))
+        {
+            if (!line.Contains("\"task.done\"", StringComparison.Ordinal)) continue;
+            using var json = JsonDocument.Parse(line);
+            var row = json.RootElement;
+            if (row.GetProperty("kind").GetString() != "task.done" || row.GetProperty("agent").GetString() != "orchestrator") continue;
+            var id = row.GetProperty("taskId").GetString();
+            if (!row.GetProperty("data").TryGetProperty("changedFiles", out var files) || files.ValueKind != JsonValueKind.Array) continue;
+            foreach (var file in files.EnumerateArray())
+            {
+                if (file.ValueKind == JsonValueKind.String) { result.Remove(file.GetString()!); continue; }
+                var change = file.Deserialize<FileChange>(Json.Options);
+                if (change?.Path is null) continue;
+                result.Remove(change.Path);
+                if (id is not null && completed.TryGetValue(id, out var owner) && owner.Execution.ChangedFiles.Contains(change.Path)
+                    && file.TryGetProperty("originalHash", out _) && file.TryGetProperty("newHash", out _))
+                    result[change.Path] = change;
+            }
+        }
+        return result;
     }
 
     // Compatibility for QA failures saved before checkpoint fields were introduced.
@@ -170,15 +246,21 @@ public sealed class WorkspaceManager(FactoryStore store)
     }
 
     public async Task IntegrateAsync(string project, WorkItem task, WorkspaceSnapshot workspace,
-        Func<Task> verifyAndSave, CancellationToken ct, IEnumerable<WorkItem>? completedTasks = null)
+        Func<Task> verifyAndSave, CancellationToken ct, IEnumerable<WorkItem>? completedTasks = null,
+        Dictionary<string, string?>? acceptedChanges = null)
     {
         var changes = Changes(workspace, task, completedTasks);
         if (changes.Count == 0) throw new InvalidOperationException($"{task.Id} produced no source changes.");
         var root = store.ProjectPath(project);
         var current = Hashes(root);
         foreach (var change in changes)
-            if (current.GetValueOrDefault(change.Path) != change.OriginalHash)
-                throw new InvalidOperationException($"Integration conflict: {change.Path}; canonical project changed since snapshot.");
+        {
+            var hash = current.GetValueOrDefault(change.Path);
+            if (hash == change.OriginalHash) continue;
+            if (acceptedChanges is not null && acceptedChanges.TryGetValue(change.Path, out var accepted) && accepted == hash)
+                throw new ConcurrentEditException(change.Path);
+            throw new InvalidOperationException($"Integration conflict: {change.Path}; canonical project changed since snapshot.");
+        }
         // A durable undo record supports recovery after a crash, before another run starts.
         var backup = new IntegrationBackup(task.Id, changes.ToDictionary(c => c.Path,
             c => c.OriginalHash is null ? null : Convert.ToBase64String(File.ReadAllBytes(FactoryStore.SafePath(root, c.Path)))));
@@ -207,6 +289,8 @@ public sealed class WorkspaceManager(FactoryStore store)
             File.Delete(transactionPath);
             throw;
         }
+        if (acceptedChanges is not null)
+            foreach (var change in changes) acceptedChanges[change.Path] = change.NewHash;
     }
 
     public string? Recover(string project)

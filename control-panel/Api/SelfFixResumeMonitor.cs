@@ -72,9 +72,15 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
     private bool SaveFeedback(ProjectState state, Request request, string feedback)
     {
         var task = state.Plan!.Tasks.Single(item => item.Id == request.Task);
-        var previous = task.Comments.FirstOrDefault(comment => comment.Author == AgentRole.SelfFix && comment.Kind == "changesRequested");
-        var id = $"self-fix-{request.Sprint}-{request.Attempts}";
-        if (previous is not null) return previous.Id == id;
+        const string reworkPrefix = "self-fix-rework-";
+        var rework = WorkspaceManager.IsReworkConflict(task);
+        var id = (rework ? reworkPrefix : "self-fix-") + $"{request.Sprint}-{request.Attempts}";
+        var previous = task.Comments.Where(c => c.Author == AgentRole.SelfFix && c.Kind == "changesRequested").ToArray();
+        // A busy queue can leave the same request pending after its comment was saved.
+        if (previous.Any(c => c.Id == id)) return true;
+        // Only a later rejected-workspace conflict can get one extra handoff per task.
+        if (previous.Length > 0 && (!rework || previous.Any(c => c.Attempt >= request.Attempts
+            || c.Id.StartsWith(reworkPrefix, StringComparison.Ordinal)))) return false;
 
         var comment = new TicketComment(id, DateTimeOffset.UtcNow, AgentRole.SelfFix, "changesRequested", feedback, request.Attempts);
         task.Comments.Add(comment);

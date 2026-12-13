@@ -35,6 +35,18 @@ def normalized(data):
     return data.replace(b"\r\n", b"\n")
 
 
+def build_cli(checkout, cache):
+    # ProtectHome=read-only also protects NuGet's default HTTP cache. A warm
+    # cache used to hide this until the vulnerability feed needed refreshing.
+    http_cache = cache / "nuget-http-cache"
+    http_cache.mkdir(mode=0o700, exist_ok=True)
+    if http_cache.is_symlink() or not http_cache.is_dir():
+        raise ValueError("Invalid NuGet cache directory")
+    env = {**os.environ, "NUGET_HTTP_CACHE_PATH": str(http_cache)}
+    return Path(subprocess.check_output(["node", str(checkout / "factory/cli-bootstrap.mjs")],
+                                        cwd=checkout, env=env, text=True, timeout=360).strip())
+
+
 def main():
     directory, base, commit, project, sprint, task, attempts = sys.argv[1:]
     if not all(ID.fullmatch(x) for x in (project, sprint, task)) or not all(REV.fullmatch(x) for x in (base, commit)):
@@ -106,8 +118,7 @@ def main():
         bundle_root.mkdir(exist_ok=True)
         bundle = bundle_root / commit
         if not bundle.exists():
-            cli = Path(subprocess.check_output(["node", str(checkout / "factory/cli-bootstrap.mjs")],
-                                              cwd=checkout, text=True, timeout=360).strip())
+            cli = build_cli(checkout, cache)
             if not cli.is_file() or not cli.resolve().is_relative_to(checkout.resolve()):
                 raise ValueError("CLI build did not return a bundle")
             staging = Path(tempfile.mkdtemp(prefix=".release-", dir=bundle_root))

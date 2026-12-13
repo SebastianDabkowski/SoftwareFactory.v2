@@ -1,0 +1,210 @@
+"""Regression tests. Uses synthetic incidents and never contacts Pi or a live project."""
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+SOURCE = Path(__file__).parent
+if os.name == "nt":
+    with patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}):
+        worker = runpy.run_path(str(SOURCE / "self-fix.py"))
+else:
+    worker = runpy.run_path(str(SOURCE / "self-fix.py"))
+deploy = runpy.run_path(str(SOURCE / "deploy-local.py"))
+
+
+class RepairTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cache = self.root / "state"
+        self.cache.mkdir()
+        (self.root / "factory.json").write_text("{}")
+        self.incident = ("project-a", "sprint-0002", "task-103", 5, "unclassified")
+        state = self.root / "projects/project-a/.factory/state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"status": "blocked",
+            "sprints": [{"id": "sprint-0002", "status": "blocked", "taskIds": ["task-103"]}],
+            "plan": {"tasks": [{"id": "task-103", "status": "failed", "attempts": 5,
+                                "error": "Qa blocked: invalid test identifier. password=private-value"}]}}))
+        self.state = state
+        self.decision = {}
+        self.phases = []
+
+    def propose(self, ask):
+        fn = worker["propose_repair"]
+        with patch.dict(fn.__globals__, ask_self_fix=ask):
+            return fn(self.root, self.root, self.incident, {}, self.phases.append, self.decision)
+
+    def test_application_finding_goes_to_architect_with_BA_without_patch(self):
+        before = self.state.read_bytes()
+        ask = Mock(side_effect=[{"diagnosis": "Client issue"}, {"owner": "project", "plan": "Check the form"},
+                                {"assignment": "Confirm with BA and test the form", "patch": "untrusted"}])
+        diff, _, assignment = self.propose(ask)
+        self.assertIsNone(diff)
+        self.assertEqual(self.phases, ["diagnosing", "planning", "forwarding"])
+        self.assertIn("Architekta", assignment)
+        self.assertIn("BA", assignment)
+        self.assertIn("task-103", assignment)
+        self.assertNotIn("untrusted", assignment)
+        self.assertNotIn("private-value", str(ask.call_args_list))
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.decision["owner"], "project")
+
+    def test_factory_retries_only_the_failed_prompt_on_the_same_base(self):
+        ask = Mock(side_effect=[{"diagnosis": "host issue"}, {"owner": "factory", "plan": "Fix host"},
+                                subprocess.TimeoutExpired("pi", 300), {"patch": "factory diff", "summary": "done"}])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.propose(ask)
+        self.decision["lastFailure"] = "timeout"
+        self.assertEqual(self.propose(ask), ("factory diff", "done", None))
+        self.assertEqual(self.phases, ["diagnosing", "planning", "repairing", "repairing"])
+        self.assertEqual(ask.call_args.args[-1]["previousAttempt"], "timeout")
+        self.assertEqual(ask.call_args.args[-1]["diagnosis"], "host issue")
+
+    def test_planning_accepts_structured_steps_without_copying_unrelated_fields(self):
+        steps = ["Porównaj wersje.", {"action": "Popraw kod. token=private-key", "patch": "private-patch"}]
+        for plan in (steps, {"steps": steps, "verification": ["Powtórz test."], "private": "private-data"}):
+            owner, text = worker["repair_plan"]({"owner": "project", "plan": plan})
+            self.assertEqual(owner, "project")
+            self.assertIn("Porównaj wersje. • Popraw kod.", text)
+            self.assertNotIn("private", text)
+            if isinstance(plan, dict):
+                self.assertIn("Powtórz test.", text)
+
+    def test_rejected_workspace_conflict_requires_architect_and_BA_on_the_same_task(self):
+        state = json.loads(self.state.read_text())
+        state["plan"]["tasks"][0]["error"] = (
+            "Rework conflict: tests/backend/CrmTestHost.cs changed in the accepted project. "
+            "Inspect the rejected workspace before retrying.")
+        self.state.write_text(json.dumps(state))
+        before = self.state.read_bytes()
+        self.assertEqual(list(worker["blocked_sprints"](self.root)), [self.incident])
+        for owner in ("operator", "factory", "project"):
+            self.phases.clear()
+            self.decision.clear()
+            proposal = {"owner": owner} if owner == "operator" else {"owner": owner, "plan": {"steps": ["Nadpisz plik."]}}
+            ask = Mock(side_effect=[{"diagnosis": "Konflikt CrmTestHost.cs"},
+                                     {**proposal, "patch": "unsafe"},
+                                     {"assignment": "Uzgodnij zakres testów z BA.", "patch": "unsafe"}])
+            diff, summary, assignment = self.propose(ask)
+            self.assertIsNone(diff)
+            if owner == "operator":
+                self.assertIn("Brakuje pola „plan”", summary)
+            self.assertEqual(self.decision["owner"], "project")
+            self.assertEqual(self.phases, ["diagnosing", "planning", "forwarding"])
+            self.assertIn("Architekta", assignment)
+            self.assertIn("decyzję BA", assignment)
+            self.assertIn("task-103", assignment)
+            self.assertIn("Zachowaj zaakceptowane poprawki i pracę z odrzuconej próby", assignment)
+            self.assertNotIn("Nadpisz", assignment)
+            self.assertNotIn("unsafe", assignment)
+            self.assertEqual(self.state.read_bytes(), before)
+
+    def test_interrupted_workspace_is_not_a_rejected_attempt(self):
+        state = json.loads(self.state.read_text())
+        state["plan"]["tasks"][0]["error"] = (
+            "Rework conflict: src/app.cs changed in the accepted project. "
+            "Inspect the interrupted workspace before retrying.")
+        self.state.write_text(json.dumps(state))
+        result = self.propose(Mock(side_effect=[{"diagnosis": "Interrupted"}, {"owner": "operator", "plan": "Inspect"}]))
+        self.assertIsNone(result[2])
+        self.assertEqual(self.decision["owner"], "operator")
+
+    def test_schema_errors_reach_retries_and_history_without_raw_answers(self):
+        ask = Mock(side_effect=[{"diagnosis": "Weryfikacja przerwana."},
+                                {"owner": "private-owner", "plan": "private-plan"},
+                                {"owner": "operator", "private": "private-data"},
+                                {"owner": "operator", "plan": {"patch": "private-patch"}}])
+        main = worker["main"]
+        def fake_repair(incident, root, candidate, report, decision):
+            return worker["propose_repair"](root, root, incident, {}, report, decision)
+        with patch.object(os, "environ", {**os.environ, "SELF_FIX_ENABLED": "1",
+                                         "SELF_FIX_FACTORY_ROOT": str(self.root), "STATE_DIRECTORY": str(self.cache)}), \
+             patch.dict(main.__globals__, repair=fake_repair, ask_self_fix=ask), patch("time.sleep"):
+            main()
+        self.assertEqual(ask.call_count, 4)
+        self.assertIn("nonempty JSON strings", ask.call_args_list[1].args[-2])
+        self.assertIn("„owner”", ask.call_args_list[2].args[-1]["previousAttempt"])
+        self.assertIn("Brakuje pola „plan”", ask.call_args_list[3].args[-1]["previousAttempt"])
+        log = (self.cache / "history.json").read_text(encoding="utf-8")
+        self.assertNotIn("private", log + str(ask.call_args_list))
+        entry = json.loads(log)[0]
+        self.assertIn("planning", entry["summary"])
+        self.assertIn("Pole „plan”", entry["summary"])
+        self.assertNotIn("owner", entry)
+        self.assertEqual(entry["diagnosis"], "Weryfikacja przerwana.")
+
+    def test_malformed_model_json_produces_a_fixed_diagnostic(self):
+        ask = worker["ask_self_fix"]
+        for answer in ("private-answer", '["private-answer"]'):
+            event = {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]}}
+            with patch.dict(ask.__globals__, run=Mock(return_value=json.dumps(event))):
+                with self.assertRaises(worker["ResponseSchemaError"]) as failure:
+                    ask(self.root, [], {}, "", {})
+            detail = worker["failure_detail"](failure.exception, "planning")
+            self.assertIn("JSON", detail)
+            self.assertNotIn("private", detail)
+
+    def test_provider_filter_never_requests_a_patch_or_handoff(self):
+        self.incident = (*self.incident[:-1], "provider-filter")
+        result = self.propose(Mock(side_effect=[{"diagnosis": "provider"}, {"owner": "factory", "plan": "inspect"}]))
+        self.assertIsNone(result[0])
+        self.assertIsNone(result[2])
+        self.assertEqual(self.decision["owner"], "provider")
+
+    def test_error_history_is_actionable_without_raw_output(self):
+        failure = subprocess.CalledProcessError(1, ["private-command"],
+            stderr="error NU1900: Read-only file system : '/private/path' password=private-value")
+        detail = worker["failure_detail"](failure, "deploying")
+        self.assertIn("NU1900", detail)
+        self.assertNotIn("private", detail)
+        worker["record_intervention"](self.root, self.cache, self.incident, "failed", detail,
+            decision={"diagnosis": "cause", "plan": "repair", "owner": "factory", "lastFailure": "private-trace"})
+        log = (self.cache / "history.json").read_text(encoding="utf-8")
+        self.assertNotIn("private", log)
+        entry = json.loads(log)[0]
+        self.assertEqual((entry["diagnosis"], entry["plan"], entry["owner"]), ("cause", "repair", "factory"))
+
+    def test_deploy_uses_writable_nuget_http_cache_without_disabling_audit(self):
+        fn = deploy["build_cli"]
+        with patch.object(subprocess, "check_output", return_value="bundle/cli.dll\n") as call:
+            self.assertEqual(fn(self.root, self.cache), Path("bundle/cli.dll"))
+        env = call.call_args.kwargs["env"]
+        path = Path(env["NUGET_HTTP_CACHE_PATH"])
+        self.assertEqual(path.parent, self.cache)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(env.get("NuGetAudit"), os.environ.get("NuGetAudit"))
+
+    def test_unsafe_factory_diff_never_reaches_a_deployer(self):
+        if not __import__("shutil").which("git"):
+            self.skipTest("Git required")
+        repo = self.root / "seed"
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.test", *args],
+                           cwd=repo, check=True, capture_output=True)
+        git("init", "-b", "main")
+        (repo / "file").write_text("example")
+        git("add", "file")
+        git("commit", "-m", "seed")
+        diff = ("diff --git a/factory/projects/project-a/file b/factory/projects/project-a/file\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/factory/projects/project-a/file\n@@ -0,0 +1 @@\n+data\n")
+        fn = worker["repair"]
+        with patch.dict(os.environ, {"SELF_FIX_REPO": str(repo), "SELF_FIX_BRANCH": "main",
+                                     "SELF_FIX_VERIFY": sys.executable, "SELF_FIX_LOCAL": "0"}), \
+             patch.dict(fn.__globals__, propose_repair=Mock(return_value=(diff, "x", None))):
+            with self.assertRaisesRegex(ValueError, "outside the factory"):
+                fn(self.incident, self.root, self.cache / "candidate.json", self.phases.append)
+        self.assertNotIn("deploying", self.phases)
+        self.assertFalse((self.root / "projects/project-a/file").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

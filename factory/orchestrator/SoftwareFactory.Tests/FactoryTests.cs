@@ -250,10 +250,12 @@ public sealed class FactoryTests
     {
         using var f = new Fixture();
         f.Plan.Tasks[0].OwnedPaths = mixed ? ["src/frontend", "src/backend", "tests/frontend"] : ["src/frontend", "tests/frontend", "docs/ui.md"];
+        // Exercise the common test path. A src/frontend app would require a running public QA preview.
+        const string fixture = "tests/frontend/App.fixture.tsx";
         f.Agents.OnRun = request =>
         {
             if (request.Role != implementer) return Task.FromResult(f.Agents.Default(request));
-            var file = Path.Combine(request.WorkingDirectory, "src", "frontend", "App.tsx");
+            var file = FactoryStore.SafePath(request.WorkingDirectory, fixture);
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             File.WriteAllText(file, "export const App = () => <main>Ready</main>;");
             return Task.FromResult(new AgentResult { Summary = "UI implemented" });
@@ -262,7 +264,7 @@ public sealed class FactoryTests
         Assert.Equal(ProjectStatus.Completed, (await f.Orchestrator.RunAsync("proj1", true)).Status);
         Assert.Equal(new[] { implementer, AgentRole.Qa, AgentRole.Reviewer }, f.Agents.Calls.Where(r => r.TaskId == "task-101").Select(r => r.Role));
         Assert.Contains("UI implemented", f.Agents.Calls.Single(r => r.Role == AgentRole.Qa).Prompt);
-        Assert.True(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "frontend", "App.tsx")));
+        Assert.True(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), fixture)));
     }
 
     [Fact]
@@ -529,7 +531,8 @@ public sealed class FactoryTests
     public async Task QaBlockWithUnownedChangesIsNotRetried()
     {
         using var f = new Fixture();
-        var orchestrator = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxQaRetries = 3 }, f.Agents, f.Commands);
+        var orchestrator = new FactoryOrchestrator(f.Store,
+            new FactoryOptions { MaxQaRetries = 3, ProjectWideTaskAccess = false }, f.Agents, f.Commands);
         f.Agents.OnRun = r =>
         {
             if (r.Role != AgentRole.Qa) return Task.FromResult(f.Agents.Default(r));
@@ -674,7 +677,7 @@ public sealed class FactoryTests
         int developerCalls = 0;
         f.Agents.OnRun = r =>
         {
-            if (r.Instructions.Contains("READ_ONLY_CONSULTATION"))
+            if (r.Purpose == "consultation")
                 return Task.FromResult(new AgentResult { Summary = "Use a typed DTO." });
             if (r.Role == AgentRole.Developer && ++developerCalls == 1)
                 return Task.FromResult(new AgentResult { Status = "needsInput", Summary = "Need API advice", Messages = [new(AgentRole.Architect, "Which DTO?")] });
@@ -686,8 +689,10 @@ public sealed class FactoryTests
         var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Contains("message.delivered", log);
         Assert.Contains("replyTo", log);
-        var messages = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), EventJournal.MessagesFile))
+        var all = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), EventJournal.MessagesFile))
             .Select(l => Json.Parse<TeamMessage>(Json.Parse<System.Text.Json.Nodes.JsonObject>(l)["data"]!.ToJsonString())).ToArray();
+        var messages = all.Where(m => m.Purpose != "business-decision").ToArray();
+        Assert.Equal(4, all.Count(m => m.Purpose == "business-decision")); // planning and the developer's question
         Assert.Equal(4, messages.Length); // question, reply, Developer → QA, QA → Reviewer; no delivery duplicates
         Assert.Equal((AgentRole.Developer, AgentRole.Architect), (messages[0].From, messages[0].To));
         Assert.Equal((AgentRole.Architect, AgentRole.Developer), (messages[1].From, messages[1].To));
@@ -704,14 +709,17 @@ public sealed class FactoryTests
     public async Task UnownedChangesAreNotIntegrated()
     {
         using var f = new Fixture();
+        var restricted = new FactoryOrchestrator(f.Store,
+            new FactoryOptions { ProjectWideTaskAccess = false }, f.Agents, f.Commands);
         f.Agents.OnRun = r =>
         {
             var result = f.Agents.Default(r);
             if (r.Role == AgentRole.Developer) File.WriteAllText(Path.Combine(r.WorkingDirectory, "src", "intruder.txt"), "oops");
             return Task.FromResult(result);
         };
-        await f.Orchestrator.PlanAsync("proj1");
-        Assert.Equal(ProjectStatus.Blocked, (await f.Orchestrator.RunAsync("proj1", true)).Status);
+        await restricted.PlanAsync("proj1");
+        var result = await restricted.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
         Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", "intruder.txt")));
     }
 
@@ -811,6 +819,8 @@ internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner
                 }).ToList()
             } };
         }
+        if (request is { Role: AgentRole.Ba, Purpose: "business-decision" })
+            return new() { Approved = true, Summary = "Preserve the accepted user journeys within this task's scope." };
         if (request.Role == AgentRole.Ba) return new()
         {
             Summary = "Test desk research", BusinessResearch = new()

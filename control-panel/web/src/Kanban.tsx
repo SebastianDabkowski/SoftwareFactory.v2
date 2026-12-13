@@ -1,6 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { postJson, type BoardCard, type BoardColumn, type Submission } from './api';
 import { UsageBreakdown, UsageSummary } from './UsagePanel';
+import './kanban.css';
+
+const icons = {
+  task: 'M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Zm1 9 3.5 3.5 6.5-7',
+  bug: 'M9 6 6 3m9 3 3-3M5 10 2 8m17 2 3-2M5 14H2m17 0h3M5 18l-3 2m17-2 3 2M5 12a7 7 0 0 1 14 0v2a7 7 0 0 1-14 0ZM6 10h12m-6 0v10',
+  comment: 'M7 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-5 3Z',
+  arrow: 'm9 5 7 7-7 7',
+  close: 'M6 6l12 12M18 6 6 18',
+  sprint: 'M4 20V4m0 1c6-5 10 5 16 0v10c-6 5-10-5-16 0',
+  clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM12 7v5l3 2',
+};
+
+function TicketIcon({ name, size = 14 }: { name: keyof typeof icons; size?: number }) {
+  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={icons[name]} /></svg>;
+}
 
 const columns: { id: BoardColumn; title: string }[] = [
   { id: 'todo', title: 'To Do' }, { id: 'inProgress', title: 'In Progress' },
@@ -22,6 +38,7 @@ export function Kanban({ project, cards, submissions, feedbackError, canComment,
   project: string; cards: BoardCard[]; submissions: Submission[]; feedbackError: string | null; canComment: boolean; onCommentSaved: () => void;
 }) {
   const [selected, setSelected] = useState<BoardCard>();
+  const [filter, setFilter] = useState<'all' | BoardCard['kind']>('all');
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!cards.some(card => card.startTask && !card.endTask)) return;
@@ -30,32 +47,26 @@ export function Kanban({ project, cards, submissions, feedbackError, canComment,
   }, [cards]);
   const active = selected && (cards.find(card => card.id === selected.id && card.kind === selected.kind) ?? selected);
   const byId = new Map(submissions.map(item => [item.id, item]));
+  const visible = filter === 'all' ? cards : cards.filter(card => card.kind === filter);
+  const bugs = cards.filter(card => card.kind === 'bug').length;
   return <section className="panel kanban" aria-labelledby="kanban-title">
-    <div className="section-head"><div><h2 id="kanban-title">Zadania i błędy</h2>
-      <p>Etap wynika z zapisu fabryki. Na wąskim ekranie przewiń tablicę w bok.</p></div>
-      <div className="kanban-legend"><span className="kanban-kind task">Zadanie</span><span className="kanban-kind bug">Błąd</span></div>
+    <div className="section-head"><h2 id="kanban-title">Zadania i błędy</h2>
+      <div className="kanban-filters" role="group" aria-label="Filtruj karty">
+        <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>Wszystkie <span>{cards.length}</span></button>
+        <button type="button" aria-pressed={filter === 'task'} onClick={() => setFilter('task')}>Zadania <span>{cards.length - bugs}</span></button>
+        <button type="button" aria-pressed={filter === 'bug'} onClick={() => setFilter('bug')}>Błędy <span>{bugs}</span></button>
+      </div>
     </div>
     {feedbackError && <p className="empty" role="status">{feedbackError}</p>}
     <div className="kanban-scroll" role="region" aria-label="Tablica Kanban" tabIndex={0}><div className="kanban-grid">
       {columns.map(column => {
-        const items = cards.filter(card => card.column === column.id);
-        return <section key={column.id} className="kanban-column" aria-labelledby={`kanban-${column.id}`}>
+        const items = visible.filter(card => card.column === column.id);
+        return <section key={column.id} className="kanban-column" data-stage={column.id} aria-labelledby={`kanban-${column.id}`}>
           <div className="kanban-column-head"><h3 id={`kanban-${column.id}`}>{column.title}</h3><span className="count" aria-label={`${items.length} kart`}>{items.length}</span></div>
           {items.length ? <ul className="kanban-list" tabIndex={0} aria-label={`Karty: ${column.title}`}>
-            {items.map(card => <li key={`${card.kind}:${card.id}`} className={`kanban-card ${card.kind}${card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply) ? ' needs-answer' : ''}`}>
-              <div className="kanban-card-meta"><span className="mono">{card.number}</span><span className="kanban-kind">{card.kind === 'bug' ? 'Błąd' : 'Zadanie'}</span></div>
-              <h4>{card.title || card.number}</h4>
-              <p className="kanban-card-sprint">Sprint: {card.sprintId ?? '—'}</p>
-              <p className="kanban-card-sprint">
-                Czas {card.kind === 'bug' ? 'błędu' : 'zadania'}: {duration(card.startTask, card.endTask, now)}<br />
-                Czas sesji: {duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</p>
-              {card.usage && <p className="kanban-card-usage">{card.kind === 'bug' && <span>Przypisane do błędu · </span>}<UsageSummary usage={card.usage} /></p>}
-              {!!card.comments?.length && <p className="kanban-card-sprint">Komentarze: {card.comments.length}</p>}
-              {(card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply)) && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true">●</span> Wymaga odpowiedzi</p>}
-              {card.note && <p className="kanban-card-note">{card.note}</p>}
-              <div className="kanban-card-foot"><span>Autor: <strong>{card.author}</strong></span>
-                <button type="button" className="text-button" aria-label={`Więcej o ${card.number}`} onClick={() => setSelected(card)}>Więcej</button></div>
-            </li>)}
+            {items.map(card => <TicketCard key={`${card.kind}:${card.id}`} card={card} now={now}
+              needsReply={card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply)}
+              open={() => setSelected(card)} />)}
           </ul> : <p className="kanban-empty">Brak kart</p>}
         </section>;
       })}
@@ -64,6 +75,29 @@ export function Kanban({ project, cards, submissions, feedbackError, canComment,
       const item = byId.get(id); return item ? [item] : [];
     })} now={now} canComment={canComment} onCommentSaved={onCommentSaved} close={() => setSelected(undefined)} />}
   </section>;
+}
+
+function TicketCard({ card, needsReply, now, open }: {
+  card: BoardCard; needsReply: boolean; now: number; open: () => void;
+}) {
+  return <li className={`kanban-card ${card.kind}${needsReply ? ' needs-answer' : ''}`}>
+    <div className="kanban-card-meta"><span className="kanban-kind"><TicketIcon name={card.kind} />{card.kind === 'bug' ? 'Błąd' : 'Zadanie'}</span>
+      <span className="mono">{card.number}</span></div>
+    <h4>{card.title || card.number}</h4>
+    <div className="kanban-card-meta">
+      <span title="Sprint"><TicketIcon name="sprint" />{card.sprintId ?? 'Bez sprintu'}</span>
+      {!!card.comments?.length && <span aria-label={`Komentarze: ${card.comments.length}`} title="Komentarze"><TicketIcon name="comment" />{card.comments.length}</span>}
+    </div>
+    {(card.startTask || card.sessionStart) && <dl className="kanban-timing">
+      <div><dt><TicketIcon name="clock" />Łącznie</dt><dd>{duration(card.startTask, card.endTask, now)}</dd></div>
+      <div><dt>Sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div>
+    </dl>}
+    {card.usage && <p className="kanban-card-usage" title={card.kind === 'bug' ? 'Zużycie przypisane do błędu' : 'Zużycie zadania'}><UsageSummary usage={card.usage} /></p>}
+    {needsReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true" />Wymaga odpowiedzi</p>}
+    {card.note && <p className="kanban-card-note">{card.note}</p>}
+    <div className="kanban-card-foot"><strong title="Autor">{card.author}</strong>
+      <button type="button" className="text-button" aria-label={`Więcej o ${card.number}`} onClick={open}>Więcej<TicketIcon name="arrow" size={12} /></button></div>
+  </li>;
 }
 
 function CardDialog({ project, card, reports, now, close, canComment, onCommentSaved }: { project: string; card: BoardCard; reports: Submission[]; now: number; close: () => void; canComment: boolean; onCommentSaved: () => void }) {
@@ -84,12 +118,12 @@ function CardDialog({ project, card, reports, now, close, canComment, onCommentS
   }
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
   return <dialog ref={ref} className="kanban-dialog" aria-labelledby="kanban-card-title" onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="dialog-head"><div><p className="eyebrow">{card.number} · {card.kind === 'bug' ? 'BŁĄD' : 'ZADANIE'}</p>
+    <div className="dialog-head"><div><div className="kanban-card-meta"><span className={`kanban-kind ${card.kind}`}><TicketIcon name={card.kind} />{card.kind === 'bug' ? 'Błąd' : 'Zadanie'}</span><span className="mono">{card.number}</span></div>
       <h2 id="kanban-card-title">{card.title || card.number}</h2></div>
-      <button type="button" className="icon-button" aria-label="Zamknij szczegóły" onClick={close}>×</button></div>
-    <dl className="kanban-card-fields"><div><dt>Etap</dt><dd>{columns.find(column => column.id === card.column)?.title}</dd></div>
+      <button type="button" className="icon-button" aria-label="Zamknij szczegóły" onClick={close}><TicketIcon name="close" size={18} /></button></div>
+    <dl className="kanban-card-fields"><div><dt>Etap</dt><dd className="ticket-stage" data-stage={card.column}>{columns.find(column => column.id === card.column)?.title}</dd></div>
       <div><dt>Sprint</dt><dd>{card.sprintId ?? 'Nie przypisano'}</dd></div><div><dt>Autor</dt><dd>{card.author}</dd></div></dl>
-    {awaitingReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true">●</span> Wymaga odpowiedzi</p>}
+    {awaitingReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true" />Wymaga odpowiedzi</p>}
     {card.note && <p className="muted">{card.note}</p>}
     <div className="ticket-overview"><dl className="kanban-card-fields"><div><dt>Łączny czas</dt><dd>{duration(card.startTask, card.endTask, now)}</dd></div>
       <div><dt>Ostatnia sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div></dl>
@@ -122,7 +156,8 @@ function CardDialog({ project, card, reports, now, close, canComment, onCommentS
         {error && <p role="alert">{error}</p>}{saved && <p role="status">Komentarz zapisany.</p>}
         <button className="button primary" type="submit" disabled={saving || !message.trim()}>{saving ? 'Zapisywanie…' : 'Dodaj komentarz'}</button></form>}
     </details>
-    <details><summary>Szczegóły zużycia tokenów i kosztu</summary>
+    <details open={card.kind === 'bug' || undefined}><summary>Szczegóły zużycia tokenów i kosztu</summary>
+      {card.kind === 'bug' && <h3>Zużycie tokenów i koszt błędu</h3>}
       {card.kind === 'bug' && <p className="muted">Uwzględniono zapisy Pi z pracy, w której ten błąd był jedynym aktywnym błędem zadania. Wspólne i wcześniejsze koszty mogą nie być ujęte.</p>}
       {card.usage ? <UsageBreakdown usage={card.usage} /> : <p className="muted">Brak zapisanych danych przypisanych do {card.kind === 'bug' ? 'tego błędu' : 'tego zadania'}.</p>}
     </details>

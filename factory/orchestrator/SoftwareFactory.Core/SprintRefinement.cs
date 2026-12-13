@@ -43,6 +43,8 @@ public sealed partial class FactoryOrchestrator
             "Refine the NEXT sprint, read-only. Do not rewrite architecture, accepted tasks or global verification. "
             + "Select a coherent observable USER OUTCOME (a small vertical slice: needed API + UI + tests), not an arbitrary count of tasks. "
             + "MaxTasks is a hard safety ceiling, not a target to fill. Respect dependency closure. "
+            + $"Within this outcome, select independent ready work together for up to {options.DeveloperCapacity} concurrent developers. "
+            + "For new tasks declare precise file paths, split independent components and use dependencies for actual prerequisites and shared edits. "
             + "If readyCorrectionTaskIds is not empty, taskIds MUST include at least one of those IDs. The host has already checked dependency readiness and retry authorization. "
             + "Do not skip a ready correction because the earlier attempt reported a file-ownership blocker: the host and agents can assess a structured scope request during the correction. "
             + "If prerequisites prevent a visible UI result under the ceiling, honestly explain the foundation/blocker and next demonstrable outcome; do not invent a deployed URL or successful test. "
@@ -136,7 +138,7 @@ public sealed partial class FactoryOrchestrator
                 throw new InvalidDataException($"Task ID {task.Id} is reserved by archived work; use a new ID.");
             task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.IsRepair = false;
             task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.Execution = new(); task.FailureKind = FailureKind.None;
-            task.AutoGrantedPaths = [];
+            task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false;
             task.FeedbackId = receipt?.Id;
             candidate.Tasks.Add(task);
         }

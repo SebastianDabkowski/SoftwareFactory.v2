@@ -3,6 +3,8 @@ using SoftwareFactory.Core;
 
 internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, ProjectUsage usageReader)
 {
+    private const int CommunicationLimit = 40;
+
     public static readonly Role[] Roles =
     [
         new(AgentRole.Ba, "BA", "Analiza biznesowa i research"),
@@ -21,6 +23,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     {
         var projects = new List<ProjectSummary>();
         var activity = new List<Invocation>();
+        var messages = new List<AgentCommunication>();
         var observed = new Dictionary<AgentRole, AgentModelObservation>();
         var unavailable = new List<string>();
         var now = DateTimeOffset.UtcNow;
@@ -39,6 +42,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                     if (!observed.TryGetValue(role, out var previous) || model.At > previous.At) observed[role] = model;
                 var project = Summarize(state, usage, partialUsage);
                 projects.Add(project);
+                await ReadCommunicationsAsync(name, messages, ct);
                 if (project.Lock == "held")
                     activity.AddRange(await AgentActivityAsync(name, now, options, ct));
             }
@@ -52,6 +56,9 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         return new
         {
             sampledAt = now, controlsEnabled, projects, unavailable, jobs = queue.Recent(),
+            factoryUsage = projects.Aggregate(new UsageTotals(), (total, project) => total.Add(project.Usage)),
+            factoryUsagePartial = unavailable.Count > 0 || projects.Any(project => project.UsagePartial),
+            communications = messages.OrderByDescending(message => message.At).Take(CommunicationLimit),
             selfFix = ReadSelfFixStatus(),
             selfFixHistoryCount = ReadSelfFixHistory().Length,
             agents = Roles.Select(role => new
@@ -86,7 +93,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         try
         {
             using var stream = File.OpenRead(FactoryStore.SafePath(directory, "history.json"));
-            if (stream.Length > 512 * 1024) return [];
+            // History can include a diagnosis and a repair plan for each of the 60 incidents.
+            if (stream.Length > 2 * 1024 * 1024) return [];
             return JsonSerializer.Deserialize<SelfFixHistoryEntry[]>(stream, Json.Options) ?? [];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
@@ -96,7 +104,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     }
 
     internal sealed record SelfFixHistoryEntry(DateTimeOffset At, string Project, string Sprint, string Task,
-        int Attempts, string Outcome, string Summary, string[] Files, string? Problem = null);
+        int Attempts, string Outcome, string Summary, string[] Files, string? Problem = null,
+        string? Diagnosis = null, string? Plan = null, string? Owner = null);
 
     private sealed record SelfFixStatus(string Phase, string Mode, DateTimeOffset UpdatedAt, DateTimeOffset? CheckedAt,
         DateTimeOffset? NextCheckAt, string? Outcome, string? Project, string? Sprint, string? Task, string? Category);
@@ -127,11 +136,12 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         return new
         {
             project = Summarize(state, usage.Total, usage.Partial), goal = state.Goal, error = FactoryDiagnostics.Clip(state.Error), blockers, feedbackError, state.CodeQuality,
+            requirements = ProjectRequirements.Build(state),
             qualityOverview = ProjectQualityOverview.Read(store.ProjectPath(name), state.CodeQuality),
             publicAppOrigin, stagePlanError = FactoryDiagnostics.Clip(state.StagePlanError),
             stageRuntime = stage is null ? null : new { stage.Runtime.Status, alive = stageAlive, stage.Runtime.Version, stage.Runtime.Error },
             stagePlan = state.Deployment.Plan?.StageServices?.Select(s => new { s.Name, executable = s.Command.FileName, s.Command.WorkingDirectory, s.HealthUrl, s.ProxyHealthUrl }),
-            testReport = ProjectTestReport.Build(state),
+            testReport = await ProjectTestReport.BuildAsync(store, state, ct),
             usage = new { usage.Total, usage.Other, usage.Partial },
             board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions,
             bugs = state.Bugs.Where(b => bugIds.Contains(b.Id)).Select(b => new { b.Id, b.Title, description = FactoryDiagnostics.Clip(b.Description) }),
@@ -205,6 +215,39 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         catch (FileNotFoundException) { return "free"; }
         catch (UnauthorizedAccessException) { return "unknown"; }
         catch (IOException) { return "held"; }
+    }
+
+    private sealed record AgentCommunication(string Id, DateTimeOffset At, string Project, string From, string To, string? TaskId);
+
+    private async Task ReadCommunicationsAsync(string name, List<AgentCommunication> messages, CancellationToken ct)
+    {
+        JournalTail tail;
+        try { tail = await JournalTail.ReadAsync(store, name, 64 * 1024, ct, EventJournal.MessagesFile); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            log.LogWarning(ex, "Cannot read agent communications for {Project}", name);
+            return;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in tail.Rows.Reverse())
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var doc = JsonDocument.Parse(row);
+                var ev = doc.RootElement;
+                if (Text(ev, "kind") != "message.sent" || !ev.TryGetProperty("data", out var data)) continue;
+                var id = Text(data, "id") ?? Text(ev, "id");
+                var from = Text(data, "from")?.ToLowerInvariant();
+                var to = Text(data, "to")?.ToLowerInvariant();
+                if (string.IsNullOrWhiteSpace(id) || !DateTimeOffset.TryParse(Text(ev, "at"), out var at)
+                    || !Roles.Any(role => role.Id == from) || !Roles.Any(role => role.Id == to) || !seen.Add(id)) continue;
+                messages.Add(new(id, at, name, from!, to!, Text(ev, "taskId") ?? Text(data, "taskId")));
+                if (seen.Count == CommunicationLimit) break;
+            }
+            catch (JsonException) { /* A malformed row must not hide the rest of the journal. */ }
+        }
     }
 
     private async Task<IEnumerable<Invocation>> AgentActivityAsync(string name, DateTimeOffset now, FactoryOptions options, CancellationToken ct)

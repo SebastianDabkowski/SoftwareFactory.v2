@@ -1,0 +1,7 @@
+.env
+ingest
+socket/
+bin/
+obj/
+/dashboards/
+__pycache__/

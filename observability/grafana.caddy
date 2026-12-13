@@ -1,0 +1,28 @@
+# Import inside the factory.softwarestudio.dev site.
+redir /grafana /api/grafana/ 302
+redir /grafana/ /api/grafana/ 302
+redir /api/grafana /api/grafana/ 302
+handle /api/grafana/* {
+    route {
+        @signedOut {
+            header Accept *text/html*
+            not header Cookie *sf_panel_session=*
+        }
+        redir @signedOut / 302
+        # The panel returns 401 on this endpoint when no active session exists.
+        # The public /api/auth/session endpoint also returns 200 when signed out.
+        forward_auth 127.0.0.1:5097 {
+            uri /api/server-metrics
+            # Localized Grafana panel headers are not part of the panel session.
+            header_up -X-*
+            header_up Host 127.0.0.1:5097
+            header_up -Authorization
+        }
+        reverse_proxy unix//opt/softwarefactory/observability/socket/grafana.sock {
+            header_up -Cookie
+            header_up -Authorization
+            header_up X-Factory-Grafana-User factory-viewer
+            header_down -Set-Cookie
+        }
+    }
+}

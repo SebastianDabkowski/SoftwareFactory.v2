@@ -21,8 +21,19 @@ public static class DeploymentValidator
         ValidatePostgres(plan.Postgres);
         if (plan.ProbeBootstrap is { } bootstrap)
         {
+            if (bootstrap.LoginFormat is not (null or "email" or "username"))
+                throw new InvalidDataException("Probe bootstrap loginFormat must be email or username.");
+            // Some backends bind literal IConfiguration keys, not nested .NET configuration.
+            // Allow only a matching application-prefixed email/password pair in that form.
+            var flatEmail = bootstrap.LoginEnvironment is not null
+                && (System.Text.RegularExpressions.Regex.IsMatch(bootstrap.LoginEnvironment, @"\A[A-Z][A-Z0-9]{0,40}_BOOTSTRAP_EMAIL\z")
+                    || preview && QaPreviewBootstrap.AdminNameKey(bootstrap) is not null)
+                && bootstrap.PasswordEnvironment == bootstrap.LoginEnvironment[..^5] + "PASSWORD";
+            if (flatEmail && bootstrap.LoginFormat == "username")
+                throw new InvalidDataException("A bootstrap email key requires an email login.");
             var bootstrapNames = new[] { bootstrap.LoginEnvironment, bootstrap.PasswordEnvironment, bootstrap.DataDirectoryEnvironment }.Where(n => n is not null).ToArray();
             if (bootstrap.LoginEnvironment is null || bootstrap.PasswordEnvironment is null || bootstrapNames.Length < 2 || bootstrapNames.Any(n => n is not { Length: > 3 and <= 100 } ||
+                !(flatEmail && (n == bootstrap.LoginEnvironment || n == bootstrap.PasswordEnvironment)) &&
                 !(n == ApplicationDataDirectory.EnvironmentKey && n == bootstrap.DataDirectoryEnvironment) && !System.Text.RegularExpressions.Regex.IsMatch(n, @"\A[A-Za-z][A-Za-z0-9]*__[A-Za-z][A-Za-z0-9_]*\z"))
                 || bootstrapNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() != bootstrapNames.Length)
                 throw new InvalidDataException("Probe bootstrap requires distinct application-scoped environment names, e.g. App__BootstrapLogin.");

@@ -1,0 +1,214 @@
+using SoftwareFactory.Core;
+using Xunit;
+
+namespace SoftwareFactory.Tests;
+
+public sealed class SelfFixApplicationRepairTests
+{
+    private static async Task<ProjectState> BlockedAsync(Fixture f, bool parallel = false)
+    {
+        if (parallel) f.Plan.Tasks.Add(Fixture.Task("task-102"));
+        await f.Orchestrator.PlanAsync("proj1");
+        var state = f.Store.Load("proj1");
+        var sprint = SprintPlanner.Begin(state, state.Plan!.Tasks.Select(t => t.Id).ToList());
+        foreach (var task in state.Plan.Tasks)
+        {
+            task.Attempts = 5;
+            task.Status = WorkStatus.Failed;
+            task.FailureKind = FailureKind.Infrastructure;
+            task.Error = "Qa blocked: form sends requests outside the application base.";
+            task.Execution.DeveloperSummary = "First implementation.";
+            var candidate = new WorkspaceManager(f.Store).Create(state.Name, task);
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate.Root, $"src/{task.Id}/first.txt"), "preserve");
+            task.ReworkWorkspace = Path.GetFileName(candidate.Root);
+            var report = new TicketComment($"self-fix-{sprint.Id}-{task.Attempts}", DateTimeOffset.UtcNow, AgentRole.SelfFix,
+                "changesRequested", $"Use the preview prefix on {task.Id}", task.Attempts);
+            task.Comments.Add(report);
+            task.RevisionFeedback.Add(report.Body);
+            state.Bugs.Add(new BugTicket
+            {
+                Id = $"bug-{task.Id}", TaskId = task.Id, Title = "Incorrect route", Description = task.Error,
+                Status = BugStatus.Open, Comments = [report], ReportedAtAttempt = task.Attempts
+            });
+        }
+        SprintPlanner.Finish(state, sprint, SprintStatus.Blocked, "QA blocked");
+        state.Status = ProjectStatus.Blocked;
+        f.Store.Save(state);
+        return state;
+    }
+
+    [Fact]
+    public async Task ParallelReportsRequireSeparateBusinessAndTechnicalDecisionsThenUseOriginalTasks()
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f, parallel: true);
+        state.Plan!.Tasks[0].ReworkWorkspace = null; // Legacy attempt with no named checkpoint.
+        f.Store.Save(state);
+        f.Agents.OnRun = request =>
+        {
+            if (request.TaskId.StartsWith("task-", StringComparison.Ordinal))
+            {
+                if (request.Role == AgentRole.Ba)
+                {
+                    Assert.Equal("business-decision", request.Purpose);
+                    Assert.Contains("Use the preview prefix on " + request.TaskId, request.Prompt);
+                    Assert.Contains("Works and is tested", request.Prompt);
+                    return Task.FromResult(new AgentResult { Approved = true, Summary = "Keep the login rules unchanged." });
+                }
+                if (request.Role == AgentRole.Architect)
+                {
+                    Assert.Contains("SELF FIX APPLICATION REPAIR", request.Prompt);
+                    Assert.Contains("Keep the login rules unchanged.", request.Prompt);
+                    Assert.NotNull(request.RelatedMessageId);
+                    Assert.True(File.Exists(Path.Combine(request.WorkingDirectory, "src", request.TaskId, "first.txt")));
+                    return Task.FromResult(new AgentResult { Approved = true, Summary = "Correct the route for " + request.TaskId });
+                }
+                if (request.Role == AgentRole.Developer)
+                {
+                    Assert.Contains("Correct the route for " + request.TaskId, request.Prompt);
+                    Assert.True(File.Exists(Path.Combine(request.WorkingDirectory, "src", request.TaskId, "first.txt")));
+                }
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        var result = await f.Orchestrator.StartAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal(2, result.Sprints.Count);
+        Assert.Equal(SprintKind.Correction, result.Sprints.Last().Kind);
+        Assert.Equal(2, result.Plan!.Tasks.Count);
+        Assert.Equal(2, result.Bugs.Count);
+        foreach (var task in result.Plan.Tasks)
+        {
+            Assert.Equal(6, task.Attempts);
+            Assert.Equal(WorkStatus.Done, task.Status);
+            Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
+                f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
+            var approval = Assert.Single(task.Comments, c => c.Author == AgentRole.Architect);
+            var bug = Assert.Single(result.Bugs, b => b.TaskId == task.Id);
+            Assert.Equal(BugStatus.Resolved, bug.Status);
+            Assert.Contains(approval, bug.Comments);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, AgentRole.Ba)]
+    [InlineData(false, AgentRole.Ba)]
+    [InlineData(true, AgentRole.Architect)]
+    public async Task DeniedRepairCannotBeAuthorizedByPastCommentsOrDirectRetry(bool start, AgentRole refusingRole)
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f);
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.Comments.Add(new("old-approval", DateTimeOffset.UtcNow, AgentRole.Architect, "approved", "Old decision", task.Attempts));
+        f.Store.Save(state);
+        f.Agents.OnRun = r => Task.FromResult(r.Role == refusingRole && r.TaskId == task.Id
+            ? new AgentResult { Summary = "This change would break the login rules.", Approved = false }
+            : f.Agents.Default(r));
+        for (var i = 0; i < 2; i++)
+        {
+            var denied = await Assert.ThrowsAsync<AgentBlockedException>(() => start
+                ? f.Orchestrator.StartAsync("proj1", true, retryFailed: true)
+                : f.Orchestrator.RunAsync("proj1", true, retryFailed: true));
+            Assert.Equal(refusingRole, denied.Role);
+        }
+        var blocked = f.Store.Load("proj1");
+        Assert.Single(blocked.Sprints);
+        var retained = Assert.Single(blocked.Plan!.Tasks);
+        Assert.Equal(5, retained.Attempts);
+        Assert.Single(retained.Comments, c => c.Author == refusingRole && c.Kind == "blocked");
+        Assert.Equal(2, f.Agents.Calls.Count(r => r.Role == AgentRole.Ba && r.TaskId == task.Id));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Developer ||
+            (refusingRole == AgentRole.Ba && r.Role == AgentRole.Architect && r.TaskId == task.Id));
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", task.Id, "first.txt")));
+    }
+
+    [Fact]
+    public async Task ReconcileOnlyRecordedAcceptedEditsWithBAAndArchitectBeforeDeveloper()
+    {
+        using var f = new Fixture();
+        const string shared = "src/task-101/shared.txt";
+        var root = f.Store.ProjectPath("proj1");
+        var accepted = FactoryStore.SafePath(root, shared);
+        FactoryStore.AtomicWrite(accepted, "original");
+        var state = await BlockedAsync(f);
+        var task = Assert.Single(state.Plan!.Tasks);
+        var rejected = FactoryStore.SafePath(f.Store.WorkspacePath("proj1", task.Id), task.ReworkWorkspace!);
+        File.WriteAllText(FactoryStore.SafePath(rejected, shared), "rejected edit");
+        task.Error = $"Rework conflict: {shared} changed in the accepted project. Inspect the rejected workspace before retrying.";
+        var other = Fixture.Task("task-102");
+        other.Status = WorkStatus.Done;
+        other.Execution.ChangedFiles.Add(shared);
+        state.Plan.Tasks.Add(other);
+        var before = WorkspaceManager.Hashes(root)[shared];
+        File.WriteAllText(accepted, "accepted edit");
+        var after = WorkspaceManager.Hashes(root)[shared];
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        await journal.AppendAsync("task.done", other.Id, "orchestrator", new { changedFiles = new[] { new FileChange(shared, before, after) } });
+        f.Store.Save(state);
+        f.Agents.OnRun = r =>
+        {
+            if (r.TaskId == task.Id && r.Role is AgentRole.Ba or AgentRole.Architect or AgentRole.Developer)
+            {
+                Assert.Contains("REWORK CONFLICT", r.Prompt);
+                Assert.Contains(shared, r.Prompt);
+                Assert.Equal("accepted edit", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, shared)));
+                Assert.Equal("rejected edit", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, $".artifacts/rejected-source/{shared}.txt")));
+                Assert.Equal("preserve", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, "src/task-101/first.txt")));
+                if (r.Role == AgentRole.Developer) File.AppendAllText(FactoryStore.SafePath(r.WorkingDirectory, shared), " + reviewed edit");
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        var result = await f.Orchestrator.StartAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
+            f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
+        Assert.Equal("accepted edit + reviewed edit", File.ReadAllText(accepted));
+        Assert.Equal("rejected edit", File.ReadAllText(FactoryStore.SafePath(rejected, shared)));
+        Assert.False(Directory.Exists(Path.Combine(root, ".artifacts", "rejected-source")));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("different-base")]
+    [InlineData("different-content")]
+    [InlineData("wrong-agent")]
+    [InlineData("unfinished")]
+    public async Task ReconciliationFailsClosedWithoutProofOfAcceptedChange(string problem)
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f);
+        var task = Assert.Single(state.Plan!.Tasks);
+        const string path = "src/task-101/first.txt";
+        task.Error = $"Rework conflict: {path} changed in the accepted project. Inspect the rejected workspace before retrying.";
+        var other = Fixture.Task("task-102");
+        other.Status = problem == "unfinished" ? WorkStatus.Pending : WorkStatus.Done;
+        other.Execution.ChangedFiles.Add(path);
+        state.Plan.Tasks.Add(other);
+        var project = f.Store.ProjectPath("proj1");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(project, path), "external");
+        var change = new FileChange(path, problem == "different-base" ? "another" : null,
+            problem == "different-content" ? "stale" : WorkspaceManager.Hashes(project)[path]);
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        if (problem != "missing")
+            await journal.AppendAsync("task.done", other.Id, problem == "wrong-agent" ? "Developer" : "orchestrator",
+                new { changedFiles = new[] { change } });
+        f.Store.Save(state);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Orchestrator.RunAsync("proj1", true, retryFailed: true));
+        Assert.Contains("Rework conflict", error.Message);
+        Assert.Equal("external", File.ReadAllText(FactoryStore.SafePath(project, path)));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.TaskId == task.Id);
+    }
+
+    [Fact]
+    public async Task OldFeedbackLeavesQaOnlyRetryAlone()
+    {
+        using var f = new Fixture();
+        var blocked = await BlockedAsync(f);
+        var task = Assert.Single(blocked.Plan!.Tasks);
+        task.Comments[0] = task.Comments[0] with { Attempt = task.Attempts - 1 };
+        f.Store.Save(blocked);
+        var result = await f.Orchestrator.RunAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal([AgentRole.Qa, AgentRole.Reviewer], f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
+    }
+}

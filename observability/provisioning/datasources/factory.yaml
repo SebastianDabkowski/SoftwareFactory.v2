@@ -1,0 +1,19 @@
+apiVersion: 1
+datasources:
+  - name: Software Factory
+    uid: sf-postgres
+    type: postgres
+    access: proxy
+    url: db:5432
+    user: sf_viewer
+    isDefault: true
+    editable: false
+    jsonData:
+      database: factory_observations
+      sslmode: disable
+      postgresVersion: 1700
+      maxOpenConns: 7
+      maxIdleConns: 3
+      timescaledb: false
+    secureJsonData:
+      password: $SF_VIEWER

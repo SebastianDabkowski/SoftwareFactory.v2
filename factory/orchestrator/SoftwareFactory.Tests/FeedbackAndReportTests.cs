@@ -46,7 +46,8 @@ public sealed class FeedbackAndReportTests
         Assert.False(inbox.HasUnread(state));
         Assert.Equal(2, inbox.Submissions(state).Count);
         var attached = f.Agents.Calls.Where(r => r.FeedbackImages.Count > 0).ToArray();
-        Assert.Equal(4, attached.Length); // Architect, Developer, QA, Reviewer on the linked work only
+        Assert.Equal(5, attached.Length); // BA decision, Architect, Developer, QA, Reviewer on the linked work only
+        Assert.Single(attached, r => r is { Role: AgentRole.Ba, Purpose: "business-decision" });
         Assert.All(attached, r =>
         {
             var image = Assert.Single(r.FeedbackImages);
@@ -152,7 +153,7 @@ public sealed class FeedbackAndReportTests
         f.Agents.OnRun = r =>
         {
             var result = f.Agents.Default(r);
-            if (r.TaskId == "sprint-planning" && Input(r).Notes.Count > 0)
+            if (r.Role == AgentRole.Architect && r.TaskId == "sprint-planning" && Input(r).Notes.Count > 0)
             {
                 var proposal = result.SprintProposal!;
                 var feature = Fixture.Task("feature-1");

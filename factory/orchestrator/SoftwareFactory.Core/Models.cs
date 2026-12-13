@@ -164,6 +164,8 @@ public sealed record TeamMessage(string Id, DateTimeOffset At, AgentRole From, A
 // The final assistant response is a JSON object, not a claim that tools/tests succeeded.
 public sealed class AgentResult
 {
+    // Supplied only by the host's independent Playwright observer, never by model JSON.
+    internal List<PlaywrightRun>? PlaywrightRuns { get; set; }
     public string Status { get; set; } = "complete"; // complete | needsInput | needsVerification (Deployer handoff only) | blocked
     public string Summary { get; set; } = "";
     public bool Approved { get; set; }
@@ -223,7 +225,20 @@ public sealed class LocalDeployment
     public LocalProbeBootstrap? ProbeBootstrap { get; set; }
 }
 
-public sealed record LocalProbeBootstrap(string LoginEnvironment, string PasswordEnvironment, string? DataDirectoryEnvironment = null);
+public sealed record LocalProbeBootstrap(string LoginEnvironment, string PasswordEnvironment, string? DataDirectoryEnvironment = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LoginFormat { get; init; }
+
+    // Keep username-only applications unchanged. Both disposable hosts use the same format.
+    internal string TestIdentifier(string username, bool emailRequired = false)
+    {
+        var email = LoginFormat == "email" || (LoginFormat is null && (emailRequired
+            || LoginEnvironment.EndsWith("Email", StringComparison.OrdinalIgnoreCase)
+            || LoginEnvironment.EndsWith("EmailAddress", StringComparison.OrdinalIgnoreCase)));
+        return email ? username + "@example.test" : username;
+    }
+}
 
 public sealed record LocalPostgres(string ConnectionStringEnv, int MajorVersion = 17);
 public sealed record LocalService(string Name, CommandSpec Command, string HealthUrl, int StartupTimeoutSeconds = 90)
@@ -277,7 +292,10 @@ public sealed class FactoryOptions
     public string? QaFixtureOrigin { get; set; }
     public bool PregrantProjectFiles { get; set; } = true;
     public bool ProjectWideTaskAccess { get; set; } = true;
-    public int MaxParallelDevelopers { get; set; } = 2;
+    public const int DeveloperLimit = 5;
+    public int MaxParallelDevelopers { get; set; } = DeveloperLimit;
+    // Older valid configurations allowed up to 16. Keep them readable without running more than five developers.
+    internal int DeveloperCapacity => Math.Min(MaxParallelDevelopers, DeveloperLimit);
     public int MaxAttempts { get; set; } = 3;
     public int MaxQaRetries { get; set; }
     public bool AllowUnattendedStart { get; set; }

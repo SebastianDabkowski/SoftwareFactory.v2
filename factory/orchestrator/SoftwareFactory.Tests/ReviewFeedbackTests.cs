@@ -25,7 +25,7 @@ public sealed class ReviewFeedbackTests
         Assert.Equal(2, result.Plan!.Tasks[0].Attempts);
         Assert.Contains(f.Agents.Calls, r => r.Role == AgentRole.Developer
             && r.Prompt.Contains("Remove unintended 204 responses") && r.Prompt.Contains("Add regression tests"));
-        Assert.DoesNotContain(f.Agents.Calls, r => r.Instructions.Contains("READ_ONLY_CONSULTATION"));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Purpose != "business-decision" && r.Instructions.Contains("READ_ONLY_CONSULTATION"));
         var history = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
         Assert.Contains("agent.review_feedback", history);
     }

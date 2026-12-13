@@ -19,10 +19,13 @@ public sealed class DeploymentObservation
 
 public sealed record VerificationRecord(CommandSpec Command, int ExitCode, string Output, string Root, DateTimeOffset At)
 {
+    public string? TestRunId { get; init; }
+    public bool? TestRunComplete { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public TestCaseCounts? Cases { get; init; }
 
     public TestCaseCounts? GetCaseCounts() => Cases ?? VerificationTotals.ParseCases(Output);
+    public TestCaseCounts? GetUnitIntegrationCases() => VerificationTotals.ParseCases(Output ?? "", includePlaywright: false);
 }
 public enum WorkPhase { ReadyToTest, Testing }
 

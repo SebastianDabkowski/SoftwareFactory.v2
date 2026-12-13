@@ -68,8 +68,12 @@ public sealed partial class FactoryOrchestrator
             // This work already has a plan and an implementation. Resume its QA before asking
             // Architect to select new work; unrelated tasks could otherwise delay or conflict with it.
             var done = state.Plan.Tasks.Where(t => t.Status == WorkStatus.Done).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+            // A Self Fix application finding requires a technical decision before the developer
+            // can repair the existing task. It must not be reduced to a QA-only checkpoint retry.
+            var readyRepairs = state.Plan.Tasks.Where(t => SelfFixAssignment(t) is not null && t.DependsOn.All(done.Contains))
+                .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyQa = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.DependsOn.All(done.Contains)
-                    && HasQaDockerResumeCheckpoint(project, t))
+                    && (HasQaDockerResumeCheckpoint(project, t) || QaPreviewPolicy.CanRecheck(store, project, t)))
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyInterrupted = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.FailureKind == FailureKind.Interrupted
                     && t.DependsOn.All(done.Contains)).Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
@@ -79,11 +83,18 @@ public sealed partial class FactoryOrchestrator
                     Goal = "Zweryfikuj poprawkę wdrożenia i powtórz bramki wydania.",
                     DemoSteps = ["Sprawdź gotowość usług z planu i uruchomienie zaakceptowanej aplikacji."]
                 }, null)
+                : readyRepairs.Count > 0
+                ? (new SprintProposal
+                {
+                    TaskIds = readyRepairs,
+                    Goal = $"Naprawa aplikacji zgłoszona przez Self Fix dla {string.Join(", ", readyRepairs)}.",
+                    DemoSteps = ["Odtwórz zgłoszone błędy i sprawdź kryteria akceptacji po poprawce."]
+                }, null)
                 : readyQa.Count > 0
                 ? (new SprintProposal
                 {
                     TaskIds = readyQa,
-                    Goal = $"Wznowienie QA na zachowanych kandydatach po naprawie Dockera: {string.Join(", ", readyQa)}.",
+                    Goal = $"Wznowienie QA po usunięciu blokady środowiska dla {string.Join(", ", readyQa)}.",
                     DemoSteps = ["Powtórz zablokowane testy i zweryfikuj kryteria akceptacji zadań."]
                 }, null)
                 : readyInterrupted.Count > 0
@@ -102,6 +113,7 @@ public sealed partial class FactoryOrchestrator
                 store.Save(state);
                 return state;
             }
+            await ApproveSelfFixRepairsAsync(state, state.Plan.Tasks.Where(t => selected.Contains(t.Id)), journal, ct);
             var sprint = SprintPlanner.Begin(state, selected);
             sprint.AutomaticDeploymentRecovery = automaticDeploymentRecovery;
             sprint.Goal = proposal.Goal;

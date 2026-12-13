@@ -108,6 +108,17 @@ Opcjonalny `CONTEXT7_API_KEY` ustaw w prywatnym środowisku terminala **przed** 
 
 Gdy projekt wymaga poczty lub płatności, agenci sprawdzają wersję SDK i oficjalne API. Domyślne uruchomienie i weryfikacja używają lokalnych atrap albo trybu testowego dostawcy — bez wysyłki do prawdziwych odbiorców, obciążeń i kluczy produkcyjnych. Wybór dostawcy i włączenie trybu live to osobna decyzja operatora.
 
+## Raport z testów aplikacji
+
+W szczegółach projektu rozwiń **Raport z testów aplikacji**. Domyślnie zobaczysz ostatnią pełną weryfikację końcową z wynikami testów, również gdy niektóre testy zawiodły. Późniejsze testy pojedynczych zadań, sesje QA i przerwane weryfikacje można wybrać w **Historii przebiegów**. Panel udostępnia do 30 przebiegów, w tym ostatni pełny i ostatni dostępny z wynikami E2E.
+
+- Procent zaliczeń to liczba zaliczonych testów podzielona przez liczbę wykonanych. Pominięte nie wchodzą do mianownika. Zaliczenie po ponowieniu liczy się raz. Rozwiń scenariusz, żeby zobaczyć daty porażek i przebieg prób.
+- QA pisze scenariusze Playwright w `tests/browser` dla kryteriów sprawdzalnych w przeglądarce. Adnotacja `requirement` zawiera identyfikator zadania i numer kryterium liczony od 1, np. `task-101#2`. Adnotacja `description` opisuje po polsku działanie i oczekiwany efekt. [Instrukcja QA](factory/agents/qa.md) zawiera wzór. Dla pozostałych kryteriów QA dobiera testy jednostkowe lub integracyjne.
+- Przy aktywnym rejestrowaniu host sprawdza dowody z nowych plików `*.spec.*` i `*.test.*` w `tests/browser`. Jeśli brakuje zaliczonego testu, opisu lub poprawnego powiązania, QA dostaje jedną dodatkową próbę na tej samej kopii projektu przed oceną zadania. Kryterium z wykonanym, ale niezaliczonym testem ma pokrycie E2E. Jego wynik wciąż jest oznaczony jako błąd.
+- Dane pochodzą z uruchomień Playwright Test przez QA lub hosta i z podsumowań obsługiwanych narzędzi. Fabryka nie zastępuje ustawionego przez operatora `PW_TEST_REPORTER`. W takiej konfiguracji oraz w starszych projektach szczegóły scenariuszy mogą być niedostępne. Same sumy testów nie pozwalają odtworzyć nazw i opisów.
+
+Historia znajduje się w `.factory/history/test-runs.jsonl` w katalogu projektu. Plik `.factory/history/last-full-test-run.json` przechowuje ostatni pełny wynik. W historii scenariusz rozpoznawany jest po pliku, projekcie Playwright i tytule testu. Zachowuj je przy kolejnych poprawkach.
+
 ## Code Quality Engine
 
 Gdy `codeQuality.enabled=true` w `factory/factory.json`, host analizuje zintegrowany kod po zaakceptowanym sprincie. Po końcowej weryfikacji dochodzi skan Snyk, **zanim** wystartuje Wdrożeniowiec. Jeśli końcowy test się nie powiedzie, raport zachowuje dostępny wynik testu i Roslyn, ale Snyk i przygotowanie wdrożenia nie są uruchamiane. Agent **CodeQuality** może dodać rekomendacje na podstawie pomiarów (`agentEnabled`; można wyłączyć np. w CI). Nie wykonuje poleceń, nie edytuje projektu i nie podejmuje decyzji bramki.
@@ -316,7 +327,7 @@ W `factory/factory.json`:
 
 ```json
 {
-  "maxParallelDevelopers": 2,
+  "maxParallelDevelopers": 5,
   "maxAttempts": 3,
   "maxSprints": 5,
   "maxTasksPerSprint": 6,
@@ -371,7 +382,7 @@ Jeżeli zmienisz cel przed pierwszą próbą implementacji, plan i kontekst BA z
 .\start moj-projekt --retry-failed
 
 # Automatyzacja bez interaktywnego pytania — jawna zgoda:
-.\start moj-projekt --allow-exec --parallel 2
+.\start moj-projekt --allow-exec --parallel 5
 ```
 
 Normalny ponowny `start` nie powtarza ukończonego researchu, zaakceptowanej implementacji ani poprawnych skryptów. Powtarza końcową weryfikację i uruchamia nową sesję aplikacji. Znane odrzucenia jakościowe przechodzą do automatycznych sprintów, także ze starego zapisu projektu. Błędy BA, nieznane awarie i przerwane `running` wymagają `--retry-failed`. Własna awaria uruchomienia, np. zajęty port, nie powoduje ponownego generowania kodu; po usunięciu przyczyny wystarczy `start`.
@@ -452,7 +463,9 @@ factory/
 Źródłem prawdy jest `.factory/state.json`. Widoki Markdown/JSON są publikowane przez hosta. Zmiany kodu i metadanych starego `SoftwareFactory` nie są potrzebne.
 
 - Walidowany DAG: bez cykli, nieznanych zależności, duplikatów, pustych kryteriów i braku komend.
-- Równoległe partie do `maxParallelDevelopers`, bez nakładającej się własności ścieżek. Nieudany rodzic nie odblokowuje potomków.
+- W jednym projekcie może pracować jednocześnie do **5 deweloperów**. `maxParallelDevelopers` określa wspólny limit dla ról Developer i Frontend Developer. Parametr `--parallel 1` przywraca pracę po kolei, a `--parallel 2` do `--parallel 5` ustala limit na jedno uruchomienie. Starsze ustawienia 6–16 w pliku konfiguracji są ograniczane do 5.
+- Host wybiera niezależne zadania z bieżącego sprintu. Czeka na przyjęcie wszystkich zależności oraz zwolnienie zadeklarowanych plików i katalogów. Gdy deweloper przekazuje pracę do testów, wolne miejsce może zająć kolejne zadanie. QA sprawdza jednego kandydata naraz, a inne zadania mogą być w implementacji lub recenzji. Przy limicie większym niż 1 host dopuszcza do dwóch dodatkowych zadań na etapach po implementacji.
+- Każda próba ma własną kopię źródeł. Scalanie z projektem odbywa się po kolei. Jeśli dwa zadania zmienią ten sam plik poza deklarowanym zakresem w trybie pełnego dostępu, host chroni już przyjętą wersję. W ramach `maxAttempts` wraca do dewelopera z jej aktualną treścią, odtwarza pozostałe bezkonfliktowe zmiany i powtarza weryfikację, QA i recenzję. Automatyczne ponowienie dotyczy tylko rozpoznanych zmian z tego samego przebiegu.
 - Każda próba ma świeży snapshot. Zadania implementacyjne zapisują tylko swoje `ownedPaths` w src/tests/docs; `docs/business`, `docs/sprints`, `docs/summary-sprint*`, `docs/feedback/` i `docs/application-version.json` są metadanymi hosta, a `docs/feedback.md` plikiem użytkownika. Nie są publikowane ze zmian Developera. Wdrożeniowiec zapisuje tylko scripts i docs/run.md.
 - SHA-256 wykrywa zmianę integrowanych plików od snapshotu. Undo cofa manifest przy nieudanej integracji i pozwala odzyskać go po awarii.
 - `bin`, `obj`, `node_modules`, `dist`, `build`, `.git`, `.factory`, `.pi`, `coverage`, `.next`, `App_Data`, `.artifacts`, `test-results`, `playwright-report`, `docs/tasks`, `docs/sprints` są pomijane w snapshotach. Nie umieszczaj tam trwałych źródeł.

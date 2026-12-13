@@ -1,0 +1,80 @@
+.requirements-panel {
+  --req-padding: 23px;
+  --req-tint: light-dark(#f5f8ff, var(--hover));
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.requirements-panel > summary { padding: 21px var(--req-padding); border-radius: inherit; }
+.requirements-panel > summary h2 { font-size: 15px; font-weight: 700; letter-spacing: -.015em; }
+.req-coverage { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; margin-left: auto; }
+.req-meter { display: flex; gap: 3px; }
+.req-meter span { width: 10px; height: 6px; border-radius: 2px; background: var(--line); }
+.req-meter .filled { background: var(--accent); }
+.req-grid {
+  display: grid;
+  grid-template-columns: minmax(254px, 30%) minmax(0, 1fr) minmax(155px, 22%);
+  align-items: center;
+  gap: 8px 18px;
+  padding-inline: var(--req-padding);
+}
+.req-head, .req-row { border-top: 1px solid var(--line); }
+.req-head { font-size: 12px; font-weight: 600; background: light-dark(#f7f9fc, var(--surface-soft)); color: var(--muted); }
+.req-head button, .req-toggle { background: transparent; border: 0; }
+.req-head button { color: light-dark(#2956cb, var(--accent)); padding: 12px 0; justify-self: end; }
+.req-head button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.req-toggle {
+  width: 100%; color: var(--ink); text-align: left; font-size: 14px; font-weight: 620;
+  line-height: 1.5; padding-block: 13px;
+}
+.req-toggle:focus-visible { outline-offset: -3px; }
+.req-toggle:hover, .req-toggle[aria-expanded=true] { background: var(--req-tint); }
+.req-toggle[aria-expanded=true] .req-title { color: light-dark(#214abd, var(--accent)); }
+.req-title, .req-meta { display: flex; align-items: center; gap: 12px; }
+.req-index {
+  display: inline-grid; place-items: center; width: 30px; height: 28px; flex: none;
+  border-radius: 7px; background: light-dark(#edf2ff, var(--accent-soft)); color: light-dark(#2956cb, var(--accent)); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.req-toggle[aria-expanded=true] .req-index { background: var(--accent); color: light-dark(white, var(--canvas)); }
+.req-question { color: light-dark(#465672, var(--muted)); font-weight: 440; font-size: 13px; }
+.req-meta { justify-content: flex-end; color: var(--muted); text-align: right; font-size: 12px; font-weight: 510; }
+.req-meta svg { flex: none; }
+.req-toggle[aria-expanded=true] svg { transform: rotate(180deg); color: var(--accent); }
+.req-missing { font-weight: 450; font-style: italic; }
+.req-row:last-child, .req-row:last-child .req-toggle:not([aria-expanded=true]) { border-radius: 0 0 15px 15px; }
+.req-answer { padding: 18px var(--req-padding) 22px calc(var(--req-padding) + 42px); font-size: 14px; line-height: 1.65; }
+.req-answer h4 { font-size: 12px; color: light-dark(#2956cb, var(--accent)); margin-bottom: 5px; }
+.req-source { max-width: 100ch; }
+.req-source + .req-source { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 16px; }
+.req-source p { white-space: pre-line; }
+.req-source p + p { margin-top: 8px; }
+.req-source ul { margin-block: 6px 0; padding-left: 20px; }
+.req-source li + li { margin-top: 5px; }
+.req-source li::marker { color: light-dark(#6886cf, var(--accent)); }
+.req-source code { font-size: 12px; background: light-dark(#eff3fb, var(--accent-soft)); padding: 2px 5px; border-radius: 4px; color: light-dark(#284685, var(--accent)); }
+.req-source .req-tasks, .req-source .req-criteria { padding: 0; list-style: none; }
+.req-tasks > li + li { margin-top: 16px; }
+.req-task-title, .req-criteria > li { display: flex; gap: 6px 10px; align-items: baseline; }
+.req-task-title code, .req-criteria code { flex: none; max-width: 35%; }
+.req-tasks p { color: light-dark(#465672, var(--muted)); margin-top: 4px; }
+
+@container (max-width: 870px) {
+  .req-grid { grid-template-columns: minmax(0, 1fr) minmax(126px, 26%); }
+  .req-head span:nth-child(2) { display: none; }
+  .req-question { grid-area: 2 / 1; padding-left: 42px; }
+  .req-meta { grid-area: 1 / 2 / 3; }
+}
+@container (max-width: 590px) {
+  .requirements-panel > summary { padding: 16px; flex-wrap: wrap; }
+  .req-coverage { width: 100%; margin-left: 15px; flex-wrap: wrap; gap: 5px 10px; }
+  .req-meter span { width: 6px; height: 5px; }
+  .req-grid { padding-inline: 16px; gap: 5px 10px; }
+  .req-toggle { grid-template-columns: minmax(0, 1fr) 16px; }
+  .req-meta { display: contents; }
+  .req-meta svg { grid-area: 1 / 2; }
+  .req-origin, .req-missing { grid-area: 3 / 1 / 4 / -1; text-align: left; padding-left: 38px; }
+  .req-question { grid-column: 1 / -1; padding-left: 38px; }
+  .req-title { gap: 8px; }
+  .req-answer { padding: 14px 16px 18px; }
+  .req-task-title, .req-criteria > li { flex-direction: column; gap: 4px; align-items: flex-start; }
+  .req-task-title code, .req-criteria code { max-width: 100%; }
+}

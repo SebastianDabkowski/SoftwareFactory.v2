@@ -1,0 +1,73 @@
+name: softwarefactory-observe
+services:
+  db:
+    image: postgres:17.12-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    restart: unless-stopped
+    mem_limit: 480m
+    cpus: 0.75
+    environment:
+      POSTGRES_DB: factory_observations
+      POSTGRES_PASSWORD: ${DB_ADMIN:?}
+      SF_INGEST: ${SF_INGEST:?}
+      SF_VIEWER: ${SF_VIEWER:?}
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30", "-c", "work_mem=2MB", "-c", "log_min_error_statement=panic"]
+    volumes:
+      - observations:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    ports:
+      - "127.0.0.1:55437:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "factory_observations"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: &logs
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+  grafana:
+    image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    mem_limit: 560m
+    cpus: 1
+    group_add: ["${CADDY_GID:?}"]
+    environment:
+      GF_SERVER_PROTOCOL: socket
+      GF_SERVER_SOCKET: /run/edge/grafana.sock
+      GF_SERVER_SOCKET_GID: ${CADDY_GID:?}
+      GF_SERVER_SOCKET_MODE: "0660"
+      GF_SERVER_DOMAIN: factory.softwarestudio.dev
+      GF_SERVER_ROOT_URL: https://factory.softwarestudio.dev/api/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_INITIAL_ADMIN:?}
+      GF_SECURITY_SECRET_KEY: ${GF_SECRET:?}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_AUTH_PROXY_ENABLED: "true"
+      GF_AUTH_PROXY_HEADER_NAME: X-Factory-Grafana-User
+      GF_AUTH_PROXY_AUTO_SIGN_UP: "true"
+      GF_AUTH_PROXY_ENABLE_LOGIN_TOKEN: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_DISABLE_SIGNOUT_MENU: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_AUTO_ASSIGN_ORG_ROLE: Viewer
+      GF_USERS_VIEWERS_CAN_EDIT: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/sf-dashboards/sf-overview.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_LIVE_MAX_CONNECTIONS: "0"
+      SF_VIEWER: ${SF_VIEWER:?}
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./socket:/run/edge
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./dashboards:/etc/sf-dashboards:ro
+    logging: *logs
+volumes:
+  observations:
+  grafana:

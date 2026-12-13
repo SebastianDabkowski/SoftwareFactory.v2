@@ -1,0 +1,36 @@
+[Unit]
+Description=Software Factory observability collector
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=simple
+User=factory
+Group=factory
+WorkingDirectory=/opt/softwarefactory/observability
+ExecStart=/usr/bin/dotnet /opt/softwarefactory/observability/bin/FactoryObserver.dll
+Environment=FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
+Environment=FACTORY_SELF_FIX_STATE=/var/lib/softwarefactory-self-fix
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+LoadCredential=ingest:/opt/softwarefactory/observability/ingest
+Restart=always
+RestartSec=10
+CPUQuota=50%
+MemoryMax=320M
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Connect to the same user's running ASP.NET diagnostics sockets without
+# granting write access to the shared temporary directory.
+PrivateTmp=no
+ReadOnlyPaths=/tmp
+Environment=FACTORY_HTTP_LOG=/var/log/softwarefactory-http/edge.log
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

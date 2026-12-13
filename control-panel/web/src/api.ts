@@ -27,11 +27,24 @@ export type BoardColumn = 'todo' | 'inProgress' | 'readyToTest' | 'testing' | 'c
 export type CodeQuality = { path: string; at: string; findings: number; compilerErrors: number; highlights: string[];
   cSharpStatus?: string | null; snykStatus?: string | null };
 export type TestCaseCounts = { passed: number; failed: number; notRun: number };
-export type TestReport = {
-  scope: 'final' | 'tasks'; sprintId: string | null; historical: boolean; at: string;
+export type TestRequirement = { id: string; taskId: string; title: string; description: string };
+export type TestScenario = {
+  id: string; title: string; description: string | null; requirementId: string | null;
+  file: string | null; project: string | null; status: 'passed' | 'failed' | 'flaky' | 'skipped';
+  at: string; durationMs: number | null;
+  attempts: { status: 'passed' | 'failed' | 'skipped'; at: string; durationMs: number | null }[];
+};
+export type TestMeasurements = {
   checks: number; failedChecks: number; checksWithCases: number; cases: TestCaseCounts | null;
   details: { command: string; workingDirectory: string; exitCode: number; at: string; cases: TestCaseCounts | null }[];
 };
+export type TestRun = TestMeasurements & {
+  id: string; scope: 'final' | 'tasks' | 'qa' | 'deployment'; complete: boolean;
+  sprintId: string | null; taskId: string | null; historical: boolean; at: string;
+  unitIntegration: TestMeasurements | null;
+  scenarios: TestScenario[];
+};
+export type TestReport = TestRun & { runs: TestRun[]; requirements: TestRequirement[]; historyPartial: boolean };
 export type SnykSeverityCounts = { critical: number; high: number; medium: number; low: number; unspecified?: number };
 export type QualityOverview = {
   projects: number; classes: number; methods: number; classDependencies: number; projectReferences: number;
@@ -67,7 +80,9 @@ export type BoardCounts = { open: number; total: number; completed: number };
 export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: BoardCounts };
 export type Submission = { id: string; kind: FeedbackKind; title: string; description: string; createdAt: string; hasScreenshot: boolean;
   outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean; awaitingReply?: boolean };
+export type RequirementArea = { key: string; analysis: string | null; goal: string | null };
 export type ProjectDetail = { project: Project; goal: string; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
+  requirements?: RequirementArea[];
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
   publicAppOrigin?: string | null;
   stagePlanError?: string | null;
@@ -90,8 +105,14 @@ export type SelfFixStatus = {
 };
 export type SelfFixHistoryEntry = {
   at: string; project: string; sprint: string; task: string; attempts: number; outcome: string; summary: string; files: string[]; problem?: string | null;
+  diagnosis?: string | null; plan?: string | null; owner?: 'factory' | 'project' | 'provider' | 'operator' | null;
 };
-export type Overview = { sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[]; agents: Agent[]; jobs: Job[]; selfFix?: SelfFixStatus | null; selfFixHistoryCount?: number };
+export type Communication = { id: string; at: string; project: string; from: string; to: string; taskId: string | null };
+export type Overview = {
+  sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[];
+  factoryUsage: UsageTotals; factoryUsagePartial: boolean;
+  agents: Agent[]; communications?: Communication[]; jobs: Job[]; selfFix?: SelfFixStatus | null; selfFixHistoryCount?: number;
+};
 
 export type Account = { username: string; isAdmin: boolean; enabled: boolean };
 export type Session = { account: Account | null };

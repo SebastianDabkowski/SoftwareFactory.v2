@@ -3,9 +3,10 @@ using SoftwareFactory.Core;
 
 internal sealed record JournalTail(IEnumerable<string> Rows, bool Partial)
 {
-    public static async Task<JournalTail> ReadAsync(FactoryStore store, string name, int maxBytes, CancellationToken ct)
+    public static async Task<JournalTail> ReadAsync(FactoryStore store, string name, int maxBytes, CancellationToken ct,
+        string fileName = "events.jsonl")
     {
-        var path = FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/history/events.jsonl");
+        var path = FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/history/{fileName}");
         FileStream file;
         try { file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
         catch (FileNotFoundException) { return new([], false); }

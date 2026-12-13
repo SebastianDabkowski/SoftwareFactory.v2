@@ -1,0 +1,11 @@
+apiVersion: 1
+providers:
+  - name: Software Factory
+    orgId: 1
+    folder: Software Factory
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/sf-dashboards

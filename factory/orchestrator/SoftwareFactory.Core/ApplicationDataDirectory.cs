@@ -21,7 +21,7 @@ internal sealed class ApplicationDataDirectory : IDisposable
         password = null;
         if (bootstrap is null) return environment;
         password = "Aa1!" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
-        environment[bootstrap.LoginEnvironment] = "factory-probe-admin";
+        environment[bootstrap.LoginEnvironment] = bootstrap.TestIdentifier("factory-probe-admin");
         environment[bootstrap.PasswordEnvironment] = password;
         if (bootstrap.DataDirectoryEnvironment is { } dataName) environment[dataName] = path;
         return environment;

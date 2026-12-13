@@ -22,7 +22,8 @@ public sealed class SprintTests
         Assert.Equal("task-102", state.Sprints[1].TaskIds[0]);
         Assert.Equal("task-103", state.Sprints[2].TaskIds[0]);
         Assert.Null(state.ActiveSprintId);
-        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Ba);
+        Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Ba, Purpose: "business-research" });
+        Assert.Equal(4, f.Agents.Calls.Count(r => r is { Role: AgentRole.Ba, Purpose: "business-decision" }));
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "planning");
         Assert.Equal(3, f.Agents.Calls.Count(r => r.Role == AgentRole.Architect && r.TaskId == "sprint-planning"));
         Assert.True(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "docs/sprints/sprint-0001.json")));
@@ -186,7 +187,11 @@ public sealed class SprintTests
             FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, unowned), "not publishable");
             return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Needs broader ownership." });
         };
-        var state = await Factory(f, attempts: 3).StartAsync("proj1", true);
+        var restricted = new FactoryOrchestrator(f.Store, new FactoryOptions
+        {
+            MaxAttempts = 3, ProjectWideTaskAccess = false
+        }, f.Agents, f.Commands);
+        var state = await restricted.StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Blocked, state.Status);
         var task = Assert.Single(state.Plan!.Tasks);
         Assert.Equal(FailureKind.Infrastructure, task.FailureKind);
@@ -194,6 +199,29 @@ public sealed class SprintTests
         Assert.Null(task.ReworkWorkspace);
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Developer);
         Assert.False(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), unowned)));
+    }
+
+    [Fact]
+    public async Task ProjectWideDeveloperBlockerKeepsSharedChangesForRetryWithoutPublishing()
+    {
+        using var f = new Fixture();
+        const string shared = "src/shared.txt";
+        var attempts = 0;
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role != AgentRole.Developer) return Task.FromResult(f.Agents.Default(r));
+            var path = FactoryStore.SafePath(r.WorkingDirectory, shared);
+            if (++attempts == 1) FactoryStore.AtomicWrite(path, "in progress");
+            else Assert.Equal("in progress", File.ReadAllText(path));
+            return Task.FromResult(new AgentResult { Status = "blocked", Summary = "Missing dependency." });
+        };
+        var state = await Factory(f, attempts: 3).StartAsync("proj1", true);
+        var task = Assert.Single(state.Plan!.Tasks);
+        Assert.Equal(ProjectStatus.Blocked, state.Status);
+        Assert.Equal(FailureKind.DeveloperBlocked, task.FailureKind);
+        Assert.Equal(3, attempts);
+        Assert.NotNull(task.ReworkWorkspace);
+        Assert.False(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), shared)));
     }
 
     [Fact]

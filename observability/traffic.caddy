@@ -1,0 +1,32 @@
+# Site scope only. Caddy 2.6.2 has no log_append. Reserve its otherwise unused
+# user_id log slot for an opaque request token. Never import on a site using
+# Caddy authentication or {http.auth.user.id} for authorization or headers.
+# Application authentication is handled independently by the panel.
+map {http.request.uuid} {sftrace} {sfparent} {http.auth.user.id} {
+ ~^([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})$ ${1}${2}${3}${4}${5} ${1}${2}${3} req-${1}${2}${3}${4}${5}
+}
+request_header Traceparent "00-{sftrace}-{sfparent}-01"
+header X-Request-Id {sftrace}
+log {
+    output file /var/log/softwarefactory-http/edge.log {
+        roll_size 16MiB
+        roll_keep 3
+        roll_keep_for 48h
+        roll_uncompressed
+    }
+    format filter {
+        wrap json
+        fields {
+            request>headers delete
+            request>remote_ip delete
+            request>remote_port delete
+            request>client_ip delete
+            request>tls delete
+            request>host delete
+            request>method regexp ^(GET|HEAD|PUT|POST|DELETE|PATCH|OPTIONS)?.*$ $1
+            request>uri regexp ^(?:(/app/[A-Za-z0-9_-]{1,64}(?:/(?:dev|stage))?(?:/api(?:/(?:auth|session|login|logout|users|accounts|companies|contacts|customers|leads|opportunities|tasks|todos|projects|health|admin|reports|dashboard|settings))?|/assets)?|/api/(?:overview|server-metrics|health|settings|self-fix|projects|grafana|auth(?:/(?:login|logout|session|password|register))?|admin(?:/(?:agent-models|public-origin|accounts|invite))?)|/api|/app|/assets|/favicon[.]ico)(?:[/?]|$)|(/)(?:[?]|$))?.*$ $1$2
+            resp_headers delete
+            user_id regexp ^(?:req-([a-f0-9]{32}))?.*$ $1
+        }
+    }
+}

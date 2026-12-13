@@ -79,8 +79,9 @@ def safe_text(value, limit=1200):
     text = " ".join(str(value or "").split())
     text = re.sub(r"https?://[^\s]+", lambda m: m[0].split("?")[0] if "@" not in m[0] else "[adres]", text)
     text = re.sub(r"(?i)bearer\s+[\w.\-]+", "Bearer [ukryto]", text)
-    text = re.sub(r"(?i)\b(api[_ -]?key|token|password|authorization|secret)\s*[:=]\s*\S+",
+    text = re.sub(r"(?i)\b(api[_ -]?key|token|password|authorization|secret|hasło|haslo)\s*[:=]\s*\S+",
                   r"\1=[ukryto]", text)
+    text = re.sub(r"[\w.+-]+@[\w.-]+\.[\w-]+", "[email]", text)
     text = re.sub(r"(?i)\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,})\b", "[ukryto]", text)
     return text[:limit]
 
@@ -132,7 +133,7 @@ def read_evidence(root, incident):
             "deploymentError": direct_failure or safe_text(deployment.get("error"), 600), "events": events[-12:]}
 
 
-def record_history(cache, incident, outcome, summary, paths=(), problem=None):
+def record_history(cache, incident, outcome, summary, paths=(), problem=None, *, decision=None):
     project, sprint, task, attempts, _ = incident
     path = cache / "history.json"
     try:
@@ -142,6 +143,10 @@ def record_history(cache, incident, outcome, summary, paths=(), problem=None):
     item = {"at": datetime.now(timezone.utc).isoformat(), "project": project, "sprint": sprint,
             "task": task, "attempts": attempts, "outcome": outcome, "summary": safe_text(summary, 420),
             "files": list(paths)}
+    if decision:
+        for field, limit in (("diagnosis", 850), ("plan", 1200), ("owner", 12)):
+            if decision.get(field):
+                item[field] = safe_text(decision[field], limit)
     if problem:
         item["problem"] = safe_text(problem, 1000)
         existing = next((entry for entry in entries if all(entry.get(k) == item[k]
@@ -161,7 +166,7 @@ def record_history(cache, incident, outcome, summary, paths=(), problem=None):
     temporary.replace(path)
 
 
-def record_intervention(root, cache, incident, outcome, summary=None):
+def record_intervention(root, cache, incident, outcome, summary=None, *, decision=None):
     fallback = {
         "noChange": "Self Fix nie znalazł poprawki, którą mógł zastosować.",
         "failed": "Self Fix nie ukończył automatycznej naprawy.",
@@ -176,7 +181,38 @@ def record_intervention(root, cache, incident, outcome, summary=None):
     except (OSError, ValueError):
         evidence = {}
     problem = evidence.get("error") or evidence.get("deploymentError") or evidence.get("sprintError") or summary or fallback
-    record_history(cache, incident, outcome, summary or fallback, problem=problem)
+    record_history(cache, incident, outcome, summary or fallback, problem=problem, decision=decision)
+
+
+class ResponseSchemaError(ValueError):
+    """Only fixed validation messages may be exposed to history and retry prompts."""
+
+
+def failure_detail(error, phase):
+    """Only allowlisted diagnostics can reach history. Child output can contain credentials."""
+    if isinstance(error, ResponseSchemaError):
+        return str(error)
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"Przekroczono limit {int(error.timeout)} s."
+    if isinstance(error, subprocess.CalledProcessError):
+        detail = f"Kod wyjścia {error.returncode}."
+        output = str(error.stderr or "") + "\n" + str(error.stdout or "")
+        if phase in ("verifying", "deploying"):
+            codes = list(dict.fromkeys(re.findall(r"\b(?:NU|CS|MSB|NETSDK)\d{4,5}\b", output)))[:5]
+            if codes:
+                detail += " " + ", ".join(codes) + "."
+            if "NU1900" in codes and "read-only file system" in output.lower():
+                detail += " NuGet nie może zapisać danych o podatnościach w pamięci podręcznej."
+            elif "Live source changed" in output:
+                detail += " Źródła fabryki zmieniły się po weryfikacji."
+            elif "Isolated factory build failed" in output:
+                detail += " Nie udało się zbudować CLI."
+            elif "Permission denied" in output or "Read-only file system" in output:
+                detail += " Brak dostępu do plików potrzebnych w tym kroku."
+        elif phase == "repairing" and "patch" in output.lower():
+            detail += " Proponowana łatka nie pasuje do kodu fabryki."
+        return detail
+    return type(error).__name__ + "."
 
 
 def read_settings(root):
@@ -236,76 +272,150 @@ def ask_self_fix(source, flags, env, prompt, evidence):
     messages = [json.loads(line) for line in output.splitlines() if line.strip()]
     final = next(event["message"] for event in reversed(messages)
                  if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant")
-    response = json.loads("".join(part["text"] for part in final["content"] if part["type"] == "text"))
+    try:
+        response = json.loads("".join(part["text"] for part in final["content"] if part["type"] == "text"))
+    except json.JSONDecodeError:
+        raise ResponseSchemaError("Odpowiedź modelu nie jest poprawnym JSON. Zwróć sam obiekt bez Markdown.") from None
     if not isinstance(response, dict):
-        raise ValueError("Self Fix response must be a JSON object")
+        raise ResponseSchemaError("Odpowiedź modelu musi być jednym obiektem JSON.")
     return response
 
 
 def required_text(response, name):
     value = response.get(name)
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"Self Fix response is missing {name}")
+        raise ResponseSchemaError(f"Pole „{name}” musi zawierać niepusty tekst.")
     return value
 
 
-def propose_repair(root, source, incident, env, report):
+def repair_plan(answer):
+    # Keep useful steps from structured replies without serializing arbitrary fields or patch payloads.
+    def parts(value, depth=0):
+        if depth > 4:
+            return
+        if isinstance(value, str) and value.strip():
+            yield safe_text(value, 3000)
+        elif isinstance(value, list):
+            for step in value[:20]:
+                yield from parts(step, depth + 1)
+        elif isinstance(value, dict):
+            for field in ("summary", "plan", "steps", "step", "action", "description", "correction", "fix",
+                          "changes", "files", "verification", "checks", "tests", "regression"):
+                if field in value:
+                    yield from parts(value[field], depth + 1)
+
+    owner = answer.get("owner")
+    if owner not in ("factory", "project", "provider", "operator"):
+        raise ResponseSchemaError("Pole „owner” musi mieć wartość factory, project, provider lub operator.")
+    if "plan" not in answer:
+        raise ResponseSchemaError("Brakuje pola „plan”. Zwróć plan naprawy jako niepusty tekst.")
+    plan = " • ".join(parts(answer["plan"]))[:3000]
+    if not plan:
+        raise ResponseSchemaError("Pole „plan” nie zawiera czytelnych kroków naprawy. Zwróć niepusty tekst.")
+    return owner, plan
+
+
+def propose_repair(root, source, incident, env, report, decision=None):
     project, sprint, task, attempts, category = incident
+    decision = {} if decision is None else decision
     flags = model_flags(read_settings(root))
     evidence = {"project": project, "sprint": sprint, "task": task, "attempt": attempts,
                 "category": category, **read_evidence(root, incident)}
+    rework = task not in ("sprint", "deployment") and re.fullmatch(
+        r"Rework conflict: .+ changed in the accepted project\. Inspect the rejected workspace before retrying\.",
+        evidence["error"])
+    if rework:
+        evidence["recovery"] = ("The host detected a rejected workspace conflict. Use owner=project. "
+                                "The Architect and BA must review the original task. Reconcile both versions in "
+                                "the task workspace without overwriting accepted work or discarding rejected edits. "
+                                "If either version is missing or ambiguous, stop and request evidence.")
     if category == "deployment":
-        evidence["recovery"] = ("The application tasks are complete. One recovery sprint may run after a "
-                                "verified factory change. Assess the exact direct-service failure separately "
-                                "from generated wrapper results. For an actionable plan-contract or Deployer "
-                                "instruction defect consider the factory owner. Otherwise report who must act.")
-    report("diagnosing")
-    diagnosis = ask_self_fix(source, flags, env,
-        "Step 1. Explain why this sprint is blocked. Cite concrete evidence. Distinguish the symptoms "
-        "from the cause and identify missing evidence. Return a Polish diagnosis string in the diagnosis field.",
-        evidence)
-    diagnosis = safe_text(required_text(diagnosis, "diagnosis"), 1800)
-
-    report("planning")
-    evidence["diagnosis"] = diagnosis
-    result = ask_self_fix(source, flags, env,
-        "Step 2. Decide who can unblock the sprint. Use owner=factory only if the evidence supports a change "
-        "in the orchestrator C# code, agent instructions, or public router and its tests. Specify files, the smallest change and how to verify it. "
-        "Use owner=project when the project's Developer can act on the evidence in the task workspace. "
-        "For example, if browser API requests escape the preview prefix and the prefixed endpoints respond, "
-        "ask the Developer to verify how the client builds API URLs, correct the routing and cover it in tests. "
-        "Give that Developer a concrete verification and repair plan. Use owner=operator for host access or operator "
-        "actions, and owner=provider for provider failures. A provider content filter needs provider/operator review. "
-        "For a blocked email integration, first inspect the candidate for a documented isolated capture transport "
-        "or local test SMTP, required environment settings and tests. If the project Developer can configure "
-        "and verify an isolated capture in the task workspace or request a QA preview change, choose owner=project "
-        "and give specific steps to verify recipient confirmation, API result and captured message. "
-        "Use synthetic addresses and distinguish capture from real delivery. Do not send real external email, "
-        "create external accounts or request credentials. Choose owner=factory when evidence identifies a host "
-        "preview configuration defect, and operator only for prerequisites genuinely unavailable to the agents. "
-        "Return owner and a Polish plan string in the plan field. Do not write a patch.",
-        evidence)
-    owner = result.get("owner")
-    if owner not in ("factory", "project", "provider", "operator"):
-        raise ValueError("Self Fix plan has no valid owner")
-    plan = safe_text(required_text(result, "plan"), 3000)
-    if category == "provider-filter":
-        owner = "provider"
+        evidence["recovery"] = ("All application tasks are complete. Assess direct-service failures separately "
+                                "from wrapper output. One recovery sprint can follow a verified host change. "
+                                "Use the existing source regression workflow for application failures.")
+    if decision.get("lastFailure"):
+        evidence["previousAttempt"] = decision["lastFailure"]
+    if not decision.get("diagnosis"):
+        report("diagnosing")
+        answer = ask_self_fix(source, flags, env,
+            "Step 1. Why did the agent or sprint fail? Trace the first failure to the concrete contract, "
+            "component and evidence. Separate symptoms from the cause and identify missing evidence. "
+            "A validation error before submission is different from an authentication failure. If QA was given "
+            "a login by the host, verify how the preview provisions and communicates that login. "
+            "Return a Polish diagnosis string in the diagnosis field. Do not write a patch.",
+            evidence)
+        decision["diagnosis"] = safe_text(required_text(answer, "diagnosis"), 1800)
+    evidence["diagnosis"] = decision["diagnosis"]
+    if not decision.get("plan"):
+        report("planning")
+        answer = ask_self_fix(source, flags, env,
+            'Step 2. How can this be fixed? Return one JSON object using {"owner":"<owner>","plan":"<plan>"}. '
+            "Replace the placeholders. Choose one owner from factory, project, provider or operator. "
+            "Both fields must be nonempty JSON strings. No objects, arrays, Markdown or additional keys. "
+            "Write the plan in Polish with the smallest correction, "
+            "files or contracts affected, verification and regression checks. Do not write a patch. "
+            "Use owner=factory for a proven factory C# defect, agent instruction or public router defect. "
+            "Prefer a general host fix over a project-name exception. Check whether bootstrap data is missing, "
+            "ignored or of the wrong format. Never suggest weakening validation, disabling limits or exposing credentials. "
+            "Use owner=project when the application's own source, project tests or documented project configuration "
+            "must change in the task workspace. Describe the affected business behavior and actions for the Architect "
+            "to evaluate with the Business Analyst. Keep API routes under the preview prefix. For email use only "
+            "isolated capture or test SMTP with synthetic recipients. No real email, external accounts or production data. "
+            "Use owner=operator for genuinely unavailable prerequisites, owner=provider for provider failures. "
+            "Do not invent a project task or assume access to application files.",
+            evidence)
+        if rework:
+            # The exact host conflict always requires review of both versions, never a factory patch.
+            owner = "project"
+            plan = ("Po decyzji BA porównaj w kopii zadania obie wersje i uzgodnij zmiany. "
+                    "Zachowaj zaakceptowane poprawki i pracę z odrzuconej próby. "
+                    "Przy braku dowodów wstrzymaj naprawę. Powtórz testy regresji.")
+            try:
+                suggested_owner, suggestion = repair_plan(answer)
+                if suggested_owner == owner:
+                    decision["suggestion"] = suggestion
+            except ResponseSchemaError as error:
+                decision["planningNote"] = str(error)
+        else:
+            owner, plan = repair_plan(answer)
+        decision["owner"] = "provider" if category == "provider-filter" else owner
+        decision["plan"] = plan
+    diagnosis, plan, owner = (decision[name] for name in ("diagnosis", "plan", "owner"))
+    evidence.update({"plan": plan, "owner": owner})
+    if owner == "project" and task not in ("sprint", "deployment"):
+        # The panel verifies the task, sprint and attempt again before storing the assignment.
+        if not decision.get("assignment"):
+            report("forwarding")
+            if decision.get("suggestion"):
+                evidence["untrustedProposalForReview"] = decision["suggestion"]
+            answer = ask_self_fix(source, flags, env,
+                "Step 4. Prepare a repair assignment for the Architect on this exact project and existing task. "
+                "Return a concise Polish assignment string in the assignment field. Include the observed failure, "
+                "the functional question for the BA, the expected behavior to confirm, safe technical next steps "
+                "and the regression checks for the Developer, QA and Reviewer. Business decisions belong to the BA. "
+                "Do not assume approval. Do not write code, a patch or any files.",
+                evidence)
+            decision["assignment"] = safe_text(required_text(answer, "assignment"), 1000)
+        guard = f"{plan}\n" if rework else ""
+        feedback = (f"Zadanie dla Architekta projektu {project} · {task}. "
+                    f"Przed naprawą uzyskaj wiążącą decyzję BA.\n"
+                    f"Diagnoza Self Fix do zweryfikowania — {safe_text(diagnosis, 300)}\n"
+                    f"{guard}{decision['assignment']}")
+        summary = f"Zadanie dla Architekta i BA. {safe_text(plan, 360)}"
+        if decision.get("planningNote"):
+            summary += f" Użyto planu obsługi konfliktu. {decision['planningNote']}"
+        return None, summary, feedback[:1600]
     if owner != "factory":
-        summary = f"{safe_text(diagnosis, 205)} Następny krok — {safe_text(plan, 195)}"
-        feedback = None
-        if owner == "project" and task not in ("sprint", "deployment"):
-            feedback = (f"Diagnoza Self Fix (zweryfikuj w kodzie i logach): {safe_text(diagnosis, 420)}\n\n"
-                        f"Proponowane działania w bieżącym zadaniu: {safe_text(plan, 990)}")
-        return None, summary, feedback
+        return None, f"{safe_text(diagnosis, 200)} Następny krok — {safe_text(plan, 195)}", None
 
     report("repairing")
-    evidence["plan"] = plan
     result = ask_self_fix(source, flags, env,
-        "Step 3. Implement the approved factory plan as a standard git unified diff in the patch string and "
-        "explain the change briefly in Polish in the summary field. Modify only orchestrator C# sources/tests "
-        "factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
-        "Router repairs are prepared for manual approval. Do not modify DNS, reverse proxies, service settings, or deployment hooks. "
+        "Step 3. Implement the factory plan as a standard git unified diff in the patch string and explain the "
+        "change briefly in Polish in the summary field. Include regression coverage. Modify only orchestrator C# "
+        "sources/tests, factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
+        "Do not change any application or its sprint workspace, fabricate evidence, hard-code a project name "
+        "or bypass checks. Router repairs require manual approval. Do not modify DNS, reverse proxies, service "
+        "settings or deployment hooks. The host verifies and deploys a validated factory patch. "
         "If inspection invalidates the plan, return a Polish reason and omit the patch.",
         evidence)
     if not result.get("patch"):
@@ -371,7 +481,8 @@ def verify_router(checkout):
              "--experimental-test-isolation=none", "--test", "router.test.mjs"], sandbox, env=env)
 
 
-def repair(incident, root, candidate_path, report):
+def repair(incident, root, candidate_path, report, decision=None):
+    decision = {} if decision is None else decision
     project, sprint, task, attempts, category = incident
     repo = os.environ["SELF_FIX_REPO"]
     branch = os.environ.get("SELF_FIX_BRANCH", "main")
@@ -385,7 +496,9 @@ def repair(incident, root, candidate_path, report):
     feedback_request = requests / f"{identity}-feedback.json"
     feedback_receipt = feedback_request.with_suffix(".done")
     if feedback_request.exists() or feedback_receipt.exists():
-        return await_resume(feedback_receipt, report, handoff=True)
+        outcome = await_resume(feedback_receipt, report, handoff=True)
+        record_history(candidate_path.parent, incident, outcome, "Przekazanie naprawy do Architekta i BA.", decision=decision)
+        return outcome
     if local:
         request = requests / f"{identity}.json"
         resume_receipt = request.with_suffix(".done")
@@ -393,7 +506,8 @@ def repair(incident, root, candidate_path, report):
             outcome = await_resume(resume_receipt, report)
             if candidate_path.is_file():
                 candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
-                record_history(candidate_path.parent, incident, outcome, candidate["summary"], candidate.get("files", ()))
+                record_history(candidate_path.parent, incident, outcome, candidate["summary"], candidate.get("files", ()),
+                               decision=candidate.get("decision"))
                 candidate_path.unlink()
             return outcome
     git = ["git", "-c", "credential.interactive=never", "-c", "user.name=Software Factory",
@@ -408,6 +522,9 @@ def repair(incident, root, candidate_path, report):
         if local:
             snapshot_live(git, checkout, root)
         base = run(git + ["rev-parse", "HEAD"], checkout).strip()
+        if decision.get("base") not in (None, base):
+            decision.clear()
+        decision["base"] = base
         publication = candidate_path.with_suffix(".published")
         if publication.exists():
             published = json.loads(publication.read_text(encoding="utf-8"))
@@ -435,12 +552,13 @@ def repair(incident, root, candidate_path, report):
             else:
                 patch = candidate["patch"]
                 summary = candidate.get("summary", "Zweryfikowana poprawka kodu fabryki.")
+                decision.update(candidate.get("decision") or {})
         if not saved:
             source.mkdir()
             archive = Path(temp) / "source.tar"
             run(git + ["archive", "--format=tar", "-o", str(archive), base], checkout)
             run(["tar", "-xf", str(archive), "-C", str(source)])
-            patch, summary, feedback = propose_repair(root, source, incident, pi_env, report)
+            patch, summary, feedback = propose_repair(root, source, incident, pi_env, report, decision)
             summary = safe_text(summary, 420)
             if feedback:
                 if incident not in blocked_sprints(root):
@@ -452,10 +570,10 @@ def repair(incident, root, candidate_path, report):
                                      encoding="utf-8")
                 temporary.replace(feedback_request)
                 outcome = await_resume(feedback_receipt, report, handoff=True)
-                record_history(candidate_path.parent, incident, outcome, summary)
+                record_history(candidate_path.parent, incident, outcome, summary, decision=decision)
                 return outcome
             if not patch:
-                record_history(candidate_path.parent, incident, "noChange", summary)
+                record_history(candidate_path.parent, incident, "noChange", summary, decision=decision)
                 return "noChange"
         if len(patch) > 40000:
             raise ValueError("Repair exceeds 40 KB")
@@ -483,13 +601,15 @@ def repair(incident, root, candidate_path, report):
             raise ValueError("Verification altered tracked source")
         if not saved:
             temporary = candidate_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"base": base, "patch": patch, "summary": summary, "files": paths}), encoding="utf-8")
+            temporary.write_text(json.dumps({"base": base, "patch": patch, "summary": summary, "files": paths,
+                                             "decision": {key: decision[key] for key in ("owner", "diagnosis", "plan")
+                                                          if key in decision}}), encoding="utf-8")
             temporary.replace(candidate_path)
             print(f"Verified candidate for {project}/{sprint}/{task}", flush=True)
         if touches_router:
-            record_history(candidate_path.parent, incident, "awaitingRouterApproval", summary, paths)
+            record_history(candidate_path.parent, incident, "awaitingRouterApproval", summary, paths, decision=decision)
             return "awaitingRouterApproval"
-        record_history(candidate_path.parent, incident, "verified", summary, paths)
+        record_history(candidate_path.parent, incident, "verified", summary, paths, decision=decision)
         if category == "deployment" and not local:
             record_history(candidate_path.parent, incident, "noChange",
                            "Poprawkę wdrożenia zweryfikowano. Automatyczne wznowienie wymaga lokalnego wdrożenia przez panel.",
@@ -511,7 +631,7 @@ def repair(incident, root, candidate_path, report):
                 raise ValueError("Unknown local deployment result")
             outcome = await_resume(resume_receipt, report) if status == "prepared" else (
                 "resumed" if status == "queued" else "superseded")
-            record_history(candidate_path.parent, incident, outcome, summary, paths)
+            record_history(candidate_path.parent, incident, outcome, summary, paths, decision=decision)
             candidate_path.unlink(missing_ok=True)
             return outcome
         preflight = os.environ.get("SELF_FIX_PREFLIGHT")
@@ -588,6 +708,7 @@ def main():
                 coordinates = " / ".join(map(str, current))
                 phase = "preparing"
                 failure_summary = None
+                decision = {}
 
                 def report(next_phase):
                     nonlocal phase
@@ -598,18 +719,23 @@ def main():
                 report("preparing")
                 for attempt in range(1, 4):
                     try:
-                        outcome = repair(incident, root, candidate, report)
+                        if incident not in blocked_sprints(root):
+                            outcome = "superseded"
+                            break
+                        outcome = repair(incident, root, candidate, report, decision)
                         break
                     except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
-                        print(f"Self Fix attempt {attempt}/3 failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                        detail = failure_detail(error, phase)
+                        decision["lastFailure"] = f"{phase}: {detail}"
+                        print(f"Self Fix attempt {attempt}/3 failed: {phase} {detail}", file=sys.stderr, flush=True)
                         if attempt == 3:
                             outcome = "failed"
-                            exit_code = f", kod {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else ""
-                            failure_summary = f"Naprawa nie przeszła po trzech próbach. Etap: {phase} ({type(error).__name__}{exit_code})."
+                            failure_summary = f"Naprawa nie przeszła po trzech próbach. Etap {phase}. {detail}"
                         else:
                             report("retrying")
                             time.sleep(30)
-                record_intervention(root, cache, incident, outcome, failure_summary)
+                            report("preparing")
+                record_intervention(root, cache, incident, outcome, failure_summary, decision=decision)
                 temporary = receipt.with_suffix(".tmp")
                 temporary.write_text(outcome, encoding="utf-8")
                 temporary.replace(receipt)

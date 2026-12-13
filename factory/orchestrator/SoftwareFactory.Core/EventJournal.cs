@@ -40,6 +40,25 @@ public sealed class EventJournal(string directory, Action<string>? onActivity = 
         if (kind is not ("pi.event" or "pi.stderr" or "token.usage")) onActivity?.Invoke($"[{(SprintId is null ? taskId : SprintId + "/" + taskId)}] {agent}: {kind}");
     }
 
+    internal async Task SaveTestRunAsync(TestRunEvidence report)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var line = JsonSerializer.Serialize(report, Json.OptionsWithoutIndent);
+            await File.AppendAllTextAsync(FactoryStore.SafePath(directory, TestRunEvidence.FileName), line + "\n");
+            if (report is { Scope: "final", Complete: true })
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(directory, TestRunEvidence.LastFullFileName), line);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            // This supplementary history must never turn a failed check into a pass or undo an integration.
+            onActivity?.Invoke($"[{report.TaskId ?? "final"}] Cannot save test report ({ex.GetType().Name}).");
+        }
+        finally { _gate.Release(); }
+    }
+
     private static void Sanitize(JsonNode? node)
     {
         if (node is JsonObject obj)

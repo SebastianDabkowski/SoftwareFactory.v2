@@ -335,8 +335,41 @@ test('Self Fix feedback is saved once before resuming the blocked task', async (
   later.attempts = 7;
   later.comments = saved.comments;
   later.revisionFeedback = saved.revisionFeedback;
+  fixture.state.bugs[0].comments = state.bugs[0].comments;
   await writeFile(fixture.statePath, JSON.stringify(fixture.state));
   assert.equal(await send('self-fix-feedback-later', { ...request, sprint: 'sprint-0002', attempts: 7 }), 'already-forwarded');
+
+  const conflict = { ...request, sprint: 'sprint-0002', attempts: 7, feedback: 'Reconcile the rejected workspace with the accepted changes.' };
+  const checkpoint = later.reworkWorkspace;
+  later.error = 'Rework conflict: src/frontend/App.tsx changed in the accepted project. Inspect the rejected workspace before retrying.';
+  later.reworkWorkspace = null;
+  await writeFile(fixture.statePath, JSON.stringify(fixture.state));
+  assert.equal(await send('self-fix-conflict-missing', conflict), 'already-forwarded');
+
+  later.reworkWorkspace = checkpoint;
+  await writeFile(fixture.statePath, JSON.stringify(fixture.state));
+  assert.equal(await send('self-fix-conflict', conflict), 'queued');
+  await until(overview, data => data.jobs.filter(job => job.project === project && job.status !== 'running').length === 2);
+  const recovered = JSON.parse(await readFile(fixture.statePath, 'utf8'));
+  const recoveredTask = recovered.plan.tasks.find(task => task.id === request.task);
+  const handoffs = recoveredTask.comments.filter(comment => comment.author === 'selfFix');
+  assert.deepEqual(handoffs.map(comment => comment.id), [saved.comments[0].id, 'self-fix-rework-sprint-0002-7']);
+  assert.equal(handoffs[1].body, conflict.feedback);
+  assert.equal(recovered.bugs[0].comments.filter(comment => comment.id === handoffs[1].id).length, 1);
+
+  // Simulate a pending request after saving the handoff but before the queue accepted it.
+  later.comments = handoffs;
+  later.revisionFeedback = [feedback, conflict.feedback];
+  fixture.state.bugs[0].comments = handoffs;
+  await writeFile(fixture.statePath, JSON.stringify(fixture.state));
+  assert.equal(await send('self-fix-conflict-pending', conflict), 'queued');
+  await until(overview, data => data.jobs.filter(job => job.project === project && job.status !== 'running').length === 3);
+  const replay = JSON.parse(await readFile(fixture.statePath, 'utf8'));
+  assert.equal(replay.plan.tasks.find(task => task.id === request.task).comments.filter(comment => comment.author === 'selfFix').length, 2);
+  assert.equal(replay.bugs[0].comments.filter(comment => comment.id === handoffs[1].id).length, 1);
+  later.attempts = 8;
+  await writeFile(fixture.statePath, JSON.stringify(fixture.state));
+  assert.equal(await send('self-fix-conflict-loop', { ...conflict, attempts: 8 }), 'already-forwarded');
 });
 
 test('Self Fix queues only the verified exhausted deployment attempt', async () => {
@@ -377,6 +410,99 @@ test('Self Fix queues only the verified exhausted deployment attempt', async () 
   }
 });
 
+test('project requirements show owner, BA and task evidence in order on desktop and mobile', async () => {
+  const name = 'requirements-sample';
+  const project = join(root, 'projects', name, '.factory');
+  await mkdir(project, { recursive: true });
+  const headings = ['Wizja projektu', 'Problem biznesowy', 'Cele biznesowe', 'Użytkownicy i role', 'Zakres projektu',
+    'Procesy biznesowe', 'Wymagania funkcjonalne', 'Reguły biznesowe', 'Wymagania niefunkcjonalne', 'Kryteria akceptacji'];
+  const answers = ['Wspólna lista spraw zespołu.', 'Zlecenia giną w korespondencji.', 'Mniej zaległych spraw.',
+    'Kierownik i pracownik.', 'Lista i szczegóły spraw.', 'Kierownik przypisuje sprawę.', 'Filtrowanie według terminu.',
+    '**Tylko kierownik zmienia termin.**', 'Obsługa klawiaturą.', 'Nowa sprawa jest widoczna po odświeżeniu.'];
+  const context = headings.map((title, i) => '## ' + String(i + 1).padStart(2, '0') + '. ' + title + '\n' + answers[i]).join('\n\n')
+    + '\n<!--\nUkryty komentarz\n-->\n## Porównanie produktów\nPomijamy\n### Zakres\nPorównanie\n## Ryzyka i założenia\nRyzyko';
+  const state = { name, status: 'planned', goal: '# Cel projektu\n\n' + answers[0] + '\n\n## Użytkownicy i role\nOpiekun <em>klienta</em>',
+    business: { status: 'done', research: { context } },
+    plan: { tasks: [{ id: 'task-101', title: 'Rejestracja sprawy', description: 'Formularz zgłoszenia.',
+      acceptanceCriteria: ['Zapis wymaga tytułu.'] },
+      { id: 'repair-0001', isRepair: true, title: 'Naprawa techniczna', acceptanceCriteria: ['Kontrola hosta'] }] } };
+  const url = api + '/api/projects/' + name;
+  const read = async () => {
+    await writeFile(join(project, 'state.json'), JSON.stringify(state));
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    return (await response.json()).requirements;
+  };
+  try {
+    assert.equal((await rawFetch(url)).status, 401);
+    const rows = await read();
+    assert.deepEqual(rows.map(row => row.key), ['vision', 'problem', 'goals', 'users', 'scope', 'processes', 'functional', 'rules', 'nonFunctional', 'acceptance']);
+    assert.deepEqual(rows.map(row => row.analysis), answers);
+    assert.ok(!rows[0].goal);
+    assert.equal(rows[3].goal, 'Opiekun <em>klienta</em>');
+    if (process.env.PANEL_TEST_BROWSER === '1') {
+      const { chromium } = await import('playwright');
+      const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+      try {
+        for (const width of [1440, 390]) {
+          const page = await browser.newPage({ viewport: { width, height: 900 } });
+          page.setDefaultTimeout(6000);
+          await gotoAsAdmin(page, api + '/#/projects/' + name);
+          const panel = page.locator('.requirements-panel');
+          await panel.waitFor();
+          assert.equal(await page.locator('.project-grid + .goal + .requirements-panel + .kanban').count(), 1);
+          assert.equal(await page.locator('.kanban + .quality-panel + .scenario-report + .test-report + .stage-plan + .usage-panel').count(), 1);
+          const scenarios = page.locator('.scenario-report');
+          await scenarios.locator(':scope > summary').press('Enter');
+          await scenarios.getByText('Brak wykonanych scenariuszy').waitFor();
+          assert.equal(await scenarios.locator('.test-pass-rate').textContent(), '—');
+          await scenarios.locator('.test-criteria > summary').click();
+          await scenarios.getByText('Zapis wymaga tytułu.', {exact: true}).waitFor();
+          assert.doesNotMatch(await scenarios.innerText(), /repair-0001/);
+          await scenarios.locator(':scope > summary').click();
+          await panel.locator(':scope > summary').press('Enter');
+          const toggles = panel.locator('.req-toggle');
+          assert.equal(await toggles.count(), headings.length);
+          assert.equal(await panel.locator('.req-question').count(), headings.length);
+          await toggles.first().press('Space');
+          assert.equal(await panel.locator('#requirement-vision p').innerText(), answers[0]);
+          assert.equal(await panel.locator('.req-answer:visible').count(), 1);
+          if (process.env.PANEL_TEST_SCREENSHOTS)
+            await panel.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'requirements-' + width + '.png') });
+          await panel.getByRole('button', { name: 'Rozwiń wszystkie' }).click();
+          assert.equal(await panel.locator('.req-answer:visible').count(), 10);
+          assert.equal(await panel.locator('#requirement-users em').count(), 0);
+          assert.match(await panel.locator('#requirement-users').innerText(), /Opiekun <em>klienta<\/em>/);
+          assert.match(await panel.locator('#requirement-scope').innerText(), /Formularz zgłoszenia/);
+          assert.doesNotMatch(await panel.innerText(), /repair-0001/);
+          assert.match(await panel.locator('#requirement-acceptance').innerText(), /task-101#1\s*Zapis wymaga tytułu/);
+          assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+          await panel.getByRole('button', { name: 'Zwiń wszystkie' }).click();
+          assert.equal(await panel.locator('.req-answer:visible').count(), 0);
+          await page.close();
+        }
+      } finally { await browser.close(); }
+    }
+    state.goal = 'Prosty rejestr spraw.\n\n**Technologie:**\n.NET\n**Wymagania:**\nEksport do CSV.';
+    state.business.research.context = '## 1. Użytkownicy i wartość\nPracownicy.\n**Funkcjonalności:**\nLista.\n## 2. Priorytety MVP\nWyszukiwanie.';
+    const legacy = await read();
+    assert.equal(legacy[0].goal, 'Prosty rejestr spraw.');
+    assert.equal(legacy[8].goal, '.NET');
+    assert.equal(legacy[6].goal, 'Eksport do CSV.');
+    assert.equal(legacy[3].analysis, 'Pracownicy.');
+    assert.equal(legacy[4].analysis, 'Wyszukiwanie.');
+    assert.equal(legacy[6].analysis, 'Lista.');
+    state.business.research.context = '## Użytkownik i wartość\nOpiekun.\n## Zakres i kolejność wdrożenia\nLista.\n## Mierzalny odbiór\nZapis.\n5. Proponowany cel pilotażu: 4 z 5 prób udanych.';
+    const pilot = await read();
+    assert.equal(pilot[3].analysis, 'Opiekun.');
+    assert.equal(pilot[4].analysis, 'Lista.');
+    assert.equal(pilot[9].analysis, 'Zapis.');
+    assert.match(pilot[2].analysis, /Proponowany cel pilotażu[\s\S]+4 z 5/);
+    delete state.business;
+    assert.ok((await read()).every(row => !row.analysis));
+  } finally { await rm(dirname(project), { recursive: true, force: true }); }
+});
+
 test('Self Fix history exposes intervention details and counts old and new entries', async () => {
   const directory = join(root, 'self-fix-test');
   await mkdir(directory, { recursive: true });
@@ -385,8 +511,15 @@ test('Self Fix history exposes intervention details and counts old and new entri
     project: 'sample-app', sprint: 'sprint-0002', task: 'task-001', attempts: index + 1,
     outcome: 'verified', summary: `Naprawa ${index + 1}`, files: ['factory/agents/deployer.md'],
   }));
-  entries[0] = { ...entries[0], outcome: 'noChange', files: [], problem: 'Podgląd QA odrzucił adres testowego CSV.' };
+  entries[0] = {
+    ...entries[0], outcome: 'noChange', files: [], problem: 'Podgląd QA odrzucił adres testowego CSV.',
+    owner: 'factory', diagnosis: 'Konfiguracja QA wskazuje nieaktualny adres.',
+    plan: 'Popraw konfigurację podglądu i powtórz test. ' + 'x'.repeat(100),
+  };
   entries[1] = { ...entries[1], outcome: 'failed' };
+  entries[2] = { ...entries[2], outcome: 'handedOff', owner: 'project', diagnosis: 'Błąd aplikacji', plan: 'Napraw import.' };
+  entries[3] = { ...entries[3], outcome: 'handedOff' };
+  entries[4] = { ...entries[4], diagnosis: 'Diagnoza bez planu' };
   const file = join(directory, 'history.json');
   await writeFile(file, JSON.stringify(entries));
   try {
@@ -401,6 +534,10 @@ test('Self Fix history exposes intervention details and counts old and new entri
     assert.equal(history[0].summary, entries[0].summary);
     assert.equal(history[0].problem, entries[0].problem);
     assert.equal(history[1].problem ?? null, null);
+    for (const field of ['diagnosis', 'plan', 'owner']) {
+      assert.equal(history[0][field], entries[0][field]);
+      assert.equal(history[1][field] ?? null, null);
+    }
     assert.deepEqual(history.at(-1).files, entries.at(-1).files);
     if (process.env.PANEL_TEST_BROWSER === '1') {
       const { chromium } = await import('playwright');
@@ -417,10 +554,24 @@ test('Self Fix history exposes intervention details and counts old and new entri
         await intervention.getByText('Wymaga interwencji', { exact: true }).waitFor();
         await intervention.getByText(entries[0].problem, { exact: true }).waitFor();
         assert.equal(await page.locator('.self-fix-entry-intervention').count(), 2);
+        await intervention.getByText('Diagnoza i plan naprawy', { exact: true }).click();
+        await intervention.getByText(entries[0].diagnosis, { exact: true }).waitFor();
+        await intervention.getByText(entries[0].plan, { exact: true }).waitFor();
+        await intervention.getByText('Self Fix · kod fabryki').waitFor();
+        const cards = page.locator('.self-fix-entry');
+        await cards.nth(2).getByText(/Zlecono naprawę Architektowi.*decyzja BA/).waitFor();
+        await cards.nth(3).getByText('Zlecono wznowienie z uwagami Self Fix').waitFor();
+        assert.equal(await cards.nth(3).locator('.self-fix-path').count(), 0);
+        await cards.nth(4).getByText('Szczegóły decyzji').click();
+        await cards.nth(4).getByText(entries[4].diagnosis).waitFor();
+        assert.equal(await cards.nth(4).locator('dt').count(), 1);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         await intervention.getByRole('button', { name: 'Kopiuj log' }).click();
         const copied = await page.evaluate(() => window.copiedSelfFixLog);
         assert.ok(copied.includes(entries[0].problem));
+        assert.ok(copied.includes(entries[0].diagnosis));
+        assert.ok(copied.includes(entries[0].plan));
+        assert.ok(copied.includes('Self Fix · kod fabryki'));
         assert.ok(copied.includes(history[0].at));
         assert.ok(copied.includes('Wymaga interwencji'));
       } finally { await browser.close(); }
@@ -558,6 +709,32 @@ test('token and cost accounting combines historical Pi and current records once,
   assert.equal((await get()).usage.partial, false);
 });
 
+test('factory usage sums project histories once, with separate missing costs and partial reads', async () => {
+  const before = await overview();
+  const name = 'factory-usage-fixture';
+  const dir = join(root, 'projects', name, '.factory');
+  const file = join(dir, 'history', 'events.jsonl');
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(join(dir, 'state.json'), JSON.stringify({ name, status: 'completed' }));
+  assert.deepEqual((await overview()).factoryUsage, before.factoryUsage);
+  const row = (taskId, data) => JSON.stringify({ kind: 'token.usage', taskId, data: { accountingVersion: 1, ...data } }) + '\n';
+  await writeFile(file, row('planning', { totalTokens: 2000, costUsd: 0.0061 })
+    + row('task-001', { totalTokens: 50, costUsd: 0.0061 }) + row('task-001', { totalTokens: 4 }));
+  const { factoryUsage: sum } = await overview();
+  assert.equal(sum.totalTokens, before.factoryUsage.totalTokens + 2054);
+  assert.ok(Math.abs(sum.costUsd - before.factoryUsage.costUsd - 0.0122) < 1e-10);
+  assert.equal(sum.records, before.factoryUsage.records + 3);
+  assert.equal(sum.tokenRecords, before.factoryUsage.tokenRecords + 3);
+  assert.equal(sum.costRecords, before.factoryUsage.costRecords + 2);
+  await appendFile(file, '{"kind":"token.usage", malformed}\n');
+  assert.equal((await overview()).factoryUsagePartial, true);
+  await writeFile(file, row('planning', { totalTokens: 2000, costUsd: 0 }));
+  const restored = await overview();
+  assert.equal(restored.factoryUsage.costUsd, before.factoryUsage.costUsd);
+  assert.equal(restored.factoryUsage.costRecords, before.factoryUsage.costRecords + 1);
+  assert.equal(restored.factoryUsagePartial, before.factoryUsagePartial);
+});
+
 test('application test report uses the latest final run only, counts the last attempt, and falls back to task evidence without guessing', async () => {
   const { testReport, board } = await (await fetch(api + '/api/projects/sample-app')).json();
   assert.equal(testReport.scope, 'final');
@@ -588,6 +765,264 @@ test('application test report uses the latest final run only, counts the last at
   assert.equal(fallback.failedChecks, 1);
   assert.equal(fallback.cases, null);
   assert.equal(fallback.details[0].cases, null);
+});
+
+async function seedScenarioReport() {
+  const name = 'scenario-report';
+  const base = join(root, 'projects', name, '.factory');
+  const history = join(base, 'history');
+  await mkdir(history, { recursive: true });
+  const criteria = ['Zapisane zadanie pozostaje po odświeżeniu listy.', 'Lista pokazuje wyłącznie otwarte zadania.',
+    'Pusta nazwa nie pozwala dodać zadania.', 'Użytkownik może usunąć zadanie.', 'Można zmienić kolejność zadań.'];
+  const checkAt = '2026-12-10T10:20:30Z';
+  await writeFile(join(base, 'state.json'), JSON.stringify({
+    name, status: 'planned', goal: 'Lista zadań', plan: { architecture: 'Demo', tasks: [
+      { id: 'task-101', title: 'Zarządzanie zadaniami', status: 'done', acceptanceCriteria: criteria },
+    ] },
+    sprints: [{ id: 'sprint-0001', number: 1, status: 'completed', taskIds: ['task-101'], checks: [
+      { testRunId: 'regression', testRunComplete: true, command: {fileName: 'node', arguments: ['private-argument']}, at: checkAt, output: 'private-output', exitCode: 0 },
+    ] }, {id: 'sprint-0002', number: 2, status: 'blocked', taskIds: []}],
+  }));
+  const names = ['Dodanie zadania', 'Filtrowanie według statusu', 'Walidacja pustej nazwy', 'Usunięcie zadania'];
+  const descriptions = ['Użytkownik dodaje zadanie i po odświeżeniu widzi je na liście.',
+    'Po wybraniu filtra „Otwarte” ukończone zadania znikają z listy.', 'Formularz z pustą nazwą wyświetla komunikat o błędzie.',
+    'Po potwierdzeniu usunięcia zadanie znika z listy.'];
+  const scenario = (i, status, at) => ({
+    id: 'pw-' + i, status, at, title: names[i], description: descriptions[i], file: 'tests/browser/tasks.spec.ts',
+    project: 'chromium', requirementId: 'task-101#' + (i + 1), durationMs: [1380, 2250, 552, 0][i],
+    attempts: (status === 'flaky' ? ['failed','passed'] : [status]).map((outcome, index) =>
+      ({ at: new Date(Date.parse(at) - (status === 'flaky' && !index ? 1800 : 0)).toISOString(), status: outcome, durationMs: 412 })),
+    error: 'private-exception', attachments: ['private-token'],
+  });
+  const run = (id, scope, complete, at, statuses) => ({
+    id, scope, complete, at, sprintId: id === 'partial' || id === 'recent-qa' ? 'sprint-0002' : 'sprint-0001',
+    taskId: scope === 'qa' ? 'task-101' : null,
+    checks: [
+      ...(id === 'regression' ? [{ command: 'dotnet', workingDirectory: '.', at, exitCode: 0, cases: { passed: 5, failed: 0, notRun: 0 }, scenarios: [] }] : []),
+      { command: 'npm', arguments: ['private-argument'], workingDirectory: 'tests/browser', at, exitCode: statuses.includes('failed') ? 1 : 0,
+        scenarios: statuses.map((s, i) => scenario(i, s, at)), output: 'private-output' },
+    ],
+  });
+  const full = run('regression', 'final', true, checkAt, ['passed','flaky','failed','skipped']);
+  await writeFile(join(history, 'last-full-test-run.json'), JSON.stringify(full));
+  await writeFile(join(history, 'test-runs.jsonl'), [
+    run('prior-qa', 'qa', true, '2026-12-08T09:30:02Z', ['failed','passed']),
+    full,
+    run('recent-qa', 'qa', true, '2026-12-11T13:08:59Z', ['passed', 'passed', 'passed']),
+    run('partial', 'final', false, '2026-12-11T13:21:17Z', ['passed']),
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  return name;
+}
+
+test('scenario report retains last full run, links requirements and shows failed attempts without private logs', async () => {
+  const name = await seedScenarioReport();
+  const url = api + '/api/projects/' + name;
+  const { testReport: report } = await (await fetch(url)).json();
+  assert.equal(report.id, 'regression');
+  assert.deepEqual(report.runs.map(run => run.id), ['partial','recent-qa','regression','prior-qa']);
+  assert.deepEqual(report.cases, {passed:7, failed:1, notRun:1});
+  assert.deepEqual(report.unitIntegration.cases, {passed:5, failed:0, notRun:0});
+  assert.equal(report.unitIntegration.checks, 1);
+  assert.equal(report.unitIntegration.failedChecks, 0);
+  assert.deepEqual(report.unitIntegration.details.map(check => check.command), ['dotnet']);
+  assert.equal(report.runs[0].unitIntegration, null);
+  assert.equal(report.runs[1].unitIntegration, null);
+  assert.equal(report.requirements.length, 5);
+  assert.equal(report.requirements[1].id, report.scenarios[1].requirementId);
+  assert.deepEqual(report.scenarios[1].attempts.map(item => item.status), ['failed','passed']);
+  assert.equal(report.runs[1].scope, 'qa');
+  assert.equal(report.runs[1].checks, 0);
+  assert.doesNotMatch(JSON.stringify(report), /private-/);
+  const history = join(root, 'projects', name, '.factory/history');
+  await writeFile(join(history, 'test-runs.jsonl'), '{invalid}\n');
+  const {testReport: recovered} = await (await fetch(url)).json();
+  assert.equal(recovered.id, 'regression');
+  assert.equal(recovered.historyPartial, true);
+  assert.equal(recovered.scenarios.length, 4);
+  const recent = report.runs.find(run => run.id === 'recent-qa');
+  const other = Array.from({length: 35}, (_, i) => {
+    const at = new Date(Date.UTC(2026, 11, 12, 12, i)).toISOString();
+    return { id: 'check-' + i, at, scope: 'tasks', complete: true, taskId: 'task-101',
+      checks: [{ command: 'dotnet', workingDirectory: '.', exitCode: 0, at, cases: { passed: 5, failed: 0, notRun: 0 }, scenarios: [] }] };
+  });
+  const qa = { ...recent, checks: [{ command: 'Playwright', workingDirectory: '.', exitCode: 0, at: recent.at, scenarios: recent.scenarios }] };
+  await writeFile(join(history, 'test-runs.jsonl'), [qa, ...other].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const {testReport: longHistory} = await (await fetch(url)).json();
+  assert.equal(longHistory.historyPartial, true);
+  assert.equal(longHistory.runs.length, 30);
+  assert.equal(longHistory.id, 'regression');
+  assert.equal(longHistory.runs[0].id, 'check-34');
+  assert.deepEqual(longHistory.runs.slice(-2).map(run => run.id), ['recent-qa', 'regression']);
+  const mixed = {id:'mixed-run', scope:'tasks', at:recent.at, complete:true, checks:[
+    {command:'npm', workingDirectory:'.', at:recent.at, exitCode:1, cases:{passed:8, failed:1, notRun:1}, hasPlaywright:true,
+      unitIntegrationCases:{passed:5, failed:1, notRun:1}, scenarios:recent.scenarios},
+    {command:'npm', workingDirectory:'.', at:recent.at, exitCode:0, cases:{passed:3, failed:0, notRun:0}, hasPlaywright:true, scenarios:[]},
+  ]};
+  await writeFile(join(history, 'test-runs.jsonl'), JSON.stringify(mixed) + '\n');
+  const {testReport: separated} = await (await fetch(url)).json();
+  const split = separated.runs.find(run => run.id === 'mixed-run').unitIntegration;
+  assert.equal(split.checks, 1);
+  assert.equal(split.failedChecks, 1);
+  assert.deepEqual(split.cases, {passed:5, failed:1, notRun:1});
+});
+
+test('portal themes follow system until selected and persist across login, navigation, reload and other tabs', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  const button = (page, mode) => page.getByRole('button', { name: mode === 'dark' ? 'Motyw ciemny' : 'Motyw jasny', exact: true });
+  const check = async (page, mode) => {
+    await page.waitForFunction(mode => document.documentElement.dataset.theme === mode && getComputedStyle(document.documentElement).colorScheme === mode, mode);
+    assert.equal(await button(page, mode).getAttribute('aria-pressed'), 'true');
+    assert.equal(await button(page, mode === 'dark' ? 'light' : 'dark').getAttribute('aria-pressed'), 'false');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  };
+  const capture = async (page, name) => {
+    if (!process.env.PANEL_THEME_PREVIEW) return;
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({path:join(process.env.PANEL_THEME_PREVIEW, name + '-' + page.viewportSize().width + '.png')});
+  };
+  try {
+    const name = await seedScenarioReport();
+    for (const width of [1440, 390, 320]) {
+      const context = await browser.newContext({ viewport: {width, height: 900}, colorScheme: 'dark', reducedMotion:'reduce' });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', err => errors.push(err.message));
+      page.setDefaultTimeout(6500);
+      await page.goto(api);
+      await page.locator('#auth-title').waitFor();
+      await check(page, 'dark');
+      await capture(page, 'login');
+      await page.emulateMedia({colorScheme:'light'});
+      await check(page, 'light');
+      await button(page, 'dark').press('Enter');
+      await check(page, 'dark');
+      await gotoAsAdmin(page);
+      await page.locator('.stats').waitFor();
+      await check(page, 'dark');
+      await capture(page, 'overview');
+      const surface = elem => elem.evaluate(node => getComputedStyle(node).backgroundColor);
+      const dark = await surface(page.locator('.sidebar'));
+      assert.equal(dark, 'rgb(21, 31, 48)');
+      await page.getByRole('button', {name:'Nowy projekt', exact:true}).click();
+      await page.getByRole('dialog').waitFor();
+      assert.equal(await surface(page.getByRole('dialog')), dark);
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog').waitFor({state:'hidden'});
+      await page.goto(api + '/#/projects/' + name);
+      await page.locator('.kanban').waitFor();
+      await check(page, 'dark');
+      assert.equal(await surface(page.locator('.quality-panel')), dark);
+      await page.locator('.requirements-panel > summary').click();
+      await page.locator('.req-toggle').first().click();
+      await page.locator('.scenario-report > summary').click();
+      await page.locator('.test-scenario').first().waitFor();
+      await page.locator('.scenario-report').evaluate(el => el.scrollIntoView({block:'start'}));
+      await capture(page, 'scenarios');
+      await button(page, 'light').click();
+      await check(page, 'light');
+      assert.equal(await surface(page.locator('.quality-panel')), 'rgb(255, 255, 255)');
+      assert.equal(await page.locator('.test-scenario').count(), 4);
+      assert.equal(await page.locator('.req-toggle').first().getAttribute('aria-expanded'), 'true');
+      await page.emulateMedia({colorScheme:'dark'});
+      await page.reload();
+      await page.locator('.kanban').waitFor();
+      await check(page, 'light');
+      const other = await context.newPage();
+      await other.goto(api + '/#/agents');
+      await other.locator('.network').waitFor();
+      await check(other, 'light');
+      await button(other, 'dark').click();
+      await check(page, 'dark');
+      await capture(other, 'agents');
+      await page.goto(api + '/#/settings');
+      await page.locator('.settings-panel').first().waitFor();
+      await check(page, 'dark');
+      await page.goto(api + '/#/self-fix/history');
+      await page.getByRole('heading', { name:'Historia Self Fix' }).waitFor();
+      await check(page, 'dark');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    const blocked = await browser.newPage({colorScheme:'light'});
+    await blocked.addInitScript(() => Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('Denied', 'SecurityError'); } }));
+    await blocked.goto(api);
+    await button(blocked, 'dark').click();
+    await check(blocked, 'dark');
+  } finally { await browser.close(); }
+});
+
+test('scenario report browser: full regression, QA, history, filters, percentages and requirement gaps', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const name = await seedScenarioReport();
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440,390,320]) {
+      const page = await browser.newPage({viewport: {width,height:1000}});
+      const errors = [];
+      page.on('pageerror', err => errors.push(err.message));
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      const panel = page.locator('.scenario-report');
+      const unit = page.locator('.test-report');
+      await unit.locator(':scope > summary').click();
+      await unit.getByRole('heading', { name: 'Ostatni pełny przebieg' }).waitFor();
+      assert.equal(await unit.locator('.test-pass-rate').textContent(), '100%');
+      assert.equal(await unit.locator('.test-report-table').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+      assert.equal(await unit.locator('tbody tr').count(), 1);
+      assert.match(await unit.locator('tbody').innerText(),/dotnet/);
+      assert.equal(await unit.locator('.test-scenario').count(), 0);
+      await panel.locator(':scope > summary').press('Enter');
+      await panel.getByRole('heading', { name: 'Ostatnie wyniki scenariuszy' }).waitFor();
+      const selector = panel.getByLabel('Wybierz przebieg E2E');
+      assert.equal(await selector.inputValue(), '');
+      assert.equal(await panel.locator('.test-pass-rate').textContent(), '100%');
+      const rows = panel.locator('.test-scenario');
+      await rows.first().waitFor();
+      assert.equal(await rows.count(), 4);
+      assert.equal(Date.parse(await rows.first().locator('.test-scenario-name time').getAttribute('datetime')), Date.parse('2026-12-11T13:21:17Z'));
+      assert.equal(await rows.first().locator('.test-spark i').count(), 4);
+      await selector.selectOption('regression');
+      await panel.getByRole('heading', { name: 'Ostatni pełny przebieg' }).waitFor();
+      assert.equal(await panel.locator('.test-pass-rate').textContent(), '66,7%');
+      assert.equal(await panel.locator('.scenario-outcomes .scenario-bar span').count(), 4);
+      assert.equal(await rows.first().locator('.test-spark [data-selected="true"]').count(), 1);
+      assert.match(await panel.locator('.scenario-coverage').innerText(), /3 z 5/);
+      assert.equal(await unit.locator('.test-pass-rate').textContent(), '100%');
+      assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+      await rows.nth(1).locator('summary').click();
+      await panel.getByText('Próba 1').waitFor();
+      await panel.getByText('Próba 2').waitFor();
+      await panel.getByText('Lista pokazuje wyłącznie otwarte zadania.', {exact:true}).waitFor();
+      assert.equal(await panel.locator('.test-timeline > li').count(), 3);
+      if (process.env.PANEL_REPORT_PREVIEW) {
+        await page.evaluate(() => document.fonts.ready);
+        await panel.screenshot({path:join(process.env.PANEL_REPORT_PREVIEW, 'raport-' + width + '.png')});
+      }
+      await panel.getByRole('button',{name:'Niezaliczone',exact:true}).click();
+      assert.equal(await rows.count(), 1);
+      await rows.first().getByText('Walidacja pustej nazwy').waitFor();
+      await panel.getByRole('button',{name:'Z historią błędów'}).click();
+      assert.equal(await rows.count(), 3);
+      await panel.getByRole('searchbox').fill('task-101#1');
+      assert.equal(await rows.count(), 1);
+      await rows.first().locator('summary').click();
+      await panel.locator('.test-timeline time[datetime^="2026-12-08"]').first().waitFor();
+      await panel.locator('.test-criteria > summary').click();
+      await panel.getByText('Można zmienić kolejność zadań.', {exact:true}).waitFor();
+      await selector.selectOption('recent-qa');
+      assert.equal(await panel.locator('.test-pass-rate').textContent(), '100%');
+      assert.equal(await panel.locator('.test-checks').count(), 0);
+      await selector.selectOption('partial');
+      assert.match(await panel.locator('.test-run-head h3').textContent(),/niepełny/);
+      assert.equal(await rows.count(), 1);
+      await selector.selectOption('');
+      assert.equal(await rows.count(), 4);
+      assert.equal(await unit.locator('tbody tr').count(), 1);
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  } finally { await browser.close(); }
 });
 
 const severityCounts = (critical, high, medium, low) => ({ critical, high, medium, low, unspecified: 0 });
@@ -1131,6 +1566,63 @@ test('launch and session-scoped stop use the actual factory supervisor', async (
   }
 });
 
+test('factory usage remains global when filtering projects, handles missing data and fits on phones', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const data = await overview();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(7500);
+    await page.route('**/api/overview', route => route.fulfill({ json: data }));
+    await gotoAsAdmin(page);
+    const stats = page.getByRole('region', { name: 'Podsumowanie fabryki' });
+    const tokens = stats.locator('.metric-tokens');
+    const cost = stats.locator('.metric-cost');
+    await stats.waitFor();
+    assert.equal(await tokens.locator('strong').textContent(), Math.round(data.factoryUsage.totalTokens / 1_000_000).toLocaleString('pl-PL') + ' mln');
+    assert.ok((await tokens.getAttribute('title')).includes(data.factoryUsage.totalTokens.toLocaleString('pl-PL')));
+    assert.equal(await stats.getByText('Aktywne wywołania').count(), 0);
+    const original = await stats.innerText();
+    await page.getByRole('searchbox', { name: 'Szukaj projektu' }).fill('sample-app');
+    await page.getByLabel('Projekt na mapie').selectOption('sample-app');
+    assert.equal(await stats.innerText(), original);
+
+    data.factoryUsagePartial = false;
+    data.factoryUsage = { ...data.factoryUsage, totalTokens: 1_283_409_512, costUsd: 1234.56789, records: 5, costRecords: 5, tokenRecords: 5 };
+    await page.reload();
+    await tokens.getByText('1283 mln', { exact: true }).waitFor();
+    assert.match(await tokens.getAttribute('title'), /1\s283\s409\s512/);
+    await cost.getByText(/1234,57\sUSD/).waitFor();
+    assert.match(await cost.getAttribute('title'), /1234,56789\sUSD/);
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [1800, 1440, 1201, 960, 600, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.equal(await stats.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, 'width ' + width);
+      assert.equal(await stats.locator('strong').evaluateAll(nodes => nodes.every(node =>
+        node.scrollWidth <= node.clientWidth + 1 && node.clientHeight < 1.5 * parseFloat(getComputedStyle(node).lineHeight))), true, 'width ' + width);
+      if (process.env.PANEL_FACTORY_PREVIEW) {
+        const head = await page.locator('.page-head').boundingBox();
+        const row = await stats.boundingBox();
+        await page.screenshot({path:join(process.env.PANEL_FACTORY_PREVIEW, 'fabryka-' + width + '.png'),
+          clip: { x: head.x - 12, y: head.y - 12, width: head.width + 24, height: row.y + row.height - head.y + 24 }});
+      }
+    }
+    data.factoryUsage = { ...data.factoryUsage, costRecords: 4, totalTokens: 39_660_857 };
+    await page.reload();
+    await cost.getByText('Dane częściowe').waitFor();
+    await tokens.getByText('40 mln', { exact: true }).waitFor();
+    assert.equal(await tokens.locator('small').count(), 0);
+    data.factoryUsage.totalTokens = 420_000;
+    await page.reload();
+    await tokens.getByText('< 1 mln', { exact: true }).waitFor();
+    data.factoryUsage = { ...data.factoryUsage, totalTokens: null, costUsd: 0, tokenRecords: 0, costRecords: 5 };
+    await page.reload();
+    await tokens.getByText('—').waitFor();
+    await cost.getByText(/^0,00\sUSD$/).waitFor();
+    assert.equal(await cost.locator('small').count(), 0);
+  } finally { await browser.close(); }
+});
+
 test('overview shows CPU, RAM and disk on desktop and mobile', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
@@ -1542,6 +2034,120 @@ test('quality collapses by keyboard and Snyk lists severity counts by project on
   } finally { await browser.close(); }
 });
 
+test('agent communication uses journal metadata, supports replay and respects reduced motion', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
+  const journal = join(root, 'projects', 'sample-app', '.factory', 'history', 'agent-messages.jsonl');
+  const send = async (id, from, to) => {
+    const row = { id, kind: 'message.sent', at: new Date().toISOString(), taskId: 'task-050',
+      data: { id, from, to, body: 'private-test-content' } };
+    await appendFile(journal, JSON.stringify(row) + '\n');
+  };
+  await send('first', 'developer', 'qa');
+  await send('first', 'developer', 'qa');
+  try {
+    const messages = (await overview()).communications.filter(m => m.project === 'sample-app');
+    assert.equal(messages.filter(m => m.id === 'first').length, 1);
+    assert.equal(JSON.stringify(messages).includes('private-test-content'), false);
+    const page = await browser.newPage();
+    await gotoAsAdmin(page, api + '/#/agents');
+    const map = page.getByRole('region', { name: 'Komunikacja agentów' });
+    await map.getByText('Developer → QA').waitFor();
+    await send('second', 'qa', 'reviewer');
+    await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await map.getByText('Nowa wiadomość').waitFor();
+    await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
+    await map.getByText('QA → Reviewer').waitFor();
+    assert.equal(await map.locator('.travel .pulse').count(), 2);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await map.locator('.travel').waitFor({ state: 'detached' });
+    await map.getByRole('button', { name: 'Historia wiadomości' }).click();
+    await map.getByRole('listitem').filter({ hasText: 'Developer → QA' }).getByRole('button').click();
+    await map.getByText('Powtórka').waitFor();
+    assert.equal(await map.locator('.travel').count(), 0);
+  } finally { await browser.close(); }
+});
+
+test('agent communication counts concurrent work per project and honors pause and reduced motion', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
+  try {
+    const data = await overview();
+    const sample = data.projects.find(project => project.name === 'sample-app');
+    data.projects = [sample, { ...sample, name: 'other-app', displayName: 'Other app' }];
+    data.communications = []; // Work and ambient animation must not depend on message traffic.
+    const now = new Date().toISOString();
+    const call = (project, taskId) => ({ id: project + '-' + taskId, project, taskId, sprintId: 'sprint-0002', startedAt: now, lastAt: now });
+    for (const agent of data.agents) {
+      agent.hasDefinition = true;
+      agent.invocations = agent.id === 'developer' ? [call('sample-app', 'task-051'), call('other-app', 'task-052')]
+        : agent.id === 'qa' ? [call('sample-app', 'task-050')] : [];
+    }
+    data.selfFix = { phase: 'repairing', mode: 'repair', project: 'sample-app', sprint: 'sprint-0002', task: 'task-001',
+      updatedAt: now, checkedAt: now, nextCheckAt: null, outcome: null, category: null };
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, reducedMotion: 'no-preference' });
+    page.setDefaultTimeout(7500);
+    await page.route('**/api/overview', route => route.fulfill({ json: data }));
+    await gotoAsAdmin(page, api + '/#/agents');
+    const map = page.getByRole('region', { name: 'Komunikacja agentów' });
+    const project = map.getByLabel('Projekt na mapie');
+    const workers = map.locator('.agent-node.is-working');
+    const check = async (count, roles) => {
+      await until(() => map.locator('.map-active-count').textContent(), text => text.trim() === String(count));
+      assert.equal(await workers.count(), roles);
+      assert.equal(await workers.locator('.bot-laptop').count(), roles);
+      assert.equal(await map.locator('.wire.working').count(), roles);
+    };
+    const motion = () => map.evaluate(el => el.getAnimations({ subtree: true })
+      .filter(anim => anim.playState === 'running' && anim.effect.getTiming().iterations === Infinity).length);
+    await check(4, 3);
+    const developer = workers.filter({ has: page.getByText('Developer', { exact: true }) });
+    assert.match(await developer.locator('.node-activity').textContent(), /^Pracuje\s*×\s*2$/);
+    await until(motion, count => count > 0);
+    for (const [width, colorScheme] of [[1440, 'light'], [1040, 'light'], [768, 'dark'], [320, 'dark'], [390, 'dark']]) {
+      await page.setViewportSize({ width, height: 960 });
+      await page.emulateMedia({ colorScheme });
+      await page.evaluate(() => document.fonts.ready);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await until(() => map.locator('.map-plot').evaluate(plot => {
+        const rect = plot.getBoundingClientRect();
+        const core = plot.querySelector('.factory-core').getBoundingClientRect();
+        return [...plot.querySelectorAll('.agent-node')].every(node => {
+          const box = node.getBoundingClientRect();
+          return box.top >= rect.top && box.bottom <= rect.bottom
+            && (box.right <= core.left || box.left >= core.right || box.bottom <= core.top || box.top >= core.bottom);
+        });
+      }), Boolean);
+      if (process.env.PANEL_MAP_PREVIEW) {
+        await map.screenshot({ path: join(process.env.PANEL_MAP_PREVIEW, 'agents-' + width + '.png') });
+      }
+    }
+    await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
+    await until(motion, count => count === 0);
+    await project.selectOption('sample-app');
+    await check(3, 3);
+    assert.equal(await developer.locator('.node-activity').textContent(), 'Pracuje');
+    await project.selectOption('other-app');
+    await check(1, 1);
+    assert.equal(await developer.count(), 1);
+    assert.equal(await motion(), 0);
+    await project.selectOption('');
+    await map.getByRole('button', { name: 'Wznów animacje' }).click();
+    await until(motion, count => count > 0);
+    await page.setViewportSize({ width: 1440, height: 960 }); // The manual refresh button is desktop-only.
+    data.selfFix.updatedAt = new Date(Date.now() - 86_400_000).toISOString();
+    await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await check(3, 2);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await until(motion, count => count === 0);
+    for (const agent of data.agents) agent.invocations = [];
+    await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await check(0, 0);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await until(motion, count => count > 0);
+  } finally { await browser.close(); }
+});
+
 test('desktop and mobile frontend: projects, sprint details, agents, operator dialog', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
@@ -1552,6 +2158,12 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       page.on('pageerror', error => errors.push(error.message));
       await gotoAsAdmin(page);
       await page.getByRole('heading', { name: 'Centrum operacyjne' }).waitFor();
+      if (process.env.VITE_FACTORY_GRAFANA === '1') {
+        const grafana = page.getByRole('navigation').getByRole('link', { name: 'Grafana', exact: true });
+        await grafana.waitFor();
+        assert.equal(await grafana.getAttribute('href'), '/api/grafana/');
+        assert.equal(await grafana.getAttribute('target'), '_blank');
+      }
       await page.getByRole('searchbox').fill('sample');
       const projectTable = page.getByRole('region', { name: 'Tabela projektów' });
       await projectTable.getByRole('columnheader', { name: 'Zadania / błędy / sprinty' }).waitFor();
@@ -1571,7 +2183,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Aplikacja', 'Zadania i błędy', 'Jakość kodu projektu', 'Raport z testów aplikacji', 'Zużycie tokenów i koszt projektu', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();
@@ -1619,7 +2231,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
         const style = getComputedStyle(el, '::before');
         return [style.clipPath, style.transform];
       });
-      const goal = page.locator('.goal');
+      const goal = page.locator('.goal').filter({ has: page.getByText('Cel projektu', { exact: true }) });
       assert.equal(await goal.getAttribute('open'), null);
       assert.equal(await history.getAttribute('open'), null);
       const goalArrow = await marker(goal.locator(':scope > summary'));
@@ -1643,9 +2255,12 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.match(await taskDialog.getByRole('link', { name: 'Otwórz raport jakości zadania' }).getAttribute('href'), /task-050\/code-quality$/);
       await page.keyboard.press('Escape');
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
-      const uiLink = page.getByRole('link', { name: 'http://127.0.0.1:5173/', exact: true });
-      assert.equal(await uiLink.getAttribute('href'), 'http://127.0.0.1:5173/');
-      assert.equal(await page.getByRole('link', { name: 'http://127.0.0.1:5080/api/health', exact: true }).getAttribute('target'), '_blank');
+      for (const environment of ['dev', 'stage']) {
+        const path = '/app/sample-app/' + environment + '/';
+        const link = page.getByRole('link', { name: path });
+        assert.equal(new URL(await link.getAttribute('href')).pathname, path);
+        assert.equal(await link.getAttribute('target'), '_blank');
+      }
       const qualityBugTitle = `Uprość metodę Calculate (${viewport.width})`;
       const qualityBugDescription = 'Podziel metodę Calculate w Example.cs, aby obniżyć Cyclomatic Complexity.';
       await quality.getByRole('button', { name: 'Zgłoś błąd' }).click();
@@ -1746,7 +2361,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       await scope.getByText(scopeTestPath, { exact: true }).waitFor();
       await scope.getByRole('checkbox').check();
       await scope.getByRole('button', { name: 'Zatwierdź plik' }).click();
-      await page.getByText(/Zapisano zgodę dla task-002/).waitFor();
+      await page.locator('.notification-toast').filter({ hasText: 'Zapisano zgodę' }).getByText(/task-002/).waitFor();
       await page.getByText(/W zakresie po zgodzie operatora/).waitFor();
       await page.getByRole('button', { name: 'Wznów po błędzie' }).waitFor();
       assert.deepEqual(errors, []);
@@ -1770,7 +2385,9 @@ test('comments are saved on the ticket and included in feedback', { skip: proces
     await until(async () => (await (await fetch(api + '/api/projects/sample-app')).json()).board.cards
       .find(card => card.id === 'task-050')?.comments, comments => comments?.some(comment => comment.body === 'Proszę sprawdzić eksport ponownie.'));
     const feedback = await readFile(join(root, 'projects/sample-app/docs/feedback.md'), 'utf8');
-    const stored = JSON.parse(feedback.split('\n').find(line => line.startsWith('- [Panel] ')).slice(10));
+    const stored = feedback.split('\n').filter(line => line.startsWith('- [Panel] '))
+      .map(line => JSON.parse(line.slice(10))).find(entry => entry.description === 'Proszę sprawdzić eksport ponownie.');
+    assert.ok(stored, 'Expected the new comment in feedback.md');
     assert.equal(stored.replyTo, 'task-050');
     assert.equal(stored.description, 'Proszę sprawdzić eksport ponownie.');
     await page.reload();

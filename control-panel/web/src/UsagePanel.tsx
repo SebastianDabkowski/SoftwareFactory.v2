@@ -4,10 +4,14 @@ const number = new Intl.NumberFormat('pl-PL');
 const millions = new Intl.NumberFormat('pl-PL', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 const cents = new Intl.NumberFormat('pl-PL', { style: 'currency', currency: 'USD', currencyDisplay: 'code' });
 const dollars = new Intl.NumberFormat('pl-PL', { style: 'currency', currency: 'USD', currencyDisplay: 'code', maximumFractionDigits: 6 });
-const tokens = (value: number | null) => value === null ? '—' : number.format(value);
-const price = (value: number | null) => value === null ? '—' : value > 0 && value < 0.000001 ? '< ' + dollars.format(0.000001) : dollars.format(value);
+export const tokens = (value: number | null) => value === null ? '—' : number.format(value);
+export function tokenMillions(value: number | null) {
+  if (value === null || value === 0) return tokens(value);
+  return value < 1_000_000 ? '< 1 mln' : `${number.format(Math.round(value / 1_000_000))} mln`;
+}
+export const price = (value: number | null) => value === null ? '—' : value > 0 && value < 0.000001 ? '< ' + dollars.format(0.000001) : dollars.format(value);
 const shortTokens = (value: number) => value < 1_000_000 ? tokens(value) : `${millions.format(Math.trunc(value / 1000) / 1000)} M`;
-const shortPrice = (value: number) => value > 0 && value < 0.01 ? '< ' + cents.format(0.01) : cents.format(value);
+export const shortPrice = (value: number) => value > 0 && value < 0.01 ? '< ' + cents.format(0.01) : cents.format(value);
 
 export function UsageSummary({ usage }: { usage: UsageTotals }) {
   const { totalTokens, costUsd } = usage;

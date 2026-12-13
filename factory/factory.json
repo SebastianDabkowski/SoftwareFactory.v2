@@ -1,6 +1,6 @@
 {
   "publicAppOrigin": "https://factory.softwarestudio.dev",
-  "maxParallelDevelopers": 3,
+  "maxParallelDevelopers": 5,
   "maxAttempts": 3,
   "maxQaRetries": 3,
   "allowUnattendedStart": true,

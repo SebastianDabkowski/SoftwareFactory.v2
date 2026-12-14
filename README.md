@@ -1,4 +1,4 @@
-# SoftwareFactory.v2 — konsolowa fabryka oprogramowania
+# SoftwareFactory.v2 - fabryka oprogramowania
 
 Niezależny program **C# / .NET 10 LTS** uruchamiający agentów jako osobne procesy **Pi RPC**. Preferowany stack tworzonych aplikacji: **ASP.NET Core + React / TypeScript / Vite**. Stara wersja `../SoftwareFactory` pozostaje niezależna.
 

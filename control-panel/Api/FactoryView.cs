@@ -22,6 +22,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     public async Task<object> OverviewAsync(bool controlsEnabled, CommandQueue queue, CancellationToken ct)
     {
         var projects = new List<ProjectSummary>();
+        var progress = new Dictionary<string, ProjectProgress>(StringComparer.Ordinal);
         var activity = new List<ProjectActivity>();
         var messages = new List<AgentCommunication>();
         var observed = new Dictionary<AgentRole, AgentModelObservation>();
@@ -41,6 +42,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                 foreach (var (role, model) in models)
                     if (!observed.TryGetValue(role, out var previous) || model.At > previous.At) observed[role] = model;
                 var project = Summarize(state, usage, partialUsage);
+                progress[name] = ProjectBoard.Progress(store, state);
                 projects.Add(project);
                 await ReadCommunicationsAsync(name, messages, ct);
                 if (project.Lock == "held" && await AgentActivity.ReadProjectAsync(store, name, now, options, ct) is { } current)
@@ -56,7 +58,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         return new
         {
             sampledAt = now, controlsEnabled, projects, unavailable, jobs = queue.Recent(),
-            agentActivity = new ActivitySnapshot(now, activity, unavailable),
+            agentActivity = new ActivitySnapshot(now, activity, unavailable, progress),
             factoryUsage = projects.Aggregate(new UsageTotals(), (total, project) => total.Add(project.Usage)),
             factoryUsagePartial = unavailable.Count > 0 || projects.Any(project => project.UsagePartial),
             communications = messages.OrderByDescending(message => message.At).Take(CommunicationLimit),

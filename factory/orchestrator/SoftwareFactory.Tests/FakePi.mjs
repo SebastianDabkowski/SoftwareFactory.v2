@@ -2,7 +2,7 @@
 let buffer = '';
 let rateMode = null, rateAttempts = 0, schemaMode = null, schemaAttempts = 0;
 let outputLimitMode = null;
-let usageLimitMode = null;
+let usageLimitMode = null, usageAttempts = 0;
 process.stdin.setEncoding('utf8');
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const arg = (key, fallback) => process.argv.includes(key) ? process.argv[process.argv.indexOf(key) + 1] : fallback;
@@ -32,7 +32,7 @@ process.stdin.on('data', chunk => {
     if (command.message.startsWith('usage-limit-') || command.message.startsWith('The previous model response stopped at the usage limit.')) {
       const continuation = !command.message.startsWith('usage-limit-');
       if (!continuation) usageLimitMode = command.message;
-      const limited = !continuation || usageLimitMode !== 'usage-limit-success';
+      const limited = !continuation || (usageLimitMode === 'usage-limit-delayed' ? ++usageAttempts < 2 : usageLimitMode !== 'usage-limit-success');
       send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'error' : 'stop',
         errorMessage:limited ? 'Codex error: The usage limit has been reached' : undefined,
         content:limited ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Resumed after usage limit',approved:true,messages:[]})}]}});

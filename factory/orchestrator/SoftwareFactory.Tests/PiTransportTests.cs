@@ -37,7 +37,7 @@ public sealed class PiTransportTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task UsageLimitRetriesPlanningOnceInTheSameSession(bool succeeds)
+    public async Task UsageLimitRetriesPlanningInTheSameSession(bool succeeds)
     {
         using var f = new Fixture();
         using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
@@ -46,14 +46,14 @@ public sealed class PiTransportTests
             PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10
         }, usageLimitDelay: TimeSpan.FromMilliseconds(10));
         var request = new AgentRequest(AgentRole.Architect, "sprint-planning", f.Store.ProjectPath("proj1"),
-            "Test instructions", succeeds ? "usage-limit-success" : "usage-limit-exhausted");
+            "Test instructions", succeeds ? "usage-limit-delayed" : "usage-limit-exhausted");
         if (succeeds)
             Assert.Equal("Resumed after usage limit", (await runner.RunAsync(request, journal, default)).Summary);
         else
             Assert.Contains("The usage limit has been reached",
                 (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(request, journal, default))).Message);
         var rows = await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
-        Assert.Single(rows, row => row.Contains("agent.usage_limit.retry"));
+        Assert.Equal(succeeds ? 2 : 24, rows.Count(row => row.Contains("agent.usage_limit.retry")));
         Assert.DoesNotContain(rows, row => row.Contains("agent.rate_limit.retry"));
     }
 

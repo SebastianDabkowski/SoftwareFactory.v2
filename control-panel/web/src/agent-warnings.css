@@ -8,6 +8,11 @@
   border-radius: 14px;
   box-shadow: var(--shadow);
 }
+.agent-warnings.agent-planning {
+  border-color: var(--line);
+  border-left-color: #467aff;
+  background: color-mix(in srgb, #467aff 8%, var(--surface));
+}
 .agent-warning {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;

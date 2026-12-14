@@ -9,10 +9,10 @@ type AgentWait = {
 type ProjectActivity = {
   project: string; lastAt: string | null; waits: AgentWait[]; active: (Invocation & { role: string })[];
 };
-export type ActivitySnapshot = { sampledAt: string; projects: ProjectActivity[]; unavailable: string[] };
+export type ActivitySnapshot = { progress?: Record<string, { completed: number; total: number }>; sampledAt: string; projects: ProjectActivity[]; unavailable: string[] };
 export type ProjectWarning = {
   project: string; label: string; badge: string; title: string; detail: string;
-  role?: string; wait?: AgentWait; overdue?: boolean; remaining?: string;
+  planning?: boolean; role?: string; wait?: AgentWait; overdue?: boolean; remaining?: string;
 };
 
 const roles: Record<string, string> = {
@@ -61,6 +61,13 @@ export function projectWarnings(data: Overview, activity?: ActivitySnapshot): Pr
         detail: context + ' · od ' + asTime(wait.at),
         remaining: seconds >= 60 ? 'za ' + Math.floor(seconds / 60) + ' min ' + (seconds % 60) + ' s' : 'za ' + seconds + ' s' });
     }
+    const planner = info.active.find(call => call.taskId === 'sprint-planning');
+    if (planner && !info.waits.length) {
+      const elapsed = Math.max(0, Math.floor((now - Date.parse(planner.startedAt || planner.lastAt)) / 1000));
+      warnings.push({ project: project.name, label, planning: true, role: planner.role,
+        badge: 'Planowanie sprintu', title: 'Planowanie sprintu',
+        detail: (roles[planner.role] ?? planner.role) + ' · ' + Math.floor(elapsed / 60) + ' min ' + elapsed % 60 + ' s' });
+    }
     if (!info.waits.length && !info.active.length) {
       const job = data.jobs.find(j => j.project === project.name && j.status === 'running' &&
         ['start', 'retry', 'createAndStart'].includes(j.action));
@@ -77,7 +84,7 @@ export function projectWarnings(data: Overview, activity?: ActivitySnapshot): Pr
 
 export function AgentWarnings({ items, showProject = false }: { items: ProjectWarning[]; showProject?: boolean }) {
   if (!items.length) return null;
-  return <section className="agent-warnings" aria-label="Ostrzeżenia o pracy agentów">
+  return <section className={items.every(item => item.planning) ? 'agent-warnings agent-planning' : 'agent-warnings'} aria-label={items.every(item => item.planning) ? 'Planowanie sprintu' : 'Ostrzeżenia o pracy agentów'}>
     {items.map(({ project, label, title, detail, role, wait, remaining, overdue }) =>
       <article key={project + (wait?.id ?? '')} className="agent-warning">
         <div className="agent-warning-icon" aria-hidden="true">{role ? <AgentAvatar role={role} /> : '!'}</div>

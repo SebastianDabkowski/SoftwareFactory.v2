@@ -59,7 +59,7 @@ function Badge({ status, text }: { status: string; text?: string }) {
   return <span className={`badge ${tone}`}><span className="dot" />{text ?? labels[status] ?? status}</span>;
 }
 function ProcessBadge({ project, retrying = false, warning }: { project: Project; retrying?: boolean; warning?: ProjectWarning }) {
-  if (warning) return <Badge status="unconfirmed" text={warning.badge} />;
+  if (warning) return <Badge status={warning.planning ? 'running' : 'unconfirmed'} text={warning.badge} />;
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
   if (retrying && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
@@ -151,7 +151,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
   const overview = usePolling<Overview>('/overview');
   // Only hosts upgraded while their panel is still running need the temporary reader.
   const bridge = usePolling<ActivitySnapshot>(import.meta.env.VITE_ACTIVITY_BRIDGE === '1' &&
-    overview.value && !overview.value.agentActivity ? '/agent-activity' : null);
+    overview.value && !overview.value.agentActivity?.progress ? '/agent-activity' : null);
   const server = usePolling<ServerMetrics>(page === 'overview' && !name ? '/server-metrics' : null);
   const detail = usePolling<ProjectDetail>(name ? `/projects/${encodeURIComponent(name)}` : null);
   const [modal, setModal] = useState<{ action: Action; name?: string }>();
@@ -178,6 +178,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
   }, []);
   const data = overview.value;
   const activity = data?.agentActivity ?? (bridge.error ? undefined : bridge.value);
+  const progress = data?.agentActivity?.progress ?? (bridge.error ? undefined : bridge.value?.progress);
   const warnings = data && !overview.error ? projectWarnings(data, activity) : [];
   const agents = data ? agentsWithSelfFix({ ...data, agents: liveAgents(data.agents, bridge.error ? undefined : bridge.value) }) : [];
   const activeRoles = agents.filter(agent => agent.invocations.length > 0).length;
@@ -207,9 +208,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
       </nav>
       {!!recentlyUpdated?.length && <div className="recent-projects">
         <p className="nav-label">Ostatnie projekty</p>
-        {recentlyUpdated.map(project => <a key={project.name} href={href(project.name)} aria-label={'Otwórz projekt ' + project.name}
+        {recentlyUpdated.map(project => <a key={project.name} href={href(project.name)} aria-label={'Otwórz projekt ' + project.name + ', postęp ' + progressLabel(progress?.[project.name])}
           aria-current={project.name === name ? 'page' : undefined}>
-          <ProjectIcon project={project}/><span>{project.displayName ?? project.name}</span>
+          <ProjectIcon project={project}/><span className="recent-name">{project.displayName ?? project.name}</span>
+          <Progress value={progress?.[project.name]} compact />
         </a>)}
       </div>}
       <div className="sidebar-footer">
@@ -271,7 +273,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
             <AgentWarnings items={warnings} showProject />
             {page !== 'projects' && <CommunicationMap key={page} agents={agents} communications={data.communications} projects={data.projects} overview={page === 'overview'}/>}
             {page === 'agents' && <Agents agents={agents} />}
-            {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} warnings={warnings} />}
+            {page !== 'agents' && <Projects progress={progress} projects={data.projects} jobs={jobs} warnings={warnings} />}
             {page === 'overview' && <ServerStatus metrics={server.value} error={server.error} />}
             {page !== 'projects' && <SelfFixActivity status={data.selfFix} historyCount={data.selfFixHistoryCount} />}
             {page !== 'agents' && <Jobs jobs={data.jobs.slice(0, 10)} />}
@@ -507,7 +509,22 @@ function ServerStatus({ metrics, error }: { metrics?: ServerMetrics; error?: str
   </section>;
 }
 
-function Projects({ projects, jobs, warnings }: { projects: Project[]; jobs: Job[]; warnings: ProjectWarning[] }) {
+type ProgressValue = NonNullable<ActivitySnapshot['progress']>[string];
+const percent = new Intl.NumberFormat('pl-PL', { maximumFractionDigits: 1 });
+function progressLabel(value?: ProgressValue) {
+  return value?.total ? percent.format(100 * value.completed / value.total) + '%' : '—';
+}
+
+function Progress({value, compact = false}: { value?: ProgressValue; compact?: boolean }) {
+  const title = value?.total ? `Ukończone zadania i rozwiązane błędy: ${value.completed} z ${value.total}`
+    : value ? 'Brak zadań i błędów' : 'Brak danych o postępie';
+  return <span className={'project-progress' + (compact ? ' compact' : '')} title={title}>
+    <span>{progressLabel(value)}</span>
+    {!compact && !!value?.total && <progress aria-label={title} value={value.completed} max={value.total} />}
+  </span>;
+}
+
+function Projects({ projects, jobs, warnings, progress }: { progress?: ActivitySnapshot['progress']; projects: Project[]; jobs: Job[]; warnings: ProjectWarning[] }) {
   const [query, setQuery] = useState('');
   const search = query.trim().toLowerCase();
   const visible = projects.filter(project =>
@@ -517,9 +534,10 @@ function Projects({ projects, jobs, warnings }: { projects: Project[]; jobs: Job
       <p className="project-table-mobile-hint">Przewiń tabelę w bok, aby zobaczyć wszystkie kolumny.</p></div>
       <label className="search"><Icon name="search" size={17} /><input type="search" aria-label="Szukaj projektu" placeholder="Szukaj projektu…" value={query} onChange={event => setQuery(event.target.value)} /></label></div>
     {visible.length ? <div className="table-scroll project-table-scroll" role="region" aria-label="Tabela projektów" tabIndex={0}><table className="project-table">
-      <thead><tr><th scope="col">Projekt</th><th scope="col">Stan procesu</th><th scope="col">Zadania / błędy / sprinty</th><th scope="col">Tokeny / koszt wg Pi</th><th scope="col">Aplikacja</th><th scope="col">Wersja</th></tr></thead>
+      <thead><tr><th scope="col">Projekt</th><th scope="col">Postęp</th><th scope="col">Stan procesu</th><th scope="col">Zadania / błędy / sprinty</th><th scope="col">Tokeny / koszt wg Pi</th><th scope="col">Aplikacja</th><th scope="col">Wersja</th></tr></thead>
       <tbody>{visible.map(project => <tr key={project.name}>
         <td><a className="project-link" href={href(project.name)}><ProjectIcon project={project}/><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
+        <td><Progress value={progress?.[project.name]} /></td>
         <td><ProcessBadge project={project} warning={warnings.find(item => item.project === project.name)} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
         <td className="project-counts" title="Unikalne zadania z planu i historii sprintów; błędy z rejestru projektu, w tym rozwiązane; wszystkie zapisane sprinty.">
           <strong>{project.taskCount} / {project.bugCount} / {project.sprintCount}</strong>
@@ -616,6 +634,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
 }) {
   const { project, sprints, board, blockers = [], bugs = [], submissions = [] } = data;
   const activeSprint = sprints.find(sprint => sprint.id === project.activeSprintId);
+  const planning = warnings.some(item => item.planning || item.wait?.taskId === 'sprint-planning');
   const displayedSprint = activeSprint ?? project.latestSprint;
   const busy = jobs.some(job => job.status === 'running');
   const publicBase = typeof publicPath === 'string' && /^\/app\/[a-zA-Z0-9_-]+\/$/.test(publicPath) ? publicPath : undefined;
@@ -640,9 +659,9 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
         <button type="button" className="button" disabled={busy || project.lock !== 'free'} onClick={() => setCleanupOpen(true)}>Wyczyść stare próby</button>
       </div> : <p className="mode"><Icon name="lock" size={16} /> Operacje niedostępne.</p>}
       {blockers.length ? <details className="control-diagnostics">
-        <summary>{project.status === 'blocked' ? 'Co blokuje projekt' : 'Ostatnie zapisane błędy'} <span className="count">{blockers.length}</span></summary>
+        <summary>{!planning && project.status === 'blocked' ? 'Co blokuje projekt' : 'Ostatnie zapisane błędy'} <span className="count">{blockers.length}</span></summary>
         {data.error && <p className="muted">Wynik sprintu: {data.error}</p>}
-        {project.status === 'blocked' && <p>Wznowienie ponawia próbę, ale nie zmienia testów, ustawień ani zakresu zadania. Najpierw sprawdź zapis poniżej.</p>}
+        {!planning && project.status === 'blocked' && <p>Wznowienie ponawia próbę, ale nie zmienia testów, ustawień ani zakresu zadania. Najpierw sprawdź zapis poniżej.</p>}
         {blockers.map(blocker => <article key={blocker.id} className="diagnostic-item">
           <h3>{blocker.id} · {blocker.title}</h3>
           <p className="muted">{failureLabels[blocker.failureKind ?? ''] ?? 'Błąd zadania lub etapu'} · Próby łącznie: {blocker.attempts}</p>
@@ -654,7 +673,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
             <div className="buttons"><button type="button" className="button" disabled={!enabled || busy || project.lock !== 'free'}
               onClick={() => setScopeTask(blocker.id)}>Sprawdź rozszerzenie zakresu</button></div>}
         </article>)}
-      </details> : data.error && <Notice>{data.error}</Notice>}
+      </details> : !planning && data.error && <Notice>{data.error}</Notice>}
     </section>
     <div className="project-grid">
       <section className="panel inset"><h2>Stan projektu</h2><dl>

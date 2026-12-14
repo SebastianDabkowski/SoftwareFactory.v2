@@ -866,6 +866,44 @@ test('scenario report retains last full run, links requirements and shows failed
   assert.deepEqual(split.cases, {passed:5, failed:1, notRun:1});
 });
 
+test('project progress combines board tasks and bugs in the table and sidebar', async () => {
+  const name = 'progress-sample';
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(dir, { recursive: true });
+  const state = { name, status: 'planned', updatedAt: new Date().toISOString(),
+    plan: { tasks: Array.from({length:17}, (_,i) => ({id:'task-'+(100+i),title:'Task '+i,status:i<11?'done':'pending'})) },
+    bugs: Array.from({length:12}, (_,i) => ({id:'bug-'+(100+i),title:'Bug '+i,taskId:'task-100',description:'Issue',status:i<11?'resolved':'open'})) };
+  state.bugs.push({...state.bugs[0], id:'bug-999', mergedIntoBugId:'bug-100'});
+  const write = () => writeFile(join(dir,'state.json'), JSON.stringify(state));
+  await write();
+  const data = await overview();
+  assert.deepEqual(data.agentActivity.progress[name], {completed:22,total:29});
+  const board = (await (await fetch(api+'/api/projects/'+name)).json()).board;
+  assert.equal(board.tasks.completed+board.bugs.completed,22);
+  assert.equal(board.tasks.total+board.bugs.total,29);
+  state.plan.tasks = []; state.bugs = []; await write();
+  assert.deepEqual((await overview()).agentActivity.progress[name], {completed:0,total:0});
+  if (process.env.PANEL_TEST_BROWSER !== '1') return;
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({executablePath:process.env.PANEL_TEST_CHROMIUM || undefined});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:950}});
+    page.setDefaultTimeout(7500);
+    data.projects.find(p=>p.name===name).updatedAt='2099-01-01T00:00:00Z';
+    await page.route('**/api/overview',route=>route.fulfill({json:data}));
+    await gotoAsAdmin(page,api+'/#/projects');
+    const table = page.locator('.project-table tr').filter({hasText:name}).locator('.project-progress');
+    const side = page.locator('.recent-projects a').filter({hasText:name}).locator('.project-progress');
+    for (const [completed,total,label] of [[22,29,'75,9%'],[0,29,'0%'],[29,29,'100%'],[0,0,'—']]) {
+      data.agentActivity.progress[name]={completed,total};
+      await page.locator('.refresh').click();
+      await table.getByText(label,{exact:true}).waitFor();
+      assert.equal(await side.textContent(),label);
+      assert.ok(await side.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    }
+  } finally {await browser.close();}
+});
+
 test('agent waits replace misleading retry status and clear on recovery', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
@@ -902,11 +940,17 @@ test('agent waits replace misleading retry status and clear on recovery', { skip
     activity.lastAt = data.agentActivity.sampledAt;
     await page.locator('.refresh').click();
     await warning.waitFor({state:'detached'});
+    activity.active = [{role:'architect', id:'p1', project:project.name, taskId:'sprint-planning',
+      startedAt:'2026-12-14T00:12:04.000Z', lastAt:activity.lastAt}];
+    await page.locator('.refresh').click();
+    await page.getByText('Architekt · 1 min 10 s').waitFor();
+    assert.match(await page.locator('.project-head-actions').innerText(), /Planowanie sprintu/);
     activity.waits = [{...wait, reason:'rateLimit', role:'qa', taskId:'task-101', retryAt:'2026-12-14T00:13:44.000Z'}];
     activity.active = [{role:'developer',id:'i2',project:project.name,lastAt:activity.lastAt}];
     await page.goto(api + '/#/projects');
     await page.locator('.refresh').click();
     await warning.getByText('sample-app').waitFor();
+    await warning.getByText(/HTTP 429/).waitFor();
     assert.match(await warning.innerText(), /HTTP 429/);
     assert.match(await warning.innerText(), /QA · task-101/);
     await page.getByText('Część agentów czeka', {exact:true}).waitFor();

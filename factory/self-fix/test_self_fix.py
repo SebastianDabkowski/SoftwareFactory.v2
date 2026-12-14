@@ -37,6 +37,21 @@ class RepairTests(unittest.TestCase):
         self.decision = {}
         self.phases = []
 
+    def test_usage_limit_skips_model_and_records_one_intervention(self):
+        state = json.loads(self.state.read_text())
+        state["plan"]["tasks"][0]["error"] = "Codex error: The usage limit has been reached"
+        self.state.write_text(json.dumps(state))
+        main = worker["main"]
+        repair = Mock(side_effect=AssertionError("quota must not invoke repair"))
+        with patch.dict(main.__globals__, repair=repair), patch.dict(main.__globals__["os"].environ,
+                SELF_FIX_ENABLED="1", SELF_FIX_FACTORY_ROOT=str(self.root), STATE_DIRECTORY=str(self.cache)):
+            main()
+            main()
+        repair.assert_not_called()
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(history), 1)
+        self.assertIn("Limit użycia", history[0]["summary"])
+
     def propose(self, ask):
         fn = worker["propose_repair"]
         with patch.dict(fn.__globals__, ask_self_fix=ask):

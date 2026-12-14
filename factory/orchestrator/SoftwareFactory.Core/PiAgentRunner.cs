@@ -75,7 +75,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         bool accepted = false, settled = false;
         var usageSequence = 0;
         var retries429 = 0;
-        var usageLimitRetried = false;
+        const int maxUsageRetries = 24;
+        var usageRetries = 0;
         var responseRetries = 0;
         var watch = Stopwatch.StartNew();
         var waitingTime = TimeSpan.Zero;
@@ -170,12 +171,12 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 if (type == "agent_settled")
                 {
                     if (record["aborted"]?.GetValue<bool>() == true) throw new InvalidOperationException("Pi run was aborted.");
-                    if (accepted && finalError is not null && IsUsageLimit(finalError) && !usageLimitRetried)
+                    if (accepted && finalError is not null && IsUsageLimit(finalError) && usageRetries < maxUsageRetries)
                     {
-                        usageLimitRetried = true;
+                        usageRetries++;
                         var delay = usageLimitDelay ?? TimeSpan.FromHours(1);
                         await journal.AppendAsync("agent.usage_limit.retry", request.TaskId, request.Role.ToString(),
-                            new { retry = 1, maxRetries = 1, delaySeconds = delay.TotalSeconds, retryAt = DateTimeOffset.UtcNow + delay },
+                            new { retry = usageRetries, maxRetries = maxUsageRetries, delaySeconds = delay.TotalSeconds, retryAt = DateTimeOffset.UtcNow + delay },
                             request.InvocationId);
                         await RetryAfterAsync(delay, "The previous model response stopped at the usage limit. Continue this task in the same conversation and workspace. Do not repeat completed actions.");
                         continue;

@@ -2,7 +2,7 @@ using System.Text.Json;
 using SoftwareFactory.Core;
 
 internal sealed record ActivitySnapshot(DateTimeOffset SampledAt, IReadOnlyList<ProjectActivity> Projects,
-    IReadOnlyList<string> Unavailable);
+    IReadOnlyList<string> Unavailable, IReadOnlyDictionary<string, ProjectProgress>? Progress = null);
 internal sealed record ProjectActivity(string Project, DateTimeOffset? LastAt, IReadOnlyList<AgentWait> Waits,
     IReadOnlyList<Invocation> Active);
 internal sealed record AgentWait(string Id, string Role, string? TaskId, string? SprintId, string Reason,
@@ -17,6 +17,7 @@ internal static class AgentActivity
         var now = DateTimeOffset.UtcNow;
         var options = Json.Parse<FactoryOptions>(await File.ReadAllTextAsync(FactoryStore.SafePath(store.Root, "factory.json"), ct));
         var projects = new List<ProjectActivity>();
+        var progress = new Dictionary<string, ProjectProgress>(StringComparer.Ordinal);
         var unavailable = new List<string>();
         foreach (var dir in Directory.EnumerateDirectories(FactoryStore.SafePath(store.Root, "projects")).Order(StringComparer.OrdinalIgnoreCase))
         {
@@ -26,6 +27,7 @@ internal static class AgentActivity
             {
                 FactoryStore.ValidateId(name);
                 if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) continue;
+                progress[name] = ProjectBoard.Progress(store, store.Load(name));
                 if (await ReadProjectAsync(store, name, now, options, ct) is { } project) projects.Add(project);
             }
             catch (ArgumentException) { /* Not a factory project identifier. */ }
@@ -34,7 +36,7 @@ internal static class AgentActivity
                 unavailable.Add(name);
             }
         }
-        return new(now, projects, unavailable);
+        return new(now, projects, unavailable, progress);
     }
 
     internal static string LockState(FactoryStore store, string project)

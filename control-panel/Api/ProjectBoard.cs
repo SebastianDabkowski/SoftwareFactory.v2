@@ -1,7 +1,28 @@
 using SoftwareFactory.Core;
 
+internal sealed record ProjectProgress(int Completed, int Total);
+
 internal static class ProjectBoard
 {
+    internal static ProjectProgress Progress(FactoryStore store, ProjectState state)
+    {
+        IReadOnlyList<PanelSubmission> entries;
+        try { entries = new FeedbackInbox(store).Submissions(state); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        { entries = []; } // Same fallback as the project detail view.
+        if (entries.Count == 0)
+        {
+            var tasks = state.Plan?.Tasks ?? [];
+            var bugs = state.Bugs.Where(b => b.MergedIntoBugId is null).ToArray();
+            return new(tasks.Count(t => t.Status == WorkStatus.Done) + bugs.Count(b => b.Status == BugStatus.Resolved),
+                tasks.Count + bugs.Length);
+        }
+        // Owner submissions may already be represented by tasks or merged tickets.
+        var empty = new Dictionary<string, UsageTotals>();
+        var board = Build(state, entries, empty, empty);
+        return new(board.Tasks.Completed + board.Bugs.Completed, board.Tasks.Total + board.Bugs.Total);
+    }
+
     public static BoardView Build(ProjectState state, IReadOnlyList<PanelSubmission> entries, IReadOnlyDictionary<string, UsageTotals> usage,
         IReadOnlyDictionary<string, UsageTotals> bugUsage)
     {

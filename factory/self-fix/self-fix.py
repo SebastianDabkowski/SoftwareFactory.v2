@@ -21,6 +21,7 @@ MODEL_PATH = re.compile(
 ROUTER_PATHS = {"factory/public-router/router.mjs", "factory/public-router/router.test.mjs"}
 SPRINT_LIMIT_PREFIX = "Automatic sprint limit reached ("
 ERRORS = {
+    "usage-limit": r"(?i)The usage limit has been reached",
     "provider-filter": r"(?i)finish_reason.{0,12}content_filter|Response content blocked by label",
     "agent-response": r"(?i)JSON value could not be converted to SoftwareFactory\.Core\.|"
                       r"Agent response still does not match the required schema|invalid within a JSON string",
@@ -675,6 +676,13 @@ def main():
                         receipt.touch()
                         print(f"Observed: {' / '.join(map(str, current))}", flush=True)
                     incident, outcome = current, "detected"
+                    continue
+                if current[-1] == "usage-limit":
+                    # The exhausted provider cannot diagnose its own quota.
+                    if not processed:
+                        incident, outcome = current, "failed"
+                    record_intervention(root, cache, current, "failed",
+                                        "Limit użycia modelu. Po odnowieniu limitu wznów projekt. Zmiana kodu nie jest potrzebna.")
                     continue
                 candidate = cache / f"candidate-{key}.json"
                 receipt = cache / f"repair-mail-triage-{key}"

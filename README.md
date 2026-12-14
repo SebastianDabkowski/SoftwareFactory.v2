@@ -1,8 +1,66 @@
-# SoftwareFactory.v2 — konsolowa fabryka oprogramowania
+# Software Factory v2
 
-Niezależny program **C# / .NET 10 LTS** uruchamiający agentów jako osobne procesy **Pi RPC**. Preferowany stack tworzonych aplikacji: **ASP.NET Core + React / TypeScript / Vite**. Stara wersja `../SoftwareFactory` pozostaje niezależna.
+**Software Factory to system, który koordynuje pracę agentów AI od opisu celu projektu po uruchomienie aplikacji na Dev i Stage.** Operator tworzy projekt w panelu lub z wiersza poleceń, opisuje oczekiwany rezultat i uruchamia pracę. Agenci opracowują wymagania, planują sprinty, piszą kod i testy oraz sprawdzają zmiany. Silnik nadzoruje wykonanie, zapisuje wyniki i scala zaakceptowany kod.
 
-**Instalacja na VPS OVH z Ubuntu:** [install.md](install.md) — od klucza SSH i pakietów po panel systemd, tunel i pierwszy projekt.
+[Instalacja na Ubuntu](install.md) · [Panel sterowania](control-panel/README.md) · [Architektura](#architektura-fabryki) · [Zespół agentów](#zespół-agentów) · [Grafana](observability/README.md)
+
+## Centrum operacyjne
+
+![Panel Software Factory z mapą komunikacji agentów, zużyciem tokenów, kosztami i postępem projektu](docs/images/centrum-operacyjne.png)
+
+*Przykładowe dane z lokalnego panelu. QA sprawdza zadanie przekazane przez Frontend Developera, a Developer pracuje nad innym zadaniem.*
+
+W lewym menu i tabeli projektów widać **postęp prac**. Panel dzieli liczbę ukończonych zadań i rozwiązanych błędów przez łączną liczbę zadań i błędów na Kanbanie. W pokazanym przykładzie 11 z 17 zadań oraz 11 z 12 błędów daje **22/29 = 75,9%**. Stan uruchomienia aplikacji jest widoczny osobno w kolumnie „Aplikacja”.
+
+## Architektura fabryki
+
+Do tego samego silnika prowadzą dwie drogi. W panelu operator wysyła polecenie do API, które uruchamia proces CLI. Z terminala można wywołać CLI bezpośrednio. W obu przypadkach silnik korzysta z tych samych plików projektu.
+
+```mermaid
+flowchart TD
+    Panel["Panel · React i TypeScript"] --> API["API panelu · ASP.NET Core"]
+    API --> CLI["Factory CLI"]
+    Terminal["Terminal operatora"] --> CLI
+    CLI --> Engine["Orkiestrator · C# / .NET 10"]
+    Engine <--> State[("Stan projektu i historia")]
+    Engine <--> Team["AgentCoordinator"]
+    Team <--> Pi["Procesy Pi RPC i modele AI"]
+    Engine --> Work["Katalogi prób i podgląd QA"]
+    Work --> Gate{"Testy, QA i przegląd"}
+    Gate -->|Poprawki| Engine
+    Gate -->|Akceptacja| Merge["Integracja zmian"]
+    Merge -->|Pozostałe zadania| Engine
+    Merge -->|Zakres ukończony| Release["Regresja i weryfikacja planu usług"]
+    Release -->|Po akceptacji| Runtime["Stage i Dev"]
+    State -.->|Blokada sprintu| Fix["Monitor Self Fix"]
+    Fix -.->|Decyzja o naprawie| Engine
+    State -.-> Collector["Kolektor obserwowalności"]
+    Collector --> PG[("PostgreSQL")] --> Grafana["Grafana"]
+```
+
+**[Interaktywny przewodnik po architekturze](docs/architektura.html)** zawiera mapę komponentów, opis dziesięciu ról i przykładowe przebiegi zadania. Po sklonowaniu repozytorium otwórz plik w przeglądarce. Działa offline i pozwala zapisać dokumentację jako PDF.
+
+### Jak agenci współpracują
+
+1. **Decyzje i plan.** Analityk biznesowy (BA) określa wymagania i kryteria akceptacji. Architekt konsultuje z nim decyzje biznesowe, a następnie dzieli pracę na zadania, określa zależności i przydziela pliki.
+2. **Praca równoległa.** Developer i Frontend Developer korzystają ze wspólnej puli do pięciu miejsc na projekt. Każda próba ma osobny katalog. Po przekazaniu zadania do QA zwalnia się miejsce dla dewelopera, ale pliki pozostają zarezerwowane do końca weryfikacji i integracji.
+3. **Kontrola jakości.** QA sprawdza kryteria i zapisuje wyniki scenariuszy, w tym testów Playwright. W projekcie działa jedno stanowisko QA. Reviewer niezależnie ocenia zmiany. Code Quality interpretuje wyniki narzędzi analitycznych, jeśli analiza jest włączona.
+4. **Wydanie i nadzór.** Deployer przygotowuje plan usług i skrypty. Po weryfikacji host uruchamia środowiska i sprawdza ich gotowość przez HTTP. Log Analyst analizuje wybrane zdarzenia z działających usług. Automatyczny przebieg nie publikuje na produkcji.
+5. **Obsługa blokad.** Self Fix analizuje awarie fabryki i proponuje poprawki do weryfikacji. Jeśli zmiany wymaga kod tworzonej aplikacji, przekazuje sprawę do Architekta i BA.
+
+### Gdzie szukać w kodzie
+
+| Obszar | Punkt wejścia |
+|---|---|
+| Panel i kolejka poleceń | [Interfejs React](control-panel/web/src/main.tsx) · [CommandQueue](control-panel/Api/CommandQueue.cs) |
+| Uruchomienie i sprinty | [Factory CLI](factory/orchestrator/SoftwareFactory.Cli/Program.cs) · [FactorySprints](factory/orchestrator/SoftwareFactory.Core/FactorySprints.cs) |
+| Role i komunikacja | [Instrukcje agentów](factory/agents/) · [AgentCoordinator](factory/orchestrator/SoftwareFactory.Core/AgentCoordinator.cs) · [PiAgentRunner](factory/orchestrator/SoftwareFactory.Core/PiAgentRunner.cs) |
+| Równoległość i integracja | [ProjectTaskPipeline](factory/orchestrator/SoftwareFactory.Core/ProjectTaskPipeline.cs) · [WorkspaceManager](factory/orchestrator/SoftwareFactory.Core/WorkspaceManager.cs) |
+| Naprawy i obserwowalność | [Self Fix](factory/self-fix/README.md) · [Kolektor i Grafana](observability/README.md) |
+
+Silnik przechowuje cel w `factory/projects/<projekt>/goal.md`, bieżący stan w `.factory/state.json` i zdarzenia w `.factory/history/events.jsonl` w katalogu projektu. Kopie robocze trafiają do `factory/workspaces/<projekt>/`. Osobna baza PostgreSQL przechowuje metadane dla Grafany.
+
+Preferowany zestaw technologii tworzonych aplikacji to **ASP.NET Core, React, TypeScript i Vite**. Poprzednia wersja w `../SoftwareFactory` pozostaje niezależna.
 
 ## Najprostszy sposób: create → goal.md → start
 

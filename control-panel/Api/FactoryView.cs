@@ -22,7 +22,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     public async Task<object> OverviewAsync(bool controlsEnabled, CommandQueue queue, CancellationToken ct)
     {
         var projects = new List<ProjectSummary>();
-        var activity = new List<Invocation>();
+        var activity = new List<ProjectActivity>();
         var messages = new List<AgentCommunication>();
         var observed = new Dictionary<AgentRole, AgentModelObservation>();
         var unavailable = new List<string>();
@@ -43,8 +43,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                 var project = Summarize(state, usage, partialUsage);
                 projects.Add(project);
                 await ReadCommunicationsAsync(name, messages, ct);
-                if (project.Lock == "held")
-                    activity.AddRange(await AgentActivityAsync(name, now, options, ct));
+                if (project.Lock == "held" && await AgentActivity.ReadProjectAsync(store, name, now, options, ct) is { } current)
+                    activity.Add(current);
             }
             catch (ArgumentException) { /* Not a factory project identifier. */ }
             catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
@@ -56,6 +56,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         return new
         {
             sampledAt = now, controlsEnabled, projects, unavailable, jobs = queue.Recent(),
+            agentActivity = new ActivitySnapshot(now, activity, unavailable),
             factoryUsage = projects.Aggregate(new UsageTotals(), (total, project) => total.Add(project.Usage)),
             factoryUsagePartial = unavailable.Count > 0 || projects.Any(project => project.UsagePartial),
             communications = messages.OrderByDescending(message => message.At).Take(CommunicationLimit),
@@ -66,7 +67,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                 role.Id, role.Name, role.Description,
                 profile = options.ModelFor(role.Key), lastRun = observed.GetValueOrDefault(role.Key),
                 hasDefinition = File.Exists(FactoryStore.SafePath(store.Root, $"agents/{role.Id}.md")),
-                invocations = activity.Where(item => item.Role == role.Id).OrderByDescending(item => item.LastAt)
+                invocations = activity.SelectMany(p => p.Active).Where(item => item.Role == role.Id).OrderByDescending(item => item.LastAt)
             })
         };
     }
@@ -179,7 +180,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             state.ApplicationVersion.Version, state.Bugs.Count(b => b.Status != BugStatus.Resolved), taskCount,
             state.Bugs.Count(b => b.MergedIntoBugId is null), usage, usagePartial,
             state.Status == ProjectStatus.Completed && state.Deployment is { Status: WorkStatus.Done, Plan: not null },
-            LockState(state.Name), new(runtime.Status, alive, runtime.Version, runtime.Urls, RuntimeLinks(state), runtime.Error));
+            AgentActivity.LockState(store, state.Name), new(runtime.Status, alive, runtime.Version, runtime.Urls, RuntimeLinks(state), runtime.Error));
     }
 
     private static IReadOnlyList<RuntimeLink> RuntimeLinks(ProjectState state)
@@ -201,20 +202,6 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             links.Add(new(kind, service, url.AbsoluteUri));
         }
         return links.OrderBy(link => link.Kind == "application" ? 0 : link.Kind == "api" ? 1 : 2).ToArray();
-    }
-
-    private string LockState(string name)
-    {
-        var path = FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/project.lock");
-        try
-        {
-            // Match FactoryStore's exclusive FileStream share lock, but never create or write the lock file.
-            using var probe = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            return "free";
-        }
-        catch (FileNotFoundException) { return "free"; }
-        catch (UnauthorizedAccessException) { return "unknown"; }
-        catch (IOException) { return "held"; }
     }
 
     private sealed record AgentCommunication(string Id, DateTimeOffset At, string Project, string From, string To, string? TaskId);
@@ -248,54 +235,6 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             }
             catch (JsonException) { /* A malformed row must not hide the rest of the journal. */ }
         }
-    }
-
-    private async Task<IEnumerable<Invocation>> AgentActivityAsync(string name, DateTimeOffset now, FactoryOptions options, CancellationToken ct)
-    {
-        var tail = await JournalTail.ReadAsync(store, name, 2 * 1024 * 1024, ct);
-        var open = new Dictionary<string, Invocation>(StringComparer.Ordinal);
-        var closed = new HashSet<string>(StringComparer.Ordinal);
-        string? currentRun = null;
-        foreach (var row in tail.Rows)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                using var doc = JsonDocument.Parse(row);
-                var ev = doc.RootElement;
-                var run = Text(ev, "runId");
-                if (run is null) continue;
-                if (run != currentRun) { open.Clear(); closed.Clear(); currentRun = run; }
-                var kind = Text(ev, "kind");
-                if (kind is "logs.analysis.failed" or "logs.analysis.completed")
-                {
-                    foreach (var key in open.Values.Where(e => e.Role == "loganalyst").Select(e => e.Id).ToArray())
-                    { open.Remove(key); closed.Add(key); }
-                    continue;
-                }
-                var id = Text(ev, "invocationId");
-                if (id is null) continue;
-                if (kind is "agent.error" or "agent.response"
-                    || (kind == "pi.event" && ev.TryGetProperty("data", out var data) && Text(data, "type") == "agent_settled"))
-                {
-                    open.Remove(id);
-                    closed.Add(id);
-                    continue;
-                }
-                var role = Text(ev, "agent")?.ToLowerInvariant();
-                if (!Roles.Any(r => r.Id == role) || !DateTimeOffset.TryParse(Text(ev, "at"), out var at)) continue;
-                if (!closed.Contains(id) && kind is ("agent.prompt" or "agent.request" or "pi.event" or "pi.stderr" or "token.usage"))
-                {
-                    open[id] = open.TryGetValue(id, out var existing) ? existing with { LastAt = at } :
-                        new(id, role!, name, Text(ev, "taskId"), Text(ev, "sprintId"),
-                            kind is "agent.prompt" or "agent.request" ? at : null, at);
-                }
-            }
-            catch (JsonException) { /* Legacy or incomplete record. */ }
-        }
-        if (LockState(name) != "held") return []; // The writer may have exited while reading its history.
-        return open.Values.Where(e => now - (e.StartedAt ?? e.LastAt) <= TimeSpan.FromSeconds(10 +
-            (e.Role == "loganalyst" ? options.LogAnalysisTimeoutSeconds : options.AgentTimeoutSeconds)));
     }
 
     private static string? Text(JsonElement node, string key) => node.ValueKind == JsonValueKind.Object

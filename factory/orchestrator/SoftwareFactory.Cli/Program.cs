@@ -122,7 +122,9 @@ internal static class FactoryCli
                     EnsureRoleFiles(store);
                     Console.WriteLine($"LogAnalyst: do {options.MaxLogAnalysesPerRun} analiz podejrzanych logow na sesje aplikacji; normalne info/SQL/HTTP 200 bez wywolan modelu. --no-log-agent wylacza analizy.");
                     Console.WriteLine("Podejrzane fragmenty logow trafia do modelu i publicznej historii; nie zapisuj w nich sekretow.");
-                    Console.WriteLine($"Automatyczny przebieg: do {(deploymentSelfFix is null ? options.MaxSprints : 1)} sprintow, do {options.MaxTasksPerSprint} zadan/sprint, do {options.MaxAttempts} prob/zadanie/sprint. QA/Reviewer i regresja tworza bugi; poprawki przechodza do kolejnych sprintow.");
+                    var sprintLimit = deploymentSelfFix is null ? options.MaxSprints : 1;
+                    var sprintMode = sprintLimit is null ? "bez limitu sprintow, do wdrozenia Dev i Stage" : $"do {sprintLimit} sprintow";
+                    Console.WriteLine($"Automatyczny przebieg: {sprintMode}, do {options.MaxTasksPerSprint} zadan/sprint, do {options.MaxAttempts} prob/zadanie/sprint. QA/Reviewer i regresja tworza bugi; poprawki przechodza do kolejnych sprintow.");
                     var consent = flags.ContainsKey("allow-exec") || options.AllowUnattendedStart;
                     if (options.MaxQaRetries > 0)
                         Console.WriteLine($"QA: do {options.MaxQaRetries} dodatkowych prob po blokadzie srodowiska, bez ponawiania implementacji.");
@@ -143,8 +145,8 @@ internal static class FactoryCli
                     if (started.Status != ProjectStatus.Completed) return 2;
                     if (AutomaticLaunchGuard.BlockReason(store, startProject) is { } launchBlock)
                     {
-                        Console.WriteLine("Automatyczne uruchomienie pominięte. " + launchBlock);
-                        break;
+                        Console.Error.WriteLine("Automatyczne uruchomienie pominięte. " + launchBlock);
+                        return 2;
                     }
                     var stageFailed = false;
                     try
@@ -592,7 +594,7 @@ internal static class FactoryCli
         init [--root <factory>]          Initialize config and agent roles (no overwrite)
         create <project> [--goal "..."]  Optional initial goal, or --goal-file path
         start [project] [--allow-exec]   Full pipeline; prompts unless --allow-exec or allowUnattendedStart is set
-              [--parallel 1..5] [--max-sprints 5] [--tasks-per-sprint 6]
+              [--parallel 1..5] [--max-sprints 1..20] [--tasks-per-sprint 6]
               [--foreground] [--no-log-agent] [--log-reviews 3]
         launch <project> [--allow-exec]  Run accepted app without planning; same runtime/log-agent flags
         stop <project>                  Request owned-session shutdown, no PID/name/port kills

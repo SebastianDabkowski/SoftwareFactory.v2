@@ -109,6 +109,7 @@ export type SelfFixHistoryEntry = {
 };
 export type Communication = { id: string; at: string; project: string; from: string; to: string; taskId: string | null };
 export type Overview = {
+  agentActivity?: import('./AgentWarnings').ActivitySnapshot;
   sampledAt: string; controlsEnabled: boolean; projects: Project[]; unavailable: string[];
   factoryUsage: UsageTotals; factoryUsagePartial: boolean;
   agents: Agent[]; communications?: Communication[]; jobs: Job[]; selfFix?: SelfFixStatus | null; selfFixHistoryCount?: number;
@@ -135,7 +136,10 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 }
 
 export async function downloadProjectCode(project: string, signal: AbortSignal): Promise<Blob> {
-  return (await fetchResult(`/projects/${encodeURIComponent(project)}/source.zip`, { signal })).blob();
+  const response = await fetchResult(`/projects/${encodeURIComponent(project)}/source.zip`, { signal });
+  if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/zip')
+    throw new Error('Serwer nie zwrócił archiwum ZIP. Odśwież panel i spróbuj ponownie.');
+  return response.blob();
 }
 
 export function postJson<T>(path: string, body: object = {}) {

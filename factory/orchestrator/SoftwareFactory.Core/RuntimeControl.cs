@@ -5,6 +5,18 @@ namespace SoftwareFactory.Core;
 /// <summary>Stop by session-scoped request, never by stale PID, process name or port.</summary>
 public static class RuntimeControl
 {
+    internal static void DetachLinuxSupervisor(ProcessStartInfo info)
+    {
+        // setsid alone keeps the panel's output pipes open until the app stops.
+        // Pass all command arguments positionally, never as shell source.
+        info.FileName = ProcessTools.FindExecutable("setsid");
+        info.ArgumentList.Add("--");
+        info.ArgumentList.Add("/bin/sh");
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("exec \"$@\" </dev/null >/dev/null 2>&1");
+        info.ArgumentList.Add("factory-supervisor");
+    }
+
     public static string DirectoryPath(FactoryStore store, string project, string session) =>
         FactoryStore.SafePath(store.ProjectPath(project), $".factory/runtime/{FactoryStore.ValidateId(session)}");
     public static string StopPath(FactoryStore store, string project, string session) =>
@@ -21,9 +33,19 @@ public static class RuntimeControl
         try
         {
             using var process = Process.GetProcessById(pid);
-            return !process.HasExited && process.StartTime.ToUniversalTime().Ticks == started.UtcTicks;
+            if (process.HasExited) return false;
+            if (process.StartTime.ToUniversalTime().Ticks == started.UtcTicks) return true;
+            // Linux derives wall-clock process start times from uptime. Two .NET
+            // processes can disagree by fractions of a millisecond. Confirm the
+            // original session instead of relaxing PID reuse checks by time.
+            if (!OperatingSystem.IsLinux() || runtime.SessionId is not { } session
+                || !Guid.TryParseExact(session, "N", out _)) return false;
+            var args = File.ReadAllText($"/proc/{pid}/cmdline").Split('\0');
+            return args.Length > 7 && args[2] is "runtime-host" or "stage-run"
+                && args[6] == "--session" && args[7] == session && !process.HasExited;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception
+            or IOException or UnauthorizedAccessException) { return false; }
     }
 
     public static string RequestStop(FactoryStore store, string project)
@@ -69,8 +91,7 @@ public static class RuntimeControl
         }
         else if (OperatingSystem.IsLinux())
         {
-            info.FileName = ProcessTools.FindExecutable("setsid");
-            info.ArgumentList.Add("--");
+            DetachLinuxSupervisor(info);
             info.ArgumentList.Add(executable);
         }
         else throw new PlatformNotSupportedException("Detached runtime currently supports Windows/Linux. Use --foreground on this OS.");

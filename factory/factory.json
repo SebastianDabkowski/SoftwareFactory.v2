@@ -4,7 +4,7 @@
   "maxAttempts": 3,
   "maxQaRetries": 3,
   "allowUnattendedStart": true,
-  "maxSprints": 5,
+  "maxSprints": null,
   "maxTasksPerSprint": 5,
   "maxConversationRounds": 3,
   "agentTimeoutSeconds": 14400,

@@ -12,6 +12,7 @@ import { AuthGate } from './AuthGate';
 import { ThemePicker, ThemeProvider } from './Theme';
 import { AgentAvatar, FactoryMark } from './AgentArt';
 import { CommunicationMap } from './CommunicationMap';
+import { AgentWarnings, liveAgents, projectWarnings, type ActivitySnapshot, type ProjectWarning } from './AgentWarnings';
 import '@fontsource-variable/inter';
 import './style.css';
 import './workspace.css';
@@ -33,6 +34,7 @@ const glyphs = {
   check: 'm5 12 4 4L19 6',
   alert: 'M12 7v5m0 4h.01',
   copy: 'M8 8h12v12H8z M16 8V4H4v12h4',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
 };
 type IconName = keyof typeof glyphs;
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -56,7 +58,8 @@ function Badge({ status, text }: { status: string; text?: string }) {
     : ['blocked', 'failed', 'needsRework', 'interrupted', 'unconfirmed'].includes(status) ? 'amber' : 'gray';
   return <span className={`badge ${tone}`}><span className="dot" />{text ?? labels[status] ?? status}</span>;
 }
-function ProcessBadge({ project, retrying = false }: { project: Project; retrying?: boolean }) {
+function ProcessBadge({ project, retrying = false, warning }: { project: Project; retrying?: boolean; warning?: ProjectWarning }) {
+  if (warning) return <Badge status="unconfirmed" text={warning.badge} />;
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
   if (retrying && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
@@ -146,6 +149,9 @@ function useRoute() {
 function App({ account, logout }: { account: Account; logout: () => Promise<void> }) {
   const { page, name } = useRoute();
   const overview = usePolling<Overview>('/overview');
+  // Only hosts upgraded while their panel is still running need the temporary reader.
+  const bridge = usePolling<ActivitySnapshot>(import.meta.env.VITE_ACTIVITY_BRIDGE === '1' &&
+    overview.value && !overview.value.agentActivity ? '/agent-activity' : null);
   const server = usePolling<ServerMetrics>(page === 'overview' && !name ? '/server-metrics' : null);
   const detail = usePolling<ProjectDetail>(name ? `/projects/${encodeURIComponent(name)}` : null);
   const [modal, setModal] = useState<{ action: Action; name?: string }>();
@@ -171,7 +177,9 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     return () => controller.abort();
   }, []);
   const data = overview.value;
-  const agents = data ? agentsWithSelfFix(data) : [];
+  const activity = data?.agentActivity ?? (bridge.error ? undefined : bridge.value);
+  const warnings = data && !overview.error ? projectWarnings(data, activity) : [];
+  const agents = data ? agentsWithSelfFix({ ...data, agents: liveAgents(data.agents, bridge.error ? undefined : bridge.value) }) : [];
   const activeRoles = agents.filter(agent => agent.invocations.length > 0).length;
   const observedJob = data?.jobs.find(job => job.id === submittedJob?.id);
   const pendingJob = submittedJob && !observedJob ? submittedJob : undefined;
@@ -221,18 +229,19 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
           <ThemePicker />
           <span className="connection"><span className={`dot ${data && !overview.error ? 'online' : ''}`} />{overview.error ? 'Brak połączenia' : data ? `Odczyt o ${time(data.sampledAt)}` : 'Łączenie…'}</span>
           <button className="plain-icon refresh" title="Odśwież dane" aria-label="Odśwież dane" onClick={() => {
-            overview.refresh.current(); server.refresh.current(); detail.refresh.current();
+            overview.refresh.current(); bridge.refresh.current(); server.refresh.current(); detail.refresh.current();
           }}><Icon name="refresh" size={17}/></button>
         </div>
       </header>
       <main id="main-content" tabIndex={-1}>
         {overview.error && <Notice>{overview.error}{data ? ' Pokazuję ostatnie dostępne dane.' : ''}</Notice>}
+        {bridge.error && <Notice>Nie można potwierdzić aktywności agentów. Ponawiam odczyt.</Notice>}
         {Boolean(data?.unavailable.length) && <Notice>Nie udało się odczytać pełnych danych: {data?.unavailable.join(', ')}.</Notice>}
         {name ? <>
           <a href="#/projects" className="back"><Icon name="left" size={16} /> Wszystkie projekty</a>
           {detail.error && <Notice>{detail.error}</Notice>}
           {detail.value ? <ProjectPage key={name} data={detail.value} publicPath={publicApps[name]} isAdmin={account.isAdmin} enabled={data?.controlsEnabled === true && !overview.error && !detail.error}
-            jobs={jobs.filter(job => job.project === name)} open={action => setModal({ action, name })}
+            jobs={jobs.filter(job => job.project === name)} warnings={warnings.filter(item => item.project === name)} open={action => setModal({ action, name })}
             onNameSaved={() => {
               notify('Zapisano nazwę projektu');
               detail.refresh.current(); overview.refresh.current();
@@ -259,9 +268,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
           </div>}</div>
           {data ? <>
             {page === 'overview' && <FactoryMetrics data={data} />}
+            <AgentWarnings items={warnings} showProject />
             {page !== 'projects' && <CommunicationMap key={page} agents={agents} communications={data.communications} projects={data.projects} overview={page === 'overview'}/>}
             {page === 'agents' && <Agents agents={agents} />}
-            {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} />}
+            {page !== 'agents' && <Projects projects={data.projects} jobs={jobs} warnings={warnings} />}
             {page === 'overview' && <ServerStatus metrics={server.value} error={server.error} />}
             {page !== 'projects' && <SelfFixActivity status={data.selfFix} historyCount={data.selfFixHistoryCount} />}
             {page !== 'agents' && <Jobs jobs={data.jobs.slice(0, 10)} />}
@@ -497,7 +507,7 @@ function ServerStatus({ metrics, error }: { metrics?: ServerMetrics; error?: str
   </section>;
 }
 
-function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
+function Projects({ projects, jobs, warnings }: { projects: Project[]; jobs: Job[]; warnings: ProjectWarning[] }) {
   const [query, setQuery] = useState('');
   const search = query.trim().toLowerCase();
   const visible = projects.filter(project =>
@@ -510,7 +520,7 @@ function Projects({ projects, jobs }: { projects: Project[]; jobs: Job[] }) {
       <thead><tr><th scope="col">Projekt</th><th scope="col">Stan procesu</th><th scope="col">Zadania / błędy / sprinty</th><th scope="col">Tokeny / koszt wg Pi</th><th scope="col">Aplikacja</th><th scope="col">Wersja</th></tr></thead>
       <tbody>{visible.map(project => <tr key={project.name}>
         <td><a className="project-link" href={href(project.name)}><ProjectIcon project={project}/><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
-        <td><ProcessBadge project={project} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
+        <td><ProcessBadge project={project} warning={warnings.find(item => item.project === project.name)} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
         <td className="project-counts" title="Unikalne zadania z planu i historii sprintów; błędy z rejestru projektu, w tym rozwiązane; wszystkie zapisane sprinty.">
           <strong>{project.taskCount} / {project.bugCount} / {project.sprintCount}</strong>
           {project.latestSprint && <small className="muted">Ostatni: #{project.latestSprint.number} {sprintKind(project.latestSprint.kind)}</small>}
@@ -599,7 +609,8 @@ function TestAdminCredentials({ project, environment }: { project: string; envir
   </div>;
 }
 
-function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeApproved, onFeedbackSaved, onNameSaved }: {
+function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNameSaved }: {
+  warnings: ProjectWarning[];
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action) => void;
   onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void;
 }) {
@@ -615,11 +626,12 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, open, onScopeAp
   const [renameOpen, setRenameOpen] = useState(false);
   return <>
     <div className="page-head"><div className="project-heading"><p className="eyebrow">PROJEKT / V2</p><h1>{project.displayName ?? project.name}</h1><p className="subtitle">Aktualizacja stanu: {date(project.updatedAt)}</p></div>
-      <div className="project-head-actions"><ProcessBadge project={project} retrying={jobs.some(job => job.action === 'retry' && job.status === 'running')} />
+      <div className="project-head-actions"><ProcessBadge project={project} warning={warnings[0]} retrying={jobs.some(job => job.action === 'retry' && job.status === 'running')} />
         <ProjectCodeDownload project={project.name} />
         {isAdmin && <button type="button" className="button" disabled={!enabled} onClick={() => setRenameOpen(true)}>Zmień nazwę</button>}
         <button type="button" className="button primary" disabled={!enabled} onClick={() => setFeedbackMode('general')}><Icon name="plus" size={17} />Dodaj zgłoszenie</button></div>
     </div>
+    <AgentWarnings items={warnings} />
     <section className="panel inset" aria-labelledby="project-controls"><h2 id="project-controls">Sterowanie</h2>
       <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : 'Sterowanie sprintem i obsługa prób.'}</p>
       {enabled ? <div className="buttons">{(['start', 'retry'] as const).map(action => <button className={`button ${action === 'start' ? 'primary' : ''}`} key={action}
@@ -738,7 +750,9 @@ function ProjectCodeDownload({ project }: { project: string }) {
   }
 
   return <div>
-    <button className="button" type="button" onClick={download} disabled={busy} aria-live="polite">
+    <button className="button" type="button" onClick={download} disabled={busy} aria-live="polite"
+      title="Pobierz zaakceptowane źródła, testy i dokumentację projektu">
+      <Icon name={busy ? 'clock' : 'download'} size={17} />
       {busy ? 'Przygotowuję ZIP…' : 'Pobierz kod ZIP'}
     </button>
     {error && <p className="notice" role="alert">{error}</p>}

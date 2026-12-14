@@ -3,6 +3,8 @@
     <PanelWebDist Condition="'$(PanelWebDist)' == ''">../web/dist</PanelWebDist>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="AgentActivityChecks" />
+    <InternalsVisibleTo Include="FactoryControl.ActivityHost" />
     <ProjectReference Include="../../factory/orchestrator/SoftwareFactory.Core/SoftwareFactory.Core.csproj" />
     <Content Include="$(PanelWebDist)/**/*" Link="wwwroot/%(RecursiveDir)%(Filename)%(Extension)"
              CopyToPublishDirectory="PreserveNewest" />

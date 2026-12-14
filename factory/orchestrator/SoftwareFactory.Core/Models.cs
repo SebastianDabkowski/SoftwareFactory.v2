@@ -299,7 +299,7 @@ public sealed class FactoryOptions
     public int MaxAttempts { get; set; } = 3;
     public int MaxQaRetries { get; set; }
     public bool AllowUnattendedStart { get; set; }
-    public int MaxSprints { get; set; } = 5;
+    public int? MaxSprints { get; set; }
     public int MaxTasksPerSprint { get; set; } = 6;
     public int MaxConversationRounds { get; set; } = 3;
     public int AgentTimeoutSeconds { get; set; } = 1800;

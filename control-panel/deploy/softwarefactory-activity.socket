@@ -1,0 +1,12 @@
+[Unit]
+Description=Read-only Software Factory agent activity for the portal
+
+[Socket]
+ListenStream=/run/softwarefactory-activity.sock
+SocketUser=root
+SocketGroup=caddy
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

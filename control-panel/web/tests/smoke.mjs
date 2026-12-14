@@ -866,6 +866,55 @@ test('scenario report retains last full run, links requirements and shows failed
   assert.deepEqual(split.cases, {passed:5, failed:1, notRun:1});
 });
 
+test('agent waits replace misleading retry status and clear on recovery', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const data = await overview();
+    assert.ok(Array.isArray(data.agentActivity.projects), 'native overview must include agent activity');
+    const project = data.projects.find(p => p.name === 'sample-app');
+    const now = '2026-12-13T23:12:14.000Z';
+    Object.assign(project, {lock: 'held', status: 'planned', activeSprintId: null, updatedAt: now});
+    data.jobs = [{project: project.name, action: 'retry', status: 'running', startedAt: now, id: 'testing', step: 'retry'}];
+    const wait = {id: 'i1', role: 'architect', reason: 'usageLimit', taskId: 'sprint-planning', at: now,
+      retryAt: '2026-12-14T00:12:14.000Z', retry: 1, maxRetries: 1};
+    const activity = {project: project.name, active: [], lastAt: now, waits: [wait]};
+    data.agentActivity = {sampledAt: now, unavailable: [], projects: [activity]};
+    const page = await browser.newPage({ viewport: {width: 1440, height: 900} });
+    page.setDefaultTimeout(7500);
+    await page.route('**/api/overview', route => route.fulfill({ json: data }));
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    const warning = page.locator('.agent-warning');
+    await warning.waitFor();
+    assert.match(await warning.innerText(), /Architekt · Planowanie sprintu/);
+    assert.equal(await warning.locator('time').innerText(), '01:12:14');
+    assert.match(await page.locator('.project-head-actions').innerText(), /Czeka na limit/);
+    await page.setViewportSize({width: 360, height: 820});
+    await page.getByRole('button', {name:'Motyw ciemny',exact:true}).click();
+    assert.ok(await warning.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth));
+    await page.setViewportSize({width: 1440, height: 900});
+    data.agentActivity.sampledAt = '2026-12-14T00:13:14.000Z';
+    await page.locator('.refresh').click();
+    await page.getByText('Termin próby minął.', {exact: false}).waitFor();
+    activity.waits = [];
+    await page.locator('.refresh').click();
+    await page.getByText('Brak aktywności agentów od', {exact: false}).waitFor();
+    activity.lastAt = data.agentActivity.sampledAt;
+    await page.locator('.refresh').click();
+    await warning.waitFor({state:'detached'});
+    activity.waits = [{...wait, reason:'rateLimit', role:'qa', taskId:'task-101', retryAt:'2026-12-14T00:13:44.000Z'}];
+    activity.active = [{role:'developer',id:'i2',project:project.name,lastAt:activity.lastAt}];
+    await page.goto(api + '/#/projects');
+    await page.locator('.refresh').click();
+    await warning.getByText('sample-app').waitFor();
+    assert.match(await warning.innerText(), /HTTP 429/);
+    assert.match(await warning.innerText(), /QA · task-101/);
+    await page.getByText('Część agentów czeka', {exact:true}).waitFor();
+    await warning.getByRole('link').click();
+    assert.ok(page.url().endsWith('#/projects/sample-app'));
+  } finally { await browser.close(); }
+});
+
 test('portal themes follow system until selected and persist across login, navigation, reload and other tabs', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
@@ -1747,12 +1796,23 @@ test('ordinary accounts can download a ZIP of the accepted project and exclude w
     '.env': 'PRIVATE_KEY=secret',
     '.env.development.local': 'PRIVATE_KEY=secret',
     '.env.example': 'PRIVATE_KEY=',
+    'docs/feedback.md': 'operator notes',
+    'docs/run.md': 'run the application',
+    'src/.vite/deps/cached.js': 'generated',
+    'tests/browser/playwright/.auth/user.json': 'session',
+    'src/secrets.json': 'private',
+    'src/local.db-journal': 'runtime data',
+    'src/service.log': 'application log',
+    'src/test.key': 'private key',
     'src/app.js': 'export const accepted = true;',
     'src/app.db': 'runtime data',
     'src/node_modules/lib/index.js': 'installed library',
     'tests/app.test.js': 'console.log("test");',
   })) await writeFixture(`${prefix}/${file}`, text);
   await writeFixture(`workspaces/${name}/task-001/attempt-01/src/unfinished.js`, 'work in progress');
+  // Excluded runtime files must not hit the source-file size limit during hashing.
+  const { truncate } = await import('node:fs/promises');
+  await truncate(join(root, prefix, 'src/app.db'), 33 * 1024 * 1024);
 
   const url = `${api}/api/projects/${name}/source.zip`;
   assert.equal((await rawFetch(url)).status, 401);
@@ -1780,11 +1840,14 @@ test('ordinary accounts can download a ZIP of the accepted project and exclude w
     paths.push(zip.toString('utf8', offset + 46, offset + 46 + length));
     offset += 46 + length + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
   }
-  assert.deepEqual(paths.sort(), ['.env.example', '.github/workflows/build.yml', 'src/app.js', 'tests/app.test.js']);
+  assert.deepEqual(paths.sort(), ['.env.example', '.github/workflows/build.yml', 'docs/run.md', 'src/app.js', 'tests/app.test.js']);
   await writeFixture(`${prefix}/.factory/integration.json`, '{}');
   assert.equal((await rawFetch(url, options)).status, 409);
   await rm(join(root, prefix, '.factory/integration.json'));
   assert.equal((await rawFetch(`${api}/api/projects/missing-test-project/source.zip`, options)).status, 404);
+  assert.equal((await rawFetch(`${api}/api/projects/bad%20name/source.zip`, options)).status, 400);
+  await writeFixture('projects/empty-zip/.factory/state.json', JSON.stringify({name:'empty-zip',status:'created'}));
+  assert.equal((await rawFetch(`${api}/api/projects/empty-zip/source.zip`, options)).status, 409);
 
   if (process.env.PANEL_TEST_BROWSER === '1') {
     const { chromium } = await import('playwright');
@@ -1800,6 +1863,10 @@ test('ordinary accounts can download a ZIP of the accepted project and exclude w
       const download = await received;
       assert.equal(download.suggestedFilename(), 'source-zip-main.zip');
       assert.equal(await download.failure(), null);
+      assert.equal((await readFile(await download.path())).readUInt32LE(0), 0x04034b50);
+      await page.route('**/source.zip', route => route.fulfill({ contentType: 'text/html', body: '<html></html>' }));
+      await page.getByRole('button', { name: 'Pobierz kod ZIP' }).click();
+      await page.getByText('Serwer nie zwrócił archiwum ZIP.', { exact: false }).waitFor({ timeout: 5000 });
     } finally { await browser.close(); }
   }
 });

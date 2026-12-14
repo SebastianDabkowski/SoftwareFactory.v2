@@ -58,8 +58,7 @@ public static class StageRuntimeControl
         }
         else if (OperatingSystem.IsLinux())
         {
-            info.FileName = ProcessTools.FindExecutable("setsid");
-            info.ArgumentList.Add("--");
+            RuntimeControl.DetachLinuxSupervisor(info);
             info.ArgumentList.Add(ProcessTools.FindExecutable("dotnet"));
         }
         else throw new PlatformNotSupportedException("Detached stage supervisor supports Windows and Linux.");

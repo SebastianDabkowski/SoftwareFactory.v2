@@ -184,14 +184,18 @@ public sealed class WorkspaceManager(FactoryStore store)
         return changes.Count == 0 ? null : attempt;
     }
 
-    public static Dictionary<string, string> Hashes(string root)
+    public static Dictionary<string, string> Hashes(string root) => Hashes(root, null, default);
+
+    public static Dictionary<string, string> Hashes(string root, Func<string, bool>? include, CancellationToken ct)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         void Walk(string directory)
         {
             foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
             {
+                ct.ThrowIfCancellationRequested();
                 var relative = Path.GetRelativePath(root, entry).Replace('\\', '/');
+                if (include != null && !include(relative)) continue;
                 _ = FactoryStore.SafePath(root, relative);
                 if (FactoryMetadata.IsSprintCommunicationPath(relative)) continue;
                 if (Directory.Exists(entry))

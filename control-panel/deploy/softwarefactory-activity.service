@@ -1,0 +1,27 @@
+[Unit]
+Description=Software Factory live agent activity during panel upgrade
+Requires=softwarefactory-activity.socket
+After=softwarefactory-activity.socket
+
+[Service]
+User=factory
+Group=factory
+WorkingDirectory=/opt/softwarefactory/agent-activity
+Environment=FACTORY_ROOT=/opt/softwarefactory/SoftwareFactory.v2/factory
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+Environment=DOTNET_EnableDiagnostics=0
+Environment=Logging__LogLevel__Default=Warning
+ExecStart=/usr/bin/dotnet /opt/softwarefactory/agent-activity/FactoryControl.ActivityHost.dll
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+UMask=0077
+CPUQuota=40%
+MemoryMax=320M
+Nice=10

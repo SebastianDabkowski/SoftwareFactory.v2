@@ -28,7 +28,7 @@ public sealed partial class FactoryOrchestrator
             .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
         var authorizedDeploymentRetry = retryInterrupted && state.Deployment.Status == WorkStatus.Failed;
         var maxSprints = automaticDeploymentRecovery ? 1 : options.MaxSprints;
-        for (var cycle = 0; cycle < maxSprints; cycle++)
+        for (var cycle = 0; maxSprints is null || cycle < maxSprints.Value; cycle++)
         {
             ct.ThrowIfCancellationRequested();
             state = store.Load(project);

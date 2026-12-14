@@ -1,0 +1,20 @@
+# The main panel authenticates both read-only routes before the Unix socket.
+@agentActivity {
+    method GET
+    path /api/agent-activity /api/projects/*/source.zip
+}
+handle @agentActivity {
+    route {
+        forward_auth 127.0.0.1:5097 {
+            uri /api/server-metrics
+            header_up Host 127.0.0.1:5097
+            header_up -Authorization
+            header_up -X-*
+        }
+        reverse_proxy unix//run/softwarefactory-activity.sock {
+            header_up -Cookie
+            header_up -Authorization
+            header_down -Set-Cookie
+        }
+    }
+}

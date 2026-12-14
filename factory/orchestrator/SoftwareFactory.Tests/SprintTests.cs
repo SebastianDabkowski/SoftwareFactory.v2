@@ -9,6 +9,21 @@ public sealed class SprintTests
         new FactoryOptions { MaxSprints = sprints, MaxTasksPerSprint = tasks, MaxAttempts = attempts }, f.Agents, f.Commands);
 
     [Fact]
+    public async Task DefaultStartContinuesPastFiveSprintsUntilDeploymentIsReady()
+    {
+        using var f = new Fixture();
+        for (int id = 102; id <= 107; id++)
+            f.Plan.Tasks.Add(Fixture.Task($"task-{id}", [$"task-{id - 1}"]));
+        var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxTasksPerSprint = 1 }, f.Agents, f.Commands);
+        var state = await factory.StartAsync("proj1", true);
+        Assert.Equal(7, state.Sprints.Count);
+        Assert.Equal(ProjectStatus.Completed, state.Status);
+        Assert.All(state.Plan!.Tasks, task => Assert.Equal(WorkStatus.Done, task.Status));
+        Assert.Equal(WorkStatus.Done, state.Deployment.Status);
+        Assert.Null(state.Error);
+    }
+
+    [Fact]
     public async Task FirstDependencyReadyMvpTasksAreDeliveredInBoundedSprints()
     {
         using var f = new Fixture();

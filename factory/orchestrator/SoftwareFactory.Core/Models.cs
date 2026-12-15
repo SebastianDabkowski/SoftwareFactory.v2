@@ -99,6 +99,8 @@ public sealed class BugTicket
     public int? LastOccurrenceAttempt { get; set; }
     public AgentRole? ReportedBy { get; set; } = AgentRole.Qa;
     public string? LogFingerprint { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LogSessionId { get; set; }
     public List<string> LogEvidenceIds { get; set; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SourceRepairTaskId { get; set; }
@@ -130,6 +132,8 @@ public enum SprintStatus { Running, Completed, NeedsRework, Blocked, Interrupted
 public sealed class SprintRecord
 {
     public string Id { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Name { get; set; }
     public int Number { get; set; }
     public SprintKind Kind { get; set; }
     public SprintStatus Status { get; set; } = SprintStatus.Running;
@@ -175,12 +179,33 @@ public sealed class AgentResult
     public LocalDeployment? Deployment { get; set; }
     public SprintProposal? SprintProposal { get; set; }
     public TaskScopeRequest? ScopeRequest { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ArchitectureDecision>? ArchitectureDecisions { get; set; }
     public DeploymentSourceRegression? SourceRegression { get; set; }
     public RuntimeLogReview? LogReview { get; set; }
     public string? QaPreviewFixture { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? Evidence { get; set; }
 }
 
 public sealed record TaskScopeRequest(List<string> Paths, string Reason, string? BugId = null);
+
+public sealed record ArchitectureDecision(string Title, string Context, string Decision, string[] Pros,
+    string[] Cons, string Consequences, string[]? TaskIds = null)
+{
+    public bool IsComplete()
+    {
+        static bool Text(string? text, int limit) => !string.IsNullOrWhiteSpace(text) && text.Length <= limit;
+        static bool Points(string[]? items) => items is { Length: > 0 and <= 12 } && items.All(x => Text(x, 500));
+        return Text(Title, 180) && Text(Context, 2000) && Text(Decision, 2000) && Points(Pros) && Points(Cons)
+            && Text(Consequences, 2000) && (TaskIds is null || TaskIds.All(id => Text(id, 64)));
+    }
+
+    internal static bool ValidReport(AgentRequest request, AgentResult result) =>
+        request.Role != AgentRole.Architect || request.Purpose is null || result.Status != "complete"
+        || result.ArchitectureDecisions is { } records && records.All(record => record?.IsComplete() == true)
+            && (records.Count > 0 || (result.Plan is null && request.Purpose is "consultation" or "sprint-planning"));
+}
 public sealed record DeploymentSourceRegression(string BugId, string TestPath);
 
 public sealed class BusinessStage
@@ -189,6 +214,8 @@ public sealed class BusinessStage
     public int Attempts { get; set; }
     public string? Error { get; set; }
     public BusinessResearch? Research { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImportAnalysis? Import { get; set; }
 }
 
 public sealed class BusinessResearch

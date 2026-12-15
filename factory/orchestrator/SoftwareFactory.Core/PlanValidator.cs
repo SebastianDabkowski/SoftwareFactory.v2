@@ -2,7 +2,7 @@ namespace SoftwareFactory.Core;
 
 public static class PlanValidator
 {
-    public static void Validate(FactoryPlan plan)
+    public static void Validate(FactoryPlan plan, ImportAnalysis? import = null)
     {
         if (string.IsNullOrWhiteSpace(plan.Architecture) || plan.Tasks is not { Count: > 0 and <= 100 })
             throw new InvalidDataException("A plan requires architecture and 1-100 tasks.");
@@ -19,7 +19,7 @@ public static class PlanValidator
                 throw new InvalidDataException($"Incomplete task: {task.Id}");
             foreach (var path in task.OwnedPaths)
             {
-                if (!IsTaskPath(path))
+                if (!IsTaskPath(path) && !(import is not null && IsImportedTaskPath(path, import)))
                     throw new InvalidDataException($"Task {task.Id} must own explicit src/, tests/ or docs/ paths (not factory metadata): {path}");
                 _ = FactoryStore.SafePath(Path.GetTempPath(), path);
             }
@@ -57,10 +57,28 @@ public static class PlanValidator
         }
     }
 
-    internal static bool IsTaskPath(string path) => path == path.Trim('/') && !path.Split('/').Any(p => p is "." or "" or "..")
-        && path.Split('/')[0] is ("src" or "tests" or "docs")
+    internal static bool IsTaskPath(string path) => path.Split('/')[0] is ("src" or "tests" or "docs") && IsImportSource(path);
+
+    internal static bool IsImportSource(string path) => path == path.Trim('/') && !path.Split('/').Any(p => p is "." or "" or "..")
+        && !path.Any(c => char.IsControl(c) || c is ':' or '\\')
+        && !PathsOverlap(path, "goal.md") && !PathsOverlap(path, ".factory") && !PathsOverlap(path, ".pi") && !PathsOverlap(path, ".git")
+        && !PathsOverlap(path, "docs/quality") && !PathsOverlap(path, "docs/feedback-images")
         && !PathsOverlap(path, "docs/tasks") && !PathsOverlap(path, "docs/architecture.md") && !FactoryMetadata.IsSprintCommunicationPath(path)
         && !PathsOverlap(path, "docs/goal.md") && !PathsOverlap(path, "docs/business") && !PathsOverlap(path, "docs/sprints");
+
+    internal static bool IsImportedTaskPath(string path, ImportAnalysis import)
+    {
+        if (!IsImportSource(path) || path.Split('/').Any(part => part.StartsWith('.'))) return false;
+        var root = ImportRoot(path);
+        return import.AdditionalRoots.Contains(root, StringComparer.Ordinal)
+            || (!path.Contains('/') && import.AdditionalRoots.Contains(path + "/", StringComparer.Ordinal));
+    }
+
+    internal static string ImportRoot(string path)
+    {
+        var slash = path.IndexOf('/');
+        return slash < 0 ? path : path[..(slash + 1)];
+    }
 
     public static bool PathsOverlap(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase)
         || a.StartsWith(b + "/", StringComparison.OrdinalIgnoreCase) || b.StartsWith(a + "/", StringComparison.OrdinalIgnoreCase);

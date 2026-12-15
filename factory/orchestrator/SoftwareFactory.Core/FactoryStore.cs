@@ -158,7 +158,7 @@ public sealed partial class FactoryStore(string root)
             ValidateId(sprint.Id);
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/sprints/{sprint.Id}.json"), Json.Serialize(sprint));
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/sprints/{sprint.Id}.md"),
-                $"# {sprint.Id} — {sprint.Kind}\n\nStatus: {sprint.Status}\nStarted: {sprint.StartedAt:O}\nFinished: {sprint.FinishedAt:O}\n\n## Tasks\n"
+                $"# {sprint.Id} — {SprintNames.Display(state, sprint)}\n\nTyp: {sprint.Kind}\nStatus: {sprint.Status}\nStarted: {sprint.StartedAt:O}\nFinished: {sprint.FinishedAt:O}\n\n## Tasks\n"
                 + (sprint.TaskIds.Count == 0 ? "- Final/deployment gates only." : string.Join("\n", sprint.TaskIds.Select(id =>
                     $"- {id}" + (sprint.TaskResults.TryGetValue(id, out var result) ? $": {result}" : "")))) + "\n\n## Bugs\n"
                 + string.Join("\n", sprint.BugIds.Select(id => $"- {id}")) + "\n\n## Remaining bugs at sprint end\n"

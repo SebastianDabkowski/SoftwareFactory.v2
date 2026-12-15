@@ -3,8 +3,12 @@ import { StrictMode, useEffect, useRef, useState, type FormEvent, type ReactNode
 import { createRoot } from 'react-dom/client';
 import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
 import { Kanban } from './Kanban';
+import type { BoardCard } from './api';
+import { DecisionPanel } from './DecisionPanel';
 import { QualityPanel } from './QualityPanel';
 import { RequirementsPanel } from './RequirementsPanel';
+import { ProjectCodeInput, type CodeSelection } from './ProjectCodeInput';
+import { importProjectCode, type ImportJob, type RuntimeRepair } from './api';
 import { ScenarioReportPanel, TestReportPanel } from './TestReportPanel';
 import { price, shortPrice, tokenMillions, tokens, UsagePanel, UsageSummary } from './UsagePanel';
 import { SettingsPage } from './SettingsPage';
@@ -46,7 +50,7 @@ const labels: Record<string, string> = {
   stopped: 'Zatrzymana', starting: 'Rozruch', failed: 'Niepowodzenie', pending: 'Oczekuje', done: 'Gotowe',
   needsRework: 'Do poprawy', interrupted: 'Przerwany', unconfirmed: 'Niepotwierdzona', succeeded: 'Zakończono',
 };
-const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Uruchom stage', 'stage-stop': 'Zatrzymaj stage', quality: 'Odśwież analizę jakości' };
+const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', 'runtime-repair': 'Naprawa aplikacji', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Uruchom stage', 'stage-stop': 'Zatrzymaj stage', quality: 'Odśwież analizę jakości' };
 const date = (value: string | null) => value ? new Date(value).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 const time = (value: string) => new Date(value).toLocaleTimeString('pl-PL');
 const href = (name: string) => `#/projects/${encodeURIComponent(name)}`;
@@ -58,11 +62,13 @@ function Badge({ status, text }: { status: string; text?: string }) {
     : ['blocked', 'failed', 'needsRework', 'interrupted', 'unconfirmed'].includes(status) ? 'amber' : 'gray';
   return <span className={`badge ${tone}`}><span className="dot" />{text ?? labels[status] ?? status}</span>;
 }
-function ProcessBadge({ project, retrying = false, warning }: { project: Project; retrying?: boolean; warning?: ProjectWarning }) {
+function ProcessBadge({ project, jobs, warning }: { project: Project; jobs: Job[]; warning?: ProjectWarning }) {
   if (warning) return <Badge status={warning.planning ? 'running' : 'unconfirmed'} text={warning.badge} />;
+  const active = jobs.find(job => job.project === project.name && job.status === 'running');
+  if (active?.action === 'runtime-repair') return <Badge status="running" text={active.step === 'stop' ? 'Zatrzymywanie Dev' : 'Naprawa aplikacji'} />;
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
-  if (retrying && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
+  if (active?.action === 'retry' && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
   if (project.status === 'blocked' && project.latestSprint?.status === 'interrupted') return <Badge status="interrupted" text="Przerwany" />;
   return project.status === 'running' && project.lock !== 'held'
     ? <Badge status="unconfirmed" text="Niepotwierdzony" /> : <Badge status={project.status} />;
@@ -284,7 +290,11 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     </div>
     {modal && <CommandDialog {...modal} close={() => setModal(undefined)} submitted={job => {
       setSubmittedJob(job);
-      setModal(undefined); notify('Przyjęto operację', `${actions[job.action]} · ${job.project}. Wynik pojawi się w ostatnich operacjach.`, 'info');
+      setModal(undefined);
+      if (job.importedFiles != null) {
+        const start = job.action === 'createAndStart' ? 'Zlecono start fabryki.' : 'Analiza rozpocznie się po starcie fabryki.';
+        notify('Zaimportowano kod', `${job.project} · Pliki w projekcie: ${job.importedFiles}. Pominięte pliki: ${job.skippedFiles ?? 0}. ${start}`, 'success');
+      } else notify('Przyjęto operację', `${actions[job.action]} · ${job.project}. Wynik pojawi się w ostatnich operacjach.`, 'info');
       overview.refresh.current(); detail.refresh.current();
     }} />}
     {notification && <NotificationToast key={notification.id} notification={notification} close={() => setNotification(undefined)} />}
@@ -538,10 +548,12 @@ function Projects({ projects, jobs, warnings, progress }: { progress?: ActivityS
       <tbody>{visible.map(project => <tr key={project.name}>
         <td><a className="project-link" href={href(project.name)}><ProjectIcon project={project}/><span className="project-name">{project.displayName ?? project.name}</span><span className="go"><Icon name="arrow" size={15} /></span></a></td>
         <td><Progress value={progress?.[project.name]} /></td>
-        <td><ProcessBadge project={project} warning={warnings.find(item => item.project === project.name)} retrying={jobs.some(job => job.project === project.name && job.action === 'retry' && job.status === 'running')} /></td>
+        <td><ProcessBadge project={project} warning={warnings.find(item => item.project === project.name)} jobs={jobs} /></td>
         <td className="project-counts" title="Unikalne zadania z planu i historii sprintów; błędy z rejestru projektu, w tym rozwiązane; wszystkie zapisane sprinty.">
           <strong>{project.taskCount} / {project.bugCount} / {project.sprintCount}</strong>
-          {project.latestSprint && <small className="muted">Ostatni: #{project.latestSprint.number} {sprintKind(project.latestSprint.kind)}</small>}
+          {project.latestSprint && <small className="muted latest-sprint" title={project.latestSprint.name}>
+            #{project.latestSprint.number} · {project.latestSprint.name || sprintKind(project.latestSprint.kind)}
+          </small>}
         </td>
         <td className="project-usage">{project.usage.records > 0 ? <UsageSummary usage={project.usage} /> : <span className="muted" title="Brak zapisanych danych o zużyciu">—</span>}
           {project.usagePartial && <small className="muted">Niepełny odczyt historii</small>}
@@ -627,12 +639,34 @@ function TestAdminCredentials({ project, environment }: { project: string; envir
   </div>;
 }
 
+const repairPhases: Record<RuntimeRepair['phase'], string> = {
+  pending: 'Zgłoszenie czeka na automatyczną naprawę',
+  stopping: 'Fabryka zatrzymuje Dev przed naprawą',
+  starting: 'Trwa naprawa aplikacji',
+  failed: 'Nie udało się dokończyć naprawy',
+  manual: 'Naprawa wymaga ręcznego wznowienia',
+};
+
+function RuntimeRepairStatus({ repair, disabled, resume }: { repair: RuntimeRepair; disabled: boolean; resume: () => void }) {
+  const attention = repair.phase === 'manual' || repair.phase === 'failed';
+  return <div className={`runtime-repair${attention ? ' needs-attention' : ''}`}>
+    <div role="status">
+      <strong><Icon name={attention ? 'alert' : 'runtime'} size={18} />{repairPhases[repair.phase]}</strong>
+      <p><b>{repair.bugIds.join(', ')}</b> · Na czas naprawy fabryka zatrzymuje Dev. Agenci poprawiają kod i uruchamiają testy przed ponownym wdrożeniem.</p>
+    </div>
+    {repair.canResume && <button className="button primary" type="button" disabled={disabled} onClick={resume}>
+      <Icon name="refresh" size={16} />Wznów naprawę
+    </button>}
+  </div>;
+}
+
 function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNameSaved }: {
   warnings: ProjectWarning[];
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action) => void;
   onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void;
 }) {
   const { project, sprints, board, blockers = [], bugs = [], submissions = [] } = data;
+  const [selectedCard, setSelectedCard] = useState<BoardCard>();
   const activeSprint = sprints.find(sprint => sprint.id === project.activeSprintId);
   const planning = warnings.some(item => item.planning || item.wait?.taskId === 'sprint-planning');
   const displayedSprint = activeSprint ?? project.latestSprint;
@@ -645,13 +679,14 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
   const [renameOpen, setRenameOpen] = useState(false);
   return <>
     <div className="page-head"><div className="project-heading"><p className="eyebrow">PROJEKT / V2</p><h1>{project.displayName ?? project.name}</h1><p className="subtitle">Aktualizacja stanu: {date(project.updatedAt)}</p></div>
-      <div className="project-head-actions"><ProcessBadge project={project} warning={warnings[0]} retrying={jobs.some(job => job.action === 'retry' && job.status === 'running')} />
+      <div className="project-head-actions"><ProcessBadge project={project} warning={warnings[0]} jobs={jobs} />
         <ProjectCodeDownload project={project.name} />
         {isAdmin && <button type="button" className="button" disabled={!enabled} onClick={() => setRenameOpen(true)}>Zmień nazwę</button>}
         <button type="button" className="button primary" disabled={!enabled} onClick={() => setFeedbackMode('general')}><Icon name="plus" size={17} />Dodaj zgłoszenie</button></div>
     </div>
     <AgentWarnings items={warnings} />
     <section className="panel inset" aria-labelledby="project-controls"><h2 id="project-controls">Sterowanie</h2>
+      {data.runtimeRepair && <RuntimeRepairStatus repair={data.runtimeRepair} disabled={!enabled || busy} resume={() => open('runtime-repair')} />}
       <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : 'Sterowanie sprintem i obsługa prób.'}</p>
       {enabled ? <div className="buttons">{(['start', 'retry'] as const).map(action => <button className={`button ${action === 'start' ? 'primary' : ''}`} key={action}
         disabled={busy || project.lock !== 'free' || project.status === 'running'}
@@ -679,7 +714,8 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
       <section className="panel inset"><h2>Stan projektu</h2><dl>
         <div><dt>Sprinty</dt><dd>{project.sprintCount}</dd></div>
         <div className="sprint-state-row"><dt>{activeSprint ? 'Aktywny sprint (zapis)' : 'Ostatni sprint'}</dt><dd>
-          {displayedSprint ? <><span>{displayedSprint.id}</span><Badge status={displayedSprint.status} text={displayedSprint.status === 'completed' ? 'Gotowy' : undefined} /></> : '—'}
+          {displayedSprint ? <>{displayedSprint.name && <strong>{displayedSprint.name}</strong>}
+            <span className="mono muted">{displayedSprint.id}</span><Badge status={displayedSprint.status} text={displayedSprint.status === 'completed' ? 'Gotowy' : undefined} /></> : '—'}
         </dd></div>
         <div><dt>Wersja źródeł</dt><dd>{project.version ?? '—'}</dd></div>
         <div><dt>Otwarte zadania</dt><dd>{board.tasks.open}/{board.tasks.total}</dd></div>
@@ -707,8 +743,13 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
       </section>
     </div>
     <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
+    {data.importAnalysis && <details className="panel inset goal">
+      <summary className="section-toggle">Analiza zaimportowanego kodu</summary>
+      <p className="prose">{data.importAnalysis}</p>
+    </details>}
     <RequirementsPanel areas={data.requirements} cards={board.cards} />
-    <Kanban project={project.name} cards={board.cards} submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
+    <Kanban project={project.name} cards={board.cards} selected={selectedCard} setSelected={setSelectedCard}
+      submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
     <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
       canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
       canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
@@ -724,6 +765,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
         : <p className="muted">Brak planu stage. Wdrożeniowiec przygotuje go podczas kolejnego przygotowania wdrożenia.</p>}
     </details>
     <UsagePanel report={data.usage} />
+    <DecisionPanel records={data.decisions ?? []} cards={board.cards} openTask={setSelectedCard} />
     <details className="panel sprint-history"><summary className="section-head section-toggle"><h2>Historia sprintów <span className="count">{sprints.length}</span></h2></summary>
       {sprints.length ? sprints.map(sprint => <SprintRow key={sprint.id} sprint={sprint} project={project.name} bugs={bugs} />) : <p className="empty">Brak zapisanych sprintów dla tego projektu.</p>}
     </details>
@@ -914,7 +956,9 @@ function FeedbackDialog({ project, bugOnly, close, saved }: { project: string; b
 const failureLabels: Record<string, string> = { developerBlocked: 'Developer zgłosił blokadę', scopeBlocked: 'Odmowa rozszerzenia zakresu', quality: 'Bramka jakości', infrastructure: 'Błąd wykonania lub środowiska', interrupted: 'Praca przerwana' };
 
 function SprintRow({ sprint, project, bugs }: { sprint: Sprint; project: string; bugs: Bug[] }) {
-  return <details className="sprint"><summary><span className="sprint-num">#{String(sprint.number).padStart(2, '0')}</span><span className="sprint-name"><strong>{sprintKind(sprint.kind)}</strong><small>{sprint.id} · {date(sprint.startedAt)}</small></span>
+  return <details className="sprint"><summary><span className="sprint-num">#{String(sprint.number).padStart(2, '0')}</span><span className="sprint-name">
+    <strong>{sprint.name || sprintKind(sprint.kind)}</strong>
+    <small>{sprint.id} · {sprint.name && sprintKind(sprint.kind) + ' · '}{date(sprint.startedAt)}</small></span>
     <Badge status={sprint.status} /><Icon name="chevron" size={16} /></summary>
     <div className="sprint-content">
       <p className="muted">Zakończenie: {date(sprint.finishedAt)} · Wersja: {sprint.version ?? 'brak zapisu'}</p>
@@ -992,7 +1036,10 @@ function Jobs({ jobs }: { jobs: Job[] }) {
   if (jobs.length === 0) return null;
   return <section className="panel" aria-labelledby="job-list"><div className="section-head"><div><h2 id="job-list">Ostatnie operacje panelu</h2><p>Wyniki poleceń CLI od uruchomienia panelu.</p></div></div>
     <ul className="job-list">{jobs.map(job => <li key={job.id}><span><strong>{actions[job.action]}</strong> · {job.step !== 'create' || job.status === 'succeeded' ? <a href={href(job.project)}>{job.project}</a> : job.project}
-      <small>{date(job.startedAt)}{job.action === 'createAndStart' ? ` · ${job.step === 'create' ? 'tworzenie projektu' : 'start sprintu'}` : ''}{job.exitCode === null ? '' : ` · kod wyjścia: ${job.exitCode}`}</small></span>
+      <small>{date(job.startedAt)}
+        {job.action === 'createAndStart' && (job.step === 'create' ? ' · tworzenie projektu' : ' · start sprintu')}
+        {job.action === 'runtime-repair' && (job.step === 'stop' ? ' · zatrzymanie Dev' : ' · sprint naprawczy')}
+        {job.exitCode === null ? '' : ` · kod wyjścia: ${job.exitCode}`}</small></span>
       <Badge status={job.status} />{job.status === 'failed' && <small className="muted">Szczegóły: logi usługi panelu.</small>}</li>)}</ul>
   </section>;
 }
@@ -1040,35 +1087,49 @@ function ScopeDialog({ project, task, close, approved }: { project: string; task
   </dialog>;
 }
 
-function CommandDialog({ action, name, close, submitted }: { action: Action; name?: string; close: () => void; submitted: (job: Job) => void }) {
+function CommandDialog({ action, name, close, submitted }: { action: Action; name?: string; close: () => void; submitted: (job: ImportJob) => void }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const consent = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [code, setCode] = useState<CodeSelection>({});
+  const [progress, setProgress] = useState(0);
   const [startAfterCreate, setStartAfterCreate] = useState(false);
   const needsConsent = action !== 'stop' && action !== 'stage-stop' && (action !== 'create' || startAfterCreate);
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || code.error) return;
     const values = new FormData(event.currentTarget);
-    setBusy(true); setError('');
-    try { submitted(await command(action, name ?? String(values.get('name')).trim(), String(values.get('goal') ?? ''), values.has('consent'), startAfterCreate)); }
+    const project = name ?? String(values.get('name')).trim();
+    const goal = String(values.get('goal') ?? '');
+    setBusy(true); setError(''); setProgress(0);
+    try {
+      submitted(action === 'create' && code.file
+        ? await importProjectCode(project, goal, values.has('consent'), startAfterCreate, code.file, setProgress)
+        : await command(action, project, goal, values.has('consent'), startAfterCreate));
+    }
     catch (err) { setError(errorText(err)); setBusy(false); }
   }
-  return <dialog ref={ref} aria-labelledby="dialog-title" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+  return <dialog ref={ref} className={action === 'create' ? 'create-project' : undefined} aria-labelledby="dialog-title" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <form onSubmit={send}><header className="dialog-head"><div><p className="eyebrow">OPERACJA FABRYKI</p><h2 id="dialog-title">{actions[action]}</h2></div><button type="button" className="icon-button" aria-label="Zamknij" onClick={close} disabled={busy}><Icon name="close" /></button></header>
       {name && <p>Projekt: <strong>{name}</strong></p>}
+      {action === 'runtime-repair' && <p>Fabryka tymczasowo zatrzyma działającą aplikację Dev i uruchomi sprint naprawczy. Agenci poprawią kod i wykonają testy. Po akceptacji fabryka ponownie wdroży aplikację.</p>}
       {action === 'create' && <>
-        <label className="field">Identyfikator projektu<input name="name" autoFocus required maxLength={64} pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="np. katalog-produktow" /></label>
-        <label className="field">Cel projektu<textarea name="goal" required maxLength={8000} rows={5} placeholder="Co ma zbudować fabryka? Nie wpisuj sekretów." /></label>
+        <label className="field">Identyfikator projektu<input name="name" autoFocus required disabled={busy} maxLength={64} pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="np. katalog-produktow" /></label>
+        <label className="field">Cel projektu<textarea name="goal" required disabled={busy} maxLength={8000} rows={4} placeholder="Co ma zbudować lub zmienić fabryka? Nie wpisuj sekretów." /></label>
+        <ProjectCodeInput selection={code} busy={busy} progress={progress} onChange={value => {
+          setCode(value); setError('');
+          if (consent.current) consent.current.checked = false;
+        }} />
         <label className="consent"><input type="checkbox" checked={startAfterCreate} disabled={busy} onChange={event => setStartAfterCreate(event.target.checked)} /> <span>Uruchom fabrykę od razu po utworzeniu projektu</span></label>
       </>}
-      {needsConsent && <label className="consent"><input type="checkbox" name="consent" required /> <span>{action === 'quality'
+      {needsConsent && <label className="consent"><input type="checkbox" name="consent" ref={consent} required disabled={busy} /> <span>{action === 'quality'
         ? 'Zezwalam na analizę projektu przez MSBuild, skan zależności Snyk i użycie agenta, zgodnie z ustawieniami fabryki. Analiza nie uruchamia aplikacji ani nie ponawia testów.'
         : 'Zezwalam na wykonywanie zaufanego kodu, użycie modeli (koszty) i uruchomienie usług na hoście. Fabryka nie jest sandboxem.'}</span></label>}
       {(action === 'stop' || action === 'stage-stop') && <p className="muted">Polecenie zgłosi zatrzymanie bieżącej sesji aplikacji. Nie przerwie sprintu.</p>}
       {error && <p className="notice" role="alert">{error}</p>}
-      <footer><button type="button" className="button" onClick={close} disabled={busy}>Anuluj</button><button className="button primary" disabled={busy}>{busy ? 'Wysyłam…' : action === 'create' ? (startAfterCreate ? 'Utwórz i uruchom' : 'Utwórz projekt') : 'Potwierdź'}</button></footer>
+      <footer><button type="button" className="button" onClick={close} disabled={busy}>Anuluj</button><button className="button primary" disabled={busy || !!code.error}>{busy ? (code.file ? 'Importuję…' : 'Wysyłam…') : action === 'create' ? (startAfterCreate ? 'Utwórz i uruchom' : 'Utwórz projekt') : 'Potwierdź'}</button></footer>
     </form>
   </dialog>;
 }

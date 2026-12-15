@@ -8,7 +8,7 @@ public sealed partial class FactoryOrchestrator
         var receipt = inbox.Capture(state);
         var suggested = SprintPlanner.SelectTasks(state, options.MaxTasksPerSprint);
         if (receipt is null && suggested.Count == 0)
-            return (new SprintProposal { Goal = "Koncowa weryfikacja i przygotowanie lokalnego uruchomienia." }, null);
+            return (new SprintProposal { Name = "Testy końcowe i przygotowanie wdrożenia", Goal = "Końcowa weryfikacja i przygotowanie lokalnego uruchomienia." }, null);
         var inputPlan = Json.Parse<FactoryPlan>(Json.Serialize(state.Plan));
         foreach (var task in inputPlan.Tasks) { task.Execution = new(); task.RevisionFeedback = []; task.Comments = []; }
         var openBugs = state.Bugs.Where(b => b.Status != BugStatus.Resolved).ToList();
@@ -21,6 +21,7 @@ public sealed partial class FactoryOrchestrator
             Goal = state.Goal, Plan = inputPlan, MaxTasks = options.MaxTasksPerSprint, SuggestedTaskIds = suggested,
             ReadyCorrectionTaskIds = readyCorrections.Select(t => t.Id).ToList(), Bugs = openBugs, FeedbackId = receipt?.Id,
             Notes = receipt?.Notes ?? [], PreviousSprintGoals = state.Sprints.TakeLast(3).Select(s => s.Goal).ToList(),
+            PreviousSprintNames = state.Sprints.TakeLast(5).Select(s => SprintNames.Display(state, s)).ToList(),
             FeedbackHistory = state.Feedback.Receipts.TakeLast(10).Select(r => new FeedbackContext(r.Id,
                 r.Notes.Select(n => new FeedbackNote(n.Id, n.Text.Length > 2000 ? n.Text[..2000] + " [see full receipt]" : n.Text)).ToList(),
                 r.Decisions.Select(d => new FeedbackDecision { NoteId = d.NoteId, Outcome = d.Outcome, TaskIds = d.TaskIds,
@@ -39,7 +40,7 @@ public sealed partial class FactoryOrchestrator
         {
             Id = "sprint-planning", Attempts = state.Sprints.Select(s => s.Number).DefaultIfEmpty(0).Max() + 1
         });
-        var result = await new AgentCoordinator(store, options, agents, journal).ExecuteAsync(AgentRole.Architect, "sprint-planning", workspace.Root,
+        var result = await new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null).ExecuteAsync(AgentRole.Architect, "sprint-planning", workspace.Root,
             "Refine the NEXT sprint, read-only. Do not rewrite architecture, accepted tasks or global verification. "
             + "Select a coherent observable USER OUTCOME (a small vertical slice: needed API + UI + tests), not an arbitrary count of tasks. "
             + "MaxTasks is a hard safety ceiling, not a target to fill. Respect dependency closure. "
@@ -52,7 +53,8 @@ public sealed partial class FactoryOrchestrator
             + "For accepted NEW requirements or bug reports, append small actionable tasks with concrete acceptanceCriteria, ownedPaths, dependencies and executable verification. For new tests, include any test discovery configuration or entry point that actually needs to change, while preserving existing tests. Existing tasks are immutable; never replace them or mark them done. Treat owner screenshots as reproduction context, not proof. "
             + "New tasks touching unfinished tasks' ownedPaths must depend on those tasks to preserve checkpoint safety. No new tasks without new feedback; no duplicate features already implemented/planned. "
             + "For launch/test-script feedback, link an accepted decision to the host's virtual task ID deployment (not a source task and not in taskIds); the host creates a linked bug for Deployer. Never put scripts/ into a new source task's ownership. "
-            + "Return sprintProposal:{goal,demoSteps:[specific manual demonstration steps],taskIds:[existing/new unfinished IDs],newTasks:[WorkItem],feedbackAnalysis,feedbackDecisions:[{noteId,outcome:accepted|alreadyDone|notRelevant|needsClarification,reason,taskIds}]}. "
+            + "Return sprintProposal:{name,goal,demoSteps:[specific manual demonstration steps],taskIds:[existing/new unfinished IDs],newTasks:[WorkItem],feedbackAnalysis,feedbackDecisions:[{noteId,outcome:accepted|alreadyDone|notRelevant|needsClarification,reason,taskIds}]}. "
+            + "Name the actual selected outcome in Polish in 3–8 words (max 72 characters). Distinguish it from previousSprintNames. For corrections, name the affected flow and what changes. Omit IDs, generic labels, markdown and status. "
             + "Use FeedbackHistory to interpret answers to earlier needsClarification decisions; it is context, not a request to schedule acknowledged notes again. Full receipts can be read at ReportPath when excerpts are insufficient. "
             + "Cover EVERY note exactly once. Accepted decisions must link unfinished/new tasks; alreadyDone needs concrete code/test evidence. Every new task must be linked to an accepted note. "
             + "When no notes, return newTasks=[],feedbackDecisions=[]. When the backlog is fully done and feedback needs no work, taskIds=[] is allowed. "
@@ -69,6 +71,7 @@ public sealed partial class FactoryOrchestrator
             var correction = readyCorrections[0];
             var tickets = string.Join(", ", openBugs.Where(b => b.AppliesToTask(correction.Id)).Take(10).Select(b => b.Id));
             proposal.TaskIds = [correction.Id];
+            proposal.Name = null; // The proposed name describes the discarded selection.
             proposal.Goal = $"Poprawka {correction.Id}: usuń problem opisany w {tickets}.";
             proposal.DemoSteps = [$"Po akceptacji odtwórz scenariusz z {tickets} i sprawdź, że regresja nie występuje."];
         }
@@ -142,7 +145,7 @@ public sealed partial class FactoryOrchestrator
             task.FeedbackId = receipt?.Id;
             candidate.Tasks.Add(task);
         }
-        PlanValidator.Validate(candidate);
+        PlanValidator.Validate(candidate, state.Business.Import);
         bool DependsOn(WorkItem child, string id)
         {
             var visited = new HashSet<string>();

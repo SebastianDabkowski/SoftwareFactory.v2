@@ -15,7 +15,13 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         using var capture = request is { Role: AgentRole.Qa, Purpose: "qa" }
             ? PlaywrightCapture.Start(request.WorkingDirectory) : null;
         AgentResult? result = null;
-        try { return result = await RunCoreAsync(request, journal, cancellationToken, repair: false, capture); }
+        try
+        {
+            result = await RunCoreAsync(request, journal, cancellationToken, repair: false, capture);
+            if (!ArchitectureDecision.ValidReport(request, result))
+                throw new InvalidDataException("Architect response lacks a complete architectureDecisions report.");
+            return result;
+        }
         finally
         {
             if (capture is not null)
@@ -34,7 +40,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             || request.Instructions.Contains("READ_ONLY_CONSULTATION", StringComparison.Ordinal);
         var tools = readOnly ? "read,grep,find,ls"
             : request.Role == AgentRole.Ba ? "read,grep,find,ls,bash" : "read,grep,find,ls,bash,edit,write";
-        var useContext7 = !repair && options.Context7Enabled && request.Role is not (AgentRole.LogAnalyst or AgentRole.CodeQuality);
+        var useContext7 = !repair && options.Context7Enabled && request.Role is not (AgentRole.LogAnalyst or AgentRole.CodeQuality)
+            && request.Purpose is not ("import-analysis" or "import-requirements");
         if (useContext7) tools += ",context7_resolve,context7_docs";
         var profile = options.ModelFor(request.Role);
         var args = new List<string>
@@ -72,9 +79,11 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         string? finalError = null;
         var outputLimited = false;
         var outputLimitRetried = false;
+        var decisionRetried = false;
         bool accepted = false, settled = false;
         var usageSequence = 0;
-        var retries429 = 0;
+        const int maxTransientRetries = 3;
+        var transientRetries = 0;
         const int maxUsageRetries = 24;
         var usageRetries = 0;
         var responseRetries = 0;
@@ -155,11 +164,11 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                     outputLimited = stopReason == "length" || message["rawStopReason"]?.ToString() == "incomplete.max_output_tokens";
                     finalError = stopReason is "error" or "aborted"
                         ? message["errorMessage"]?.ToString() ?? "Provider failed or aborted." : null;
-                    if (retries429 > 0 && stopReason is ("toolUse" or "stop"))
+                    if (transientRetries > 0 && stopReason is ("toolUse" or "stop"))
                     {
                         await journal.AppendAsync("agent.rate_limit.recovered", request.TaskId, request.Role.ToString(),
-                            new { previousRetries = retries429 }, request.InvocationId);
-                        retries429 = 0;
+                            new { previousRetries = transientRetries }, request.InvocationId);
+                        transientRetries = 0;
                     }
                     var blocks = message["content"]?.AsArray();
                     finalText = blocks is null ? null : string.Join("\n", blocks
@@ -181,13 +190,35 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                         await RetryAfterAsync(delay, "The previous model response stopped at the usage limit. Continue this task in the same conversation and workspace. Do not repeat completed actions.");
                         continue;
                     }
-                    if (accepted && finalError is not null && !IsUsageLimit(finalError) && IsRateLimit(finalError) && retries429 < 3)
+                    // A provider can alternate explicit overload and 429 responses during the same outage.
+                    var overloaded = finalError is not null && IsProviderOverloaded(finalError);
+                    if (accepted && finalError is not null && !IsUsageLimit(finalError)
+                        && (overloaded || IsRateLimit(finalError)) && transientRetries < maxTransientRetries)
                     {
                         var delay = rateLimitDelay ?? TimeSpan.FromSeconds(30);
-                        retries429++;
+                        transientRetries++;
                         await journal.AppendAsync("agent.rate_limit.retry", request.TaskId, request.Role.ToString(),
-                            new { retry = retries429, maxRetries = 3, delaySeconds = delay.TotalSeconds }, request.InvocationId);
-                        await RetryAfterAsync(delay, "The previous model response failed due to rate limiting (HTTP 429). Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary.");
+                            new { retry = transientRetries, maxRetries = maxTransientRetries, delaySeconds = delay.TotalSeconds,
+                                retryAt = DateTimeOffset.UtcNow + delay, reason = overloaded ? "providerOverloaded" : "rateLimit" }, request.InvocationId);
+                        var cause = overloaded ? "provider overload" : "rate limiting (HTTP 429)";
+                        await RetryAfterAsync(delay, $"The previous model response failed due to {cause}. Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary.");
+                        continue;
+                    }
+                    if (!repair && !decisionRetried && accepted && !outputLimited && finalError is null
+                        && request.Role == AgentRole.Architect && !string.IsNullOrWhiteSpace(finalText)
+                        && NeedsDecisionReport(request, finalText))
+                    {
+                        // Correct the report in the existing conversation without replaying the assignment.
+                        decisionRetried = true;
+                        await journal.AppendAsync("agent.adr.retry", request.TaskId, request.Role.ToString(), new { retry = 1 }, request.InvocationId);
+                        commandId = Guid.NewGuid().ToString("N");
+                        accepted = false;
+                        finalText = null;
+                        await SendAsync(new { id = commandId, type = "prompt", message =
+                            "Return your complete previous JSON with all original fields plus a valid architectureDecisions array. "
+                            + "One Polish entry per decision with title, context, decision, pros and cons (nonempty string arrays), "
+                            + "consequences (string), taskIds (array). Use [] only for routine sprint selection or factual consultation "
+                            + "without decisions. Do not repeat work, change the decision or call tools." });
                         continue;
                     }
                     if (accepted && outputLimited)
@@ -378,9 +409,19 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
     private static bool IsUsageLimit(string error) =>
         error.Contains("The usage limit has been reached", StringComparison.OrdinalIgnoreCase);
 
+    internal static bool IsProviderOverloaded(string error) =>
+        error.Contains("Our servers are currently overloaded. Please try again later", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsRateLimit(string error) =>
         System.Text.RegularExpressions.Regex.IsMatch(error, @"(?<!\d)429(?!\d)")
         || error.Contains("RateLimitReached", StringComparison.OrdinalIgnoreCase);
+
+    private static bool NeedsDecisionReport(AgentRequest request, string text)
+    {
+        try { return !ArchitectureDecision.ValidReport(request, ParseResult(text)); }
+        catch (System.Text.Json.JsonException ex) { return ex.Path?.StartsWith("$.architectureDecisions", StringComparison.Ordinal) == true; }
+        catch (InvalidDataException) { return false; } // Use the ordinary JSON repair path.
+    }
 
     public static AgentResult ParseResult(string text)
     {

@@ -62,12 +62,7 @@ public sealed class StageApplicationHost(FactoryStore store, Action<string>? onA
                 info.Environment[ApplicationDataDirectory.EnvironmentKey] = data;
                 foreach (var (key, value) in FrontendMount.StageEnvironment(service, plan.Services, publicBasePath))
                     info.Environment[key] = value;
-                if (credentials is not null && plan.ProbeBootstrap is { } bootstrap)
-                {
-                    info.Environment[bootstrap.LoginEnvironment] = credentials.Login;
-                    info.Environment[bootstrap.PasswordEnvironment] = credentials.Password;
-                    if (bootstrap.DataDirectoryEnvironment is { } dataName) info.Environment[dataName] = data;
-                }
+                credentials?.ApplyToService(plan, service, info.Environment, data, buildBasePath);
                 if (postgres is not null) foreach (var (key, value) in postgres.Environment) info.Environment[key] = value;
                 var scope = new VerificationProcessScope();
                 var process = new Process { StartInfo = info };

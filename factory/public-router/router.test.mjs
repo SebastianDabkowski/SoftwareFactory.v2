@@ -21,6 +21,38 @@ const requestAs = (url, headers, method = 'GET') => new Promise((resolve, reject
   request.end();
 });
 
+test('isolates mounted CRM cookies from legacy root, other instances and QA, preserving expiry and flags', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-'));
+  const flags = '; Path=/app/Test/dev; Secure; HttpOnly; SameSite=Lax';
+  const app = http.createServer((req, res) => {
+    res.setHeader('Set-Cookie', ['crm_csrf=new==' + flags, 'crm_session=; Max-Age=0' + flags, 'theme=dark; Path=/']);
+    res.end(req.headers.cookie || 'empty');
+  });
+  const url = 'http://127.0.0.1:' + await listen(app);
+  const router = createRouter({ root, isAlive: async () => true, isolatedCrmProjects: ['Test'] });
+  const base = 'http://127.0.0.1:' + await listen(router);
+  const services = [{ name: 'crm', browserEntryPoint: true, healthUrl: url + '/', proxyHealthUrl: url + '/api/session' }];
+  const runtime = { status: 'running', urls: [url + '/'], sessionId: 'b'.repeat(32) };
+  const dir = path.join(root, 'projects', 'Test', '.factory');
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'state.json'), JSON.stringify({ name: 'Test', runtime, deployment: { plan: { services } } }));
+    const snapshot = JSON.stringify({ project: 'Test', runtime, services });
+    for (const env of ['stage', 'production']) await writeFile(path.join(dir, env + '-runtime.json'), snapshot);
+    const call = (path, cookie) => fetch(base + '/app/Test/' + path, { headers: { cookie } });
+    const legacy = 'crm_csrf=old; crm_session=old';
+    const cookies = legacy + '; sf_Test_dev_crm_csrf=abc==; sf_Test_stage_crm_session=stage; sf_Test_qa_crm_csrf=preview; theme=dark';
+    const dev = await call('dev/api/session', cookies);
+    assert.equal(await dev.text(), 'crm_csrf=abc==; theme=dark');
+    assert.deepEqual(dev.headers.getSetCookie(), ['sf_Test_dev_crm_csrf=new==' + flags, 'sf_Test_dev_crm_session=; Max-Age=0' + flags, 'theme=dark; Path=/']);
+    assert.equal(await (await call('dev/api/session', legacy)).text(), 'empty');
+    assert.equal(await (await call('stage/api/session', cookies)).text(), 'crm_session=stage; theme=dark');
+    assert.equal(await (await call('api/session', legacy)).text(), legacy);
+    await writeFile(path.join(dir, 'qa-runtime.json'), snapshot);
+    assert.equal(await (await call('dev/api/session', cookies)).text(), 'crm_csrf=preview; theme=dark');
+  } finally { await close(router); await close(app); await rm(root, { recursive: true, force: true }); }
+});
+
 test('routes active project frontend and API; rejects stopped and untrusted targets', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-'));
   const front = http.createServer((req, res) => res.end('frontend:' + req.url));

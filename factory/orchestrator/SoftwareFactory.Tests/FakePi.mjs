@@ -39,6 +39,18 @@ process.stdin.on('data', chunk => {
       send({type:'agent_settled',aborted:false});
       continue;
     }
+    if (command.message.startsWith('overload-') || rateMode?.startsWith('overload-')) {
+      if (!rateMode) rateMode = command.message;
+      else if (!command.message.startsWith('The previous model response failed due to ')) throw Error('Expected same-session retry');
+      rateAttempts++;
+      const error = rateMode === 'overload-success' && rateAttempts > 1 ? null
+        : rateAttempts === 2 ? '429: {"code":"RateLimitReached"}'
+        : 'Codex error: Our servers are currently overloaded. Please try again later.';
+      send({type:'message_end',message:{role:'assistant',stopReason:error ? 'error' : 'stop',
+        errorMessage:error,content:error ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Resumed after overload',approved:true,messages:[]})}]}});
+      send({type:'agent_settled',aborted:false});
+      continue;
+    }
     if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered' || command.message.startsWith('The previous model response failed due to rate limiting')) {
       if (command.message === 'rate-success' || command.message === 'rate-exhausted' || command.message === 'rate-recovered') rateMode = command.message;
       rateAttempts++;

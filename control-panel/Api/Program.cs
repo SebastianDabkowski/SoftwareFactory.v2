@@ -48,6 +48,7 @@ builder.Services.AddRateLimiter(options =>
         limits.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
     });
     ProjectCodeArchive.ConfigureLimits(options);
+    options.AddConcurrencyLimiter("code-import", limits => { limits.PermitLimit = 2; limits.QueueLimit = 0; });
     options.OnRejected = async (ctx, _) =>
     {
         ctx.HttpContext.Response.Headers.RetryAfter = "60";
@@ -62,7 +63,9 @@ builder.Services.AddSingleton<ScopeApproval>();
 builder.Services.AddSingleton<WorkspaceCleanup>();
 var selfFixDirectory = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATE");
 builder.Services.AddSingleton(sp => new CommandQueue(cli, sp.GetRequiredService<FactoryStore>(),
-    sp.GetRequiredService<ILogger<CommandQueue>>(), selfFixDirectory));
+    sp.GetRequiredService<ILogger<CommandQueue>>(), selfFixDirectory,
+    Environment.GetEnvironmentVariable("FACTORY_AUTO_RUNTIME_REPAIR") == "1"));
+builder.Services.AddHostedService<RuntimeRepairMonitor>();
 builder.Services.AddHostedService(sp => new InterruptedRunMonitor(sp.GetRequiredService<FactoryStore>(), sp.GetRequiredService<CommandQueue>(), cli is not null && Environment.GetEnvironmentVariable("FACTORY_AUTO_RECOVERY") != "0", sp.GetRequiredService<ILogger<InterruptedRunMonitor>>()));
 if (cli is not null && selfFixDirectory is not null)
     builder.Services.AddHostedService(sp => new SelfFixResumeMonitor(
@@ -93,8 +96,8 @@ PanelAuth.Map(api);
 api.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 api.MapGet("/server-metrics", (ServerMetrics metrics) => Results.Ok(metrics.Sample()));
 api.MapGet("/self-fix/history", () => Results.Ok(FactoryView.ReadSelfFixHistory()));
-api.MapGet("/overview", async (FactoryView view, CommandQueue queue, CancellationToken ct) =>
-    Results.Ok(await view.OverviewAsync(cli is not null, queue, ct)));
+api.MapGet("/overview", async (FactoryView view, CancellationToken ct) =>
+    Results.Ok(await view.OverviewAsync(cli is not null, ct)));
 api.MapGet("/settings/snyk", (HttpContext context, FactoryStore store) =>
 {
     if (PanelAuth.Current(context)?.Account.IsAdmin != true) return Error(403, "Wymagane jest konto administratora.");
@@ -158,8 +161,8 @@ api.MapGet("/projects/{name}/stage-admin", (string name, HttpContext context, Fa
     try
     {
         var state = store.Load(name);
-        if (state.Deployment.Plan?.ProbeBootstrap is null) return Error(404, "Projekt nie deklaruje automatycznego konta administratora.");
-        var credentials = new StageAdminCredentialStore(store).Read(name);
+        if (state.Deployment.Plan?.ProbeBootstrap is not { } bootstrap) return Error(404, "Projekt nie deklaruje automatycznego konta administratora.");
+        var credentials = new StageAdminCredentialStore(store).Read(name)?.ForBootstrap(bootstrap);
         return credentials is null ? Error(404, "Dane zostaną wygenerowane przy uruchomieniu aplikacji.") : Results.Ok(credentials);
     }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Security.Cryptography.CryptographicException)
@@ -283,6 +286,11 @@ api.MapPost("/projects/{name}/tasks/{taskId}/scope-review", async (string name, 
     return await ScopeResult(() => scope.ApproveAsync(name, taskId, requestId, ct));
 });
 
+api.MapPost("/projects/import", async (HttpRequest request, FactoryStore store, CommandQueue queue, CancellationToken ct) =>
+{
+    if (RequireControls() is { } rejected) return rejected;
+    return await ImportEndpoint.HandleAsync(request, store, queue, ct);
+}).RequireRateLimiting("code-import");
 api.MapPost("/projects", async (HttpRequest request, FactoryStore store, CommandQueue queue, CancellationToken ct) =>
 {
     if (RequireControls() is { } rejected) return rejected;
@@ -305,9 +313,19 @@ api.MapPost("/projects/{name}/actions", async (string name, HttpRequest request,
     ActionRequest? body;
     try { body = await request.ReadFromJsonAsync<ActionRequest>(ct); }
     catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
-    if (body?.Action is not ("start" or "retry" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality")) return Error(400, "Nieznana operacja.");
+    if (body?.Action is not ("start" or "retry" or "runtime-repair" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality")) return Error(400, "Nieznana operacja.");
     if (body.Action is not ("stop" or "stage-stop") && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu i użycie modeli.");
     if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) return Error(404, "Nie znaleziono projektu.");
+    if (body.Action == "runtime-repair")
+    {
+        try
+        {
+            var job = queue.Submit(name, body.Action);
+            return job is null ? Error(409, "Brak zgłoszenia do wznowienia, sesja Dev jest zajęta lub kolejka jest pełna.") : Accepted(job);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { return Error(409, "Nie udało się potwierdzić sesji Dev i stanu zgłoszenia."); }
+    }
     return Accepted(queue.Submit(name, body.Action));
 });
 // A typo in an API route must not return an HTML success page.

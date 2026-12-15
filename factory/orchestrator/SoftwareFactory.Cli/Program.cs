@@ -353,7 +353,7 @@ internal static class FactoryCli
                     {
                         if (sprintState.Sprints.Count == 0) Console.WriteLine("No sprints yet. Use start <project> for the automatic sprint workflow.");
                         foreach (var sprint in sprintState.Sprints)
-                            Console.WriteLine($"{sprint.Id} {sprint.Kind,-10} {sprint.Status,-12} tasks=[{string.Join(",", sprint.TaskIds)}] bugs=[{string.Join(",", sprint.BugIds)}] version={sprint.Report?.Version.Version ?? "unknown"} | docs/summary-sprint{sprint.Number}.md | {sprint.Goal} | {sprint.Summary}");
+                            Console.WriteLine($"{sprint.Id} {sprint.Kind,-10} {sprint.Status,-12} tasks=[{string.Join(",", sprint.TaskIds)}] bugs=[{string.Join(",", sprint.BugIds)}] version={sprint.Report?.Version.Version ?? "unknown"} | docs/summary-sprint{sprint.Number}.md | {SprintNames.Display(sprintState, sprint)} | {sprint.Goal} | {sprint.Summary}");
                     }
                     break;
                 case "bugs":

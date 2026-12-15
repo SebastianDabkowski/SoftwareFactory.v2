@@ -73,12 +73,7 @@ public sealed class LocalApplicationHost(FactoryStore store, Action<string>? onA
                     var backend = plan.Services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
                     if (backend is not null) info.Environment["CRM_API_PROXY_TARGET"] = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
                 }
-                if (stageAdmin is not null && plan.ProbeBootstrap is { } bootstrap)
-                {
-                    info.Environment[bootstrap.LoginEnvironment] = stageAdmin.Login;
-                    info.Environment[bootstrap.PasswordEnvironment] = stageAdmin.Password;
-                    if (bootstrap.DataDirectoryEnvironment is { } dataName) info.Environment[dataName] = dataDirectory;
-                }
+                stageAdmin?.ApplyToService(plan, service, info.Environment, dataDirectory, buildBasePath ?? publicBasePath);
                 if (postgres is not null) foreach (var (key, value) in postgres.Environment) info.Environment[key] = value;
                 var scope = new VerificationProcessScope();
                 var process = new Process { StartInfo = info };

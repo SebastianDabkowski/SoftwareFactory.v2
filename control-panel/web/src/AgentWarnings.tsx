@@ -4,7 +4,7 @@ import './agent-warnings.css';
 
 type AgentWait = {
   id: string; role: string; taskId: string | null; sprintId: string | null;
-  reason: 'usageLimit' | 'rateLimit'; at: string; retryAt: string; retry: number; maxRetries: number;
+  reason: 'usageLimit' | 'rateLimit' | 'providerOverloaded'; at: string; retryAt: string; retry: number; maxRetries: number;
 };
 type ProjectActivity = {
   project: string; lastAt: string | null; waits: AgentWait[]; active: (Invocation & { role: string })[];
@@ -54,10 +54,13 @@ export function projectWarnings(data: Overview, activity?: ActivitySnapshot): Pr
     for (const wait of info.waits) {
       const seconds = Math.ceil((Date.parse(wait.retryAt) - now) / 1000);
       const overdue = seconds <= 0;
-      const title = wait.reason === 'usageLimit' ? 'Osiągnięto limit użycia modelu' : 'Limit częstotliwości żądań (HTTP 429)';
+      const title = wait.reason === 'usageLimit' ? 'Osiągnięto limit użycia modelu'
+        : wait.reason === 'providerOverloaded' ? 'Dostawca modelu jest chwilowo przeciążony'
+        : 'Limit częstotliwości żądań (HTTP 429)';
       const context = [roles[wait.role] ?? wait.role, wait.taskId && (stages[wait.taskId] ?? wait.taskId), wait.sprintId].filter(Boolean).join(' · ');
       warnings.push({ project: project.name, label, role: wait.role, wait, overdue, title,
-        badge: overdue ? 'Czeka na potwierdzenie' : info.active.length ? 'Część agentów czeka' : 'Czeka na limit',
+        badge: overdue ? 'Czeka na potwierdzenie' : info.active.length ? 'Część agentów czeka'
+          : wait.reason === 'providerOverloaded' ? 'Czeka na dostawcę' : 'Czeka na limit',
         detail: context + ' · od ' + asTime(wait.at),
         remaining: seconds >= 60 ? 'za ' + Math.floor(seconds / 60) + ' min ' + (seconds % 60) + ' s' : 'za ' + seconds + ' s' });
     }

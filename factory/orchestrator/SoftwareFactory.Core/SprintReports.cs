@@ -7,7 +7,9 @@ public static class SprintReports
 {
     public static string SourceFingerprint(string root)
     {
-        var hashes = WorkspaceManager.Hashes(root).Where(pair => pair.Key.StartsWith("src/", StringComparison.Ordinal)
+        var imported = File.Exists(FactoryStore.SafePath(root, ".factory/import.json"));
+        var hashes = WorkspaceManager.Hashes(root).Where(pair => imported && !pair.Key.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) && PlanValidator.IsImportSource(pair.Key)
+            || pair.Key.StartsWith("src/", StringComparison.Ordinal)
             || pair.Key.StartsWith("tests/", StringComparison.Ordinal) || pair.Key.StartsWith("scripts/", StringComparison.Ordinal))
             .OrderBy(pair => pair.Key, StringComparer.Ordinal).ToList();
         return hashes.Count == 0 ? "" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -54,7 +56,7 @@ public static class SprintReports
     public static void Write(FactoryStore store, ProjectState state, SprintRecord sprint)
     {
         if (sprint.FinishedAt is null) return;
-        var b = new StringBuilder($"# Podsumowanie sprintu {sprint.Number} — {sprint.Id}\n\n");
+        var b = new StringBuilder($"# Podsumowanie sprintu {sprint.Number} — {sprint.Id} — {SprintNames.Display(state, sprint)}\n\n");
         b.AppendLine($"- Status: **{sprint.Status}** ({sprint.Kind})\n- Poczatek: {sprint.StartedAt:O}\n- Koniec: {sprint.FinishedAt:O}");
         b.AppendLine($"\n## Cel i efekt sprintu\n\n{(sprint.Goal.Length == 0 ? sprint.Summary : sprint.Goal)}\n\nWynik hosta: {sprint.Summary}");
         var report = sprint.Report;

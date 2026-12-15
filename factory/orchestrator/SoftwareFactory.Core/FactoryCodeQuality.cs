@@ -24,7 +24,7 @@ public sealed partial class FactoryOrchestrator
         var report = await new CodeQualityEngine(options, commands, new SnykCredentialStore(store)).AnalyzeAsync(root, evidence, scanDependencies, ct);
         if (requestSummary && options.CodeQuality.AgentEnabled)
         {
-            var team = new AgentCoordinator(store, options, agents, journal);
+            var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(options.CodeQuality.AgentTimeoutSeconds));
             try
@@ -37,6 +37,7 @@ public sealed partial class FactoryOrchestrator
                     Methods = report.Methods.OrderByDescending(m => m.Complexity).Take(10),
                     Verification = report.Verification.Take(20).Select(v => new { v.Scope, v.Command, v.ExitCode, v.At, v.Cases }),
                     Snyk = new { report.Snyk.Status, report.Snyk.FindingCount, Findings = report.Snyk.Findings?.Take(10) },
+                    SnykCode = new { report.SnykCode.Status, report.SnykCode.FindingCount, Findings = report.SnykCode.Findings?.Take(10) },
                     Tasks = state.Plan?.Tasks.Where(t => t.Status == WorkStatus.Done).TakeLast(20)
                         .Select(t => new { t.Id, Files = t.Execution.ChangedFiles.Take(8) })
                 };

@@ -7,8 +7,26 @@ const sessionPattern = /^[a-f0-9]{32}$/;
 const fixturePath = /^\/app\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/dev\/_factory-qa\/leads\.csv$/;
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 
-export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtureOrigin }) {
+// A browser can send both a legacy Path=/ cookie and a newer, mounted cookie.
+// The Cookie header omits their paths. Never guess which of two values is valid.
+const crmCookie = /^(crm_session|crm_csrf)=/i;
+const mountedCrmCookie = /^sf_[a-z0-9_-]+_(dev|qa|stage)_(crm_session|crm_csrf)=/i;
+
+function restoreCrmCookies(headers, scope) {
+  if (!scope || !headers.cookie) return;
+  const cookies = [];
+  for (const pair of headers.cookie.split(';').map(value => value.trim())) {
+    if (crmCookie.test(pair)) continue;
+    if (!mountedCrmCookie.test(pair)) cookies.push(pair);
+    else if (pair.startsWith(scope) && crmCookie.test(pair.slice(scope.length))) cookies.push(pair.slice(scope.length));
+  }
+  if (cookies.length) headers.cookie = cookies.join('; ');
+  else delete headers.cookie;
+}
+
+export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtureOrigin, isolatedCrmProjects = [] }) {
   root = path.resolve(root);
+  const isolated = new Set(isolatedCrmProjects);
   const fixtureHost = URL.canParse(fixtureOrigin) ? new URL(fixtureOrigin).host.toLowerCase() : null;
   async function route(name, environment = 'production') {
     if (!idPattern.test(name)) return null;
@@ -57,6 +75,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
     const combinedApi = apiProbe?.origin === frontend.origin && (isApiPath(apiProbe.pathname) || prefixedApi);
     const backend = separateApi?.url ?? (combinedApi ? frontend : null);
     return { frontend, backend, preserveApiBasePath: !separateApi && combinedApi && prefixedApi,
+      cookieScope: isolated.has(name) && environment !== 'production' ? `sf_${name}_${targetEnvironment}_` : null,
       qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
       fixture: targetEnvironment === 'qa' ? snapshot?.fixture : null,
       fixtureAllowedOrigin: targetEnvironment === 'qa' ? snapshot?.fixtureAllowedOrigin : null,
@@ -110,11 +129,16 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       const upstream = api ? target.backend : target.frontend;
       if (!upstream) { res.writeHead(404).end('Service unavailable'); return; }
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
+      restoreCrmCookies(headers, target.cookieScope);
       headers.host = upstream.host;
       headers['x-forwarded-prefix'] = prefix;
       const proxy = http.request({ hostname: upstream.hostname.replace(/^\[|\]$/g, ''), port: upstream.port || 80,
         method: req.method, path: ((api ? target.preserveApiBasePath : target.preserveBasePath) ? prefix + rest : rest) + requestUrl.search, headers }, response => {
         const out = Object.fromEntries(Object.entries(response.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
+        if (target.cookieScope && out['set-cookie']) {
+          // Keep the backend's Path, expiration (including logout), and security flags intact.
+          out['set-cookie'] = out['set-cookie'].map(value => crmCookie.test(value) ? target.cookieScope + value : value);
+        }
         delete out['x-factory-qa-session'];
         if (target.qaSession && sessionPattern.test(target.qaSession)) out['x-factory-qa-session'] = target.qaSession;
         if (typeof out.location === 'string' && out.location.startsWith('/') && !out.location.startsWith('//')) out.location = out.location === prefix || out.location.startsWith(`${prefix}/`) ? out.location : `${prefix}${out.location}`;
@@ -139,6 +163,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       if (!target) { reject(503, 'Service Unavailable'); return; }
       const prefix = `/app/${name}/dev`;
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([key]) => !hopByHop.has(key.toLowerCase())));
+      restoreCrmCookies(headers, target.cookieScope);
       headers.host = target.frontend.host;
       headers.connection = 'Upgrade'; headers.upgrade = 'websocket'; headers['x-forwarded-prefix'] = prefix;
       const proxy = http.request({ hostname: target.frontend.hostname.replace(/^\[|\]$/g, ''), port: target.frontend.port || 80,
@@ -194,6 +219,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url
   const root = process.env.FACTORY_ROOT;
   const port = Number(process.env.FACTORY_PUBLIC_ROUTER_PORT || 5098);
   if (!root || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid public router configuration');
-  createRouter({ root, legacyMap: process.env.FACTORY_PUBLIC_LEGACY_MAP, fixtureOrigin: process.env.FACTORY_QA_FIXTURE_ORIGIN })
+  createRouter({ root, legacyMap: process.env.FACTORY_PUBLIC_LEGACY_MAP, fixtureOrigin: process.env.FACTORY_QA_FIXTURE_ORIGIN,
+    isolatedCrmProjects: (process.env.FACTORY_ISOLATE_CRM_COOKIES || '').split(',').map(name => name.trim()) })
     .listen(port, '127.0.0.1', () => console.log(`Public router listening on 127.0.0.1:${port}`));
 }

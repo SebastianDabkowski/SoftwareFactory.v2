@@ -1,7 +1,7 @@
 using System.Text.Json;
 using SoftwareFactory.Core;
 
-internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, ProjectUsage usageReader)
+internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, ProjectUsage usageReader, CommandQueue queue)
 {
     private const int CommunicationLimit = 40;
 
@@ -19,8 +19,11 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         new(AgentRole.SelfFix, "Self Fix", "Diagnoza i naprawa błędów fabryki")
     ];
 
-    public async Task<object> OverviewAsync(bool controlsEnabled, CommandQueue queue, CancellationToken ct)
+    public async Task<object> OverviewAsync(bool controlsEnabled, CancellationToken ct)
     {
+        // A terminal job must never be paired with a snapshot taken before its last
+        // state write (e.g. stop succeeded, yet Dev still appears to be running).
+        var jobs = queue.Recent();
         var projects = new List<ProjectSummary>();
         var progress = new Dictionary<string, ProjectProgress>(StringComparer.Ordinal);
         var activity = new List<ProjectActivity>();
@@ -41,7 +44,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                 var (usage, partialUsage, models) = await usageReader.ReadTotalsAsync(name, ct);
                 foreach (var (role, model) in models)
                     if (!observed.TryGetValue(role, out var previous) || model.At > previous.At) observed[role] = model;
-                var project = Summarize(state, usage, partialUsage);
+                var project = Summarize(state, usage, partialUsage, ArchivedSprintNames(name));
                 progress[name] = ProjectBoard.Progress(store, state);
                 projects.Add(project);
                 await ReadCommunicationsAsync(name, messages, ct);
@@ -57,7 +60,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         }
         return new
         {
-            sampledAt = now, controlsEnabled, projects, unavailable, jobs = queue.Recent(),
+            sampledAt = now, controlsEnabled, projects, unavailable, jobs,
             agentActivity = new ActivitySnapshot(now, activity, unavailable, progress),
             factoryUsage = projects.Aggregate(new UsageTotals(), (total, project) => total.Add(project.Usage)),
             factoryUsagePartial = unavailable.Count > 0 || projects.Any(project => project.UsagePartial),
@@ -116,6 +119,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     public async Task<object> ProjectAsync(string name, CancellationToken ct)
     {
         var state = store.Load(name);
+        var archive = ArchivedSprintNames(name);
         var blockers = FactoryDiagnostics.Blockers(state).ToArray();
         var bugIds = state.Sprints.SelectMany(s => s.BugIds).Concat(blockers.SelectMany(b => b.BugIds)).ToHashSet(StringComparer.Ordinal);
         string? feedbackError = null;
@@ -138,19 +142,23 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or System.Text.Json.JsonException) { }
         return new
         {
-            project = Summarize(state, usage.Total, usage.Partial), goal = state.Goal, error = FactoryDiagnostics.Clip(state.Error), blockers, feedbackError, state.CodeQuality,
+            project = Summarize(state, usage.Total, usage.Partial, archive), goal = state.Goal, error = FactoryDiagnostics.Clip(state.Error), blockers, feedbackError, state.CodeQuality,
+            importAnalysis = ImportEndpoint.ReadAnalysis(store, name),
+            runtimeRepair = RuntimeRepair.Describe(store, state, queue),
             requirements = ProjectRequirements.Build(state),
             qualityOverview = ProjectQualityOverview.Read(store.ProjectPath(name), state.CodeQuality),
             publicAppOrigin, stagePlanError = FactoryDiagnostics.Clip(state.StagePlanError),
             stageRuntime = stage is null ? null : new { stage.Runtime.Status, alive = stageAlive, stage.Runtime.Version, stage.Runtime.Error },
             stagePlan = state.Deployment.Plan?.StageServices?.Select(s => new { s.Name, executable = s.Command.FileName, s.Command.WorkingDirectory, s.HealthUrl, s.ProxyHealthUrl }),
             testReport = await ProjectTestReport.BuildAsync(store, state, ct),
-            usage = new { usage.Total, usage.Other, usage.Partial },
+            usage = new { usage.Total, usage.Other, usage.Partial, usage.Timing },
+            decisions = usage.Decisions,
             board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions,
             bugs = state.Bugs.Where(b => bugIds.Contains(b.Id)).Select(b => new { b.Id, b.Title, description = FactoryDiagnostics.Clip(b.Description) }),
             sprints = state.Sprints.OrderByDescending(s => s.Number).Select(sprint => new
             {
-                sprint.Id, sprint.Number, sprint.Kind, sprint.Status, sprint.Goal, sprint.Summary,
+                sprint.Id, sprint.Number, name = SprintNames.Display(state, sprint, archive.GetValueOrDefault(sprint.Id)),
+                sprint.Kind, sprint.Status, sprint.Goal, sprint.Summary,
                 sprint.StartedAt, sprint.FinishedAt, sprint.BugIds, sprint.RemainingBugIds, sprint.DemoSteps,
                 version = sprint.Report?.Version.Version,
                 deploymentError = FactoryDiagnostics.Clip(sprint.Report?.DeploymentError),
@@ -170,7 +178,24 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         store.Load(name).Sprints.Any(sprint => sprint.Id == sprintId)
             ? await FactoryDiagnostics.ReadAttemptsAsync(store, name, sprintId, ct) : null;
 
-    private ProjectSummary Summarize(ProjectState state, UsageTotals usage, bool usagePartial)
+    // Display labels for sprints created before the Architect started supplying names.
+    // Keep them separate from engine-owned state, which may be changing during a run.
+    private Dictionary<string, string> ArchivedSprintNames(string project)
+    {
+        try
+        {
+            var file = new FileInfo(FactoryStore.SafePath(store.ProjectPath(project), ".factory/sprint-names.json"));
+            if (file.Exists && file.Length <= 256 * 1024)
+                return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(file.FullName)) ?? [];
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            log.LogWarning("Cannot read archived sprint names for {Project}", project);
+        }
+        return [];
+    }
+
+    private ProjectSummary Summarize(ProjectState state, UsageTotals usage, bool usagePartial, Dictionary<string, string> archive)
     {
         var latest = state.Sprints.MaxBy(s => s.Number);
         var taskCount = (state.Plan?.Tasks ?? []).Select(task => task.Id)
@@ -178,7 +203,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         var runtime = state.Runtime;
         var alive = SupervisorProbe.Alive(store, state.Name, runtime);
         return new(state.Name, ProjectDisplayName.Read(store, state.Name), state.Status, state.UpdatedAt, state.Sprints.Count, state.ActiveSprintId,
-            latest is null ? null : new(latest.Id, latest.Number, latest.Status, latest.Kind),
+            latest is null ? null : new(latest.Id, latest.Number, latest.Status, latest.Kind,
+                SprintNames.Display(state, latest, archive.GetValueOrDefault(latest.Id))),
             state.ApplicationVersion.Version, state.Bugs.Count(b => b.Status != BugStatus.Resolved), taskCount,
             state.Bugs.Count(b => b.MergedIntoBugId is null), usage, usagePartial,
             state.Status == ProjectStatus.Completed && state.Deployment is { Status: WorkStatus.Done, Plan: not null },
@@ -249,7 +275,7 @@ internal sealed record Role(AgentRole Key, string Name, string Description)
 }
 internal sealed record AgentModelObservation(string Provider, string Model, string? Reasoning, DateTimeOffset At);
 internal sealed record Invocation(string Id, string Role, string Project, string? TaskId, string? SprintId, DateTimeOffset? StartedAt, DateTimeOffset LastAt);
-internal sealed record SprintSummary(string Id, int Number, SprintStatus Status, SprintKind Kind);
+internal sealed record SprintSummary(string Id, int Number, SprintStatus Status, SprintKind Kind, string Name);
 internal sealed record RuntimeLink(string Kind, string? Name, string Url);
 internal sealed record RuntimeSummary(RuntimeStatus Status, bool SupervisorAlive, string? Version, List<string> Urls, IReadOnlyList<RuntimeLink> Links, string? Error);
 internal sealed record ProjectSummary(string Name, string DisplayName, ProjectStatus Status, DateTimeOffset UpdatedAt, int SprintCount, string? ActiveSprintId,

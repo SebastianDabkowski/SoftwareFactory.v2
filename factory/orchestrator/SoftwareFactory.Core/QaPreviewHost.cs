@@ -86,7 +86,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
     private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress,
         Uri? demoCsvUrl, bool emailRequired)
     {
-        var services = AllocatePreviewPorts(plan.Services);
+        var services = AllocatePreviewPorts(plan.Services).ToList();
         foreach (var service in services)
         {
             var uri = DeploymentValidator.HealthUri(service.HealthUrl);
@@ -96,6 +96,20 @@ public sealed class QaPreviewHost : IAsyncDisposable
         }
         foreach (var service in services.Where(FrontendMount.IsFrontend))
             await PrepareViteAsync(workspace, service.Command, commands, ct);
+        // A combined API/SPA server serves generated files. Restored backend-only
+        // candidates omit both dist and node_modules. Build only the configured mount
+        // inside the candidate, before exposing preview data or bootstrap credentials.
+        if (FrontendMount.PublicBuildDirectory(store, project) is { } buildDirectory)
+        {
+            await EnsureViteAsync(workspace, buildDirectory, commands, ct);
+            var build = new CommandSpec("npm", ["run", "build"], buildDirectory, FrontendMount.PublicBuildTimeoutSeconds, RequireCleanExit: true);
+            var result = await commands.RunAsync(build, workspace, ct, FrontendMount.BaseEnvironment(BasePath));
+            if (result.ExitCode != 0)
+            {
+                var output = Redact(result.Output);
+                throw new IOException($"QA preview frontend build failed in {buildDirectory} (exit {result.ExitCode}). {output[^Math.Min(output.Length, 2000)..]}");
+            }
+        }
         postgres = await DockerPostgresLease.StartAsync(plan.Postgres, workspace, commands, ct);
         var environment = new Dictionary<string, string>(ApplicationDataDirectory.ForProbe(data.Path, postgres));
         var bootstrap = QaPreviewBootstrap.Resolve(workspace, plan.ProbeBootstrap, emailRequired);
@@ -119,6 +133,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
             {
                 info.Environment[bootstrap.LoginEnvironment] = BootstrapLogin;
                 info.Environment[bootstrap.PasswordEnvironment] = TestPassword;
+                if (publicAddress?.AbsolutePath == BasePath && (backend is not null || services.Count == 1))
+                    StageAdminCredentials.ApplyCrmPathBase(bootstrap, info.Environment, BasePath);
                 if (QaPreviewBootstrap.AdminNameKey(bootstrap) is { } displayName)
                     info.Environment[displayName] = "Factory QA";
             }
@@ -165,8 +181,9 @@ public sealed class QaPreviewHost : IAsyncDisposable
             children.Add(child);
         }
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
-        foreach (var service in services)
+        for (var index = 0; index < services.Count; index++)
         {
+            var service = services[index];
             var uri = DeploymentValidator.HealthUri(service.HealthUrl);
             var frontend = service.Name.Equals("frontend", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("web", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("ui", StringComparison.OrdinalIgnoreCase);
             var address = frontend ? new Uri(uri, BasePath).ToString() : service.HealthUrl;
@@ -182,6 +199,23 @@ public sealed class QaPreviewHost : IAsyncDisposable
                     using var response = await http.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                     if (response.IsSuccessStatusCode) { ready = true; break; }
                     lastProbe = $"HTTP {(int)response.StatusCode}";
+                    // Legacy Deployer prompts suggested an unqualified CSRF route. Only recover
+                    // a missing route on the same backend, never an auth or readiness failure.
+                    if (response.StatusCode == HttpStatusCode.NotFound && !frontend
+                        && service.Name.Equals("backend", StringComparison.OrdinalIgnoreCase)
+                        && uri.PathAndQuery == "/api/csrf")
+                    {
+                        var health = new Uri(uri, "/api/health");
+                        using var check = await http.GetAsync(health, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                        if (check.IsSuccessStatusCode && check.Content.Headers.ContentType?.MediaType == "application/json"
+                            && await ReadJsonFieldAsync(check, "status", deadline.Token) is "ok" or "healthy")
+                        {
+                            services[index] = service with { HealthUrl = health.AbsoluteUri };
+                            ready = true;
+                            break;
+                        }
+                        lastProbe += $" (alternate /api/health HTTP {(int)check.StatusCode}, no confirmed healthy status)";
+                    }
                     if (await ReadProblemCodeAsync(response, deadline.Token) is { } code)
                         lastProbe += $" ({code})";
                 }
@@ -212,7 +246,13 @@ public sealed class QaPreviewHost : IAsyncDisposable
         if (!Path.GetFileNameWithoutExtension(launch.FileName).Equals("node", StringComparison.OrdinalIgnoreCase)
             || launch.Arguments.FirstOrDefault() is not (entry or "./" + entry)) return;
 
-        var directory = FactoryStore.SafePath(workspace, launch.WorkingDirectory);
+        await EnsureViteAsync(workspace, launch.WorkingDirectory, commands, ct);
+    }
+
+    private async Task EnsureViteAsync(string workspace, string workingDirectory, ICommandRunner commands, CancellationToken ct)
+    {
+        const string entry = "node_modules/vite/bin/vite.js";
+        var directory = FactoryStore.SafePath(workspace, workingDirectory);
         var vite = FactoryStore.SafePath(directory, entry);
         if (File.Exists(vite)) return;
 
@@ -220,23 +260,29 @@ public sealed class QaPreviewHost : IAsyncDisposable
         if (!File.Exists(FactoryStore.SafePath(directory, "package.json"))
             || !(File.Exists(FactoryStore.SafePath(directory, "package-lock.json"))
                 || File.Exists(FactoryStore.SafePath(directory, "npm-shrinkwrap.json"))))
-            throw new IOException($"QA preview cannot restore Vite dependencies in {launch.WorkingDirectory}: package.json and an npm lockfile are required.");
+            throw new IOException($"QA preview cannot restore Vite dependencies in {workingDirectory}: package.json and an npm lockfile are required.");
 
         var install = new CommandSpec("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
-            launch.WorkingDirectory, TimeoutSeconds: 300);
+            workingDirectory, TimeoutSeconds: 300);
         var result = await commands.RunAsync(install, workspace, ct);
         if (result.ExitCode != 0)
         {
             var output = Redact(result.Output);
-            throw new IOException($"QA preview npm ci failed in {launch.WorkingDirectory} (exit {result.ExitCode}). {output[^Math.Min(output.Length, 2000)..]}");
+            throw new IOException($"QA preview npm ci failed in {workingDirectory} (exit {result.ExitCode}). {output[^Math.Min(output.Length, 2000)..]}");
         }
         if (!File.Exists(FactoryStore.SafePath(directory, entry)))
-            throw new IOException($"QA preview npm ci finished in {launch.WorkingDirectory}, but Vite is missing from the installed dependencies.");
+            throw new IOException($"QA preview npm ci finished in {workingDirectory}, but Vite is missing from the installed dependencies.");
     }
 
     private static async Task<string?> ReadProblemCodeAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.Content.Headers.ContentType?.MediaType != "application/problem+json") return null;
+        var code = await ReadJsonFieldAsync(response, "code", ct);
+        return code is { Length: > 0 and <= 64 } && Regex.IsMatch(code, @"\A[a-z][a-z0-9_-]*\z") ? code : null;
+    }
+
+    private static async Task<string?> ReadJsonFieldAsync(HttpResponseMessage response, string field, CancellationToken ct)
+    {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(1));
         try
@@ -246,10 +292,9 @@ public sealed class QaPreviewHost : IAsyncDisposable
             var count = await stream.ReadAtLeastAsync(buffer, buffer.Length, false, limit.Token);
             if (count == buffer.Length) return null;
             using var json = JsonDocument.Parse(buffer.AsMemory(0, count));
-            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("code", out var value)
+            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty(field, out var value)
                 || value.ValueKind != JsonValueKind.String) return null;
-            var code = value.GetString();
-            return code is { Length: > 0 and <= 64 } && Regex.IsMatch(code, @"\A[a-z][a-z0-9_-]*\z") ? code : null;
+            return value.GetString();
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {

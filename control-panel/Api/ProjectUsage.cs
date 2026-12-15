@@ -22,7 +22,8 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
                 if (taskIds.Contains(taskId)) tasks.Add(taskId, usage);
                 else others = others.Add(usage);
             }
-            return new(journal.Total, others, tasks, new Dictionary<string, UsageTotals>(journal.ByBug, StringComparer.Ordinal), partial);
+            return new(journal.Total, others, tasks, new Dictionary<string, UsageTotals>(journal.ByBug, StringComparer.Ordinal), partial,
+                journal.Timing.Summarize(state, DateTimeOffset.UtcNow, partial), journal.Decisions.Snapshot(state));
         }, ct);
 
     private async Task<T> ReadJournalAsync<T>(string project, Func<JournalUsage, bool, T> summarize, CancellationToken ct)
@@ -52,7 +53,7 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 
     private sealed class JournalUsage
     {
-        // Keep only aggregates and safe model metadata. A normal poll reads just the new complete lines.
+        // Keep aggregates, timestamps, decision records and model metadata. Polls read new complete lines.
         private const int MaxLine = 16 * 1024 * 1024;
         private long _offset, _observedLength;
         private DateTime _created, _modified;
@@ -62,6 +63,8 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
         private readonly Dictionary<string, HashSet<string>> _activeBugs = new(StringComparer.Ordinal);
         public Dictionary<AgentRole, AgentModelObservation> Models { get; } = [];
         public UsageTotals Total { get; private set; } = new();
+        public ProjectTimingJournal Timing { get; private set; } = new();
+        public ArchitectureDecisions Decisions { get; private set; } = new();
         public bool Partial { get; private set; }
 
         public void Clear()
@@ -71,6 +74,8 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
             _activeBugs.Clear();
             Models.Clear();
             Total = new();
+            Timing = new();
+            Decisions = new();
             Partial = false;
             _offset = _observedLength = 0;
             _created = _modified = default;
@@ -129,13 +134,15 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 
         private void ReadRow(ReadOnlyMemory<byte> row)
         {
-            // Avoid parsing ordinary agent output; only these journal events can carry billable usage.
+            // Avoid parsing ordinary agent output when reading a long project history.
+            var timing = row.Span.IndexOf("\"task."u8) >= 0 || row.Span.IndexOf("\"sprint.interrupted\""u8) >= 0;
             var normalized = row.Span.IndexOf("\"token.usage\""u8) >= 0;
             var raw = row.Span.IndexOf("\"pi.event\""u8) >= 0 && row.Span.IndexOf("\"message_end\""u8) >= 0;
             var bugEvent = row.Span.IndexOf("\"bug.inprogress\""u8) >= 0
                 || row.Span.IndexOf("\"bug.created\""u8) >= 0 || row.Span.IndexOf("\"bug.open\""u8) >= 0
                 || row.Span.IndexOf("\"bug.resolved\""u8) >= 0 || row.Span.IndexOf("\"bug.merged\""u8) >= 0;
-            if (!normalized && !raw && !bugEvent) return;
+            var architect = row.Span.IndexOf("\"agent.response\""u8) >= 0 && row.Span.IndexOf("\"Architect\""u8) >= 0;
+            if (!normalized && !raw && !bugEvent && !timing && !architect) return;
             try
             {
                 using var document = JsonDocument.Parse(row);
@@ -143,6 +150,17 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
                 var data = Property(ev, "data");
                 var kind = Text(ev, "kind");
                 var taskId = Text(ev, "taskId") ?? "";
+                if (kind == "agent.response" && Text(ev, "agent") == "Architect")
+                {
+                    Decisions.Observe(ev, data, taskId);
+                    return;
+                }
+                if (kind is "task.started" or "task.done" or "task.failed" or "sprint.interrupted")
+                {
+                    var timestamp = kind == "sprint.interrupted" ? Text(data, "stoppedAt") : Text(ev, "at");
+                    Timing.Observe(kind, taskId, Text(ev, "sprintId"), timestamp);
+                    return;
+                }
                 if (kind is "bug.inprogress" or "bug.created" or "bug.open" or "bug.resolved" or "bug.merged")
                 {
                     var id = Text(data, "id");
@@ -221,7 +239,7 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 }
 
 internal sealed record UsageReport(UsageTotals Total, UsageTotals Other, IReadOnlyDictionary<string, UsageTotals> Tasks,
-    IReadOnlyDictionary<string, UsageTotals> Bugs, bool Partial);
+    IReadOnlyDictionary<string, UsageTotals> Bugs, bool Partial, ProjectTiming Timing, DecisionRecord[] Decisions);
 internal sealed record UsageTotals(long Records = 0, decimal? TotalTokens = null, decimal? InputTokens = null, decimal? OutputTokens = null,
     decimal? CacheReadTokens = null, decimal? CacheWriteTokens = null, decimal? CostUsd = null, long TokenRecords = 0, long CostRecords = 0, long ProviderCosts = 0)
 {

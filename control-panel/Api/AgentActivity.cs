@@ -132,7 +132,8 @@ internal static class AgentActivity
                     active.Remove(id);
                     settled.Remove(id);
                     var usage = kind == "agent.usage_limit.retry";
-                    waiting[id] = new(id, role, task, sprint, usage ? "usageLimit" : "rateLimit", at, due,
+                    var reason = usage ? "usageLimit" : Text(data, "reason") == "providerOverloaded" ? "providerOverloaded" : "rateLimit";
+                    waiting[id] = new(id, role, task, sprint, reason, at, due,
                         Count(data, "retry") ?? 1, Count(data, "maxRetries") ?? (usage ? 1 : 3));
                     continue;
                 }

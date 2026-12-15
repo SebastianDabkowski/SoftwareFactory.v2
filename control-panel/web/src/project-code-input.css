@@ -1,0 +1,33 @@
+dialog.create-project { width: min(585px, calc(100% - 28px)); }
+.create-project .notice { margin-top: 12px; }
+.create-project footer { flex-wrap: wrap; }
+.code-input { margin: 15px 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.code-input-heading { font-size: 13px; font-weight: 650; color: var(--ink); }
+.code-input-heading span { font-size: 12px; margin-left: 5px; font-weight: 450; color: var(--muted); }
+.code-input-row { display: flex; align-items: center; gap: 8px; margin: 5px 0 7px; }
+.code-input-row .icon-button { flex: none; font-size: 22px; }
+.code-input-drop {
+  display: flex; align-items: center; gap: 11px; position: relative; min-width: 0; flex: 1;
+  border: 1px dashed color-mix(in srgb, var(--accent) 50%, var(--line)); padding: 12px;
+  border-radius: 11px; background: var(--surface-soft);
+}
+.code-input-drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.code-input-drop input:disabled { cursor: progress; }
+.code-input-drop:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
+.code-input-drop[data-attached="true"] { border-style: solid; }
+.code-input-drop:hover, .code-input-drop[data-dragging="true"] { border-color: var(--accent); background: var(--hover); }
+.code-input-icon {
+  display: grid; place-items: center; flex: none; width: 37px; height: 37px;
+  border-radius: 10px; color: var(--accent); background: var(--accent-soft);
+}
+.code-input-file { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.code-input-file strong { font-size: 13px; font-weight: 620; color: var(--accent); }
+.code-input-drop[data-attached="true"] strong { color: var(--ink); }
+.code-input-error { margin-bottom: 5px; color: var(--danger); font-weight: 620; }
+.code-input-plan, .code-input-transfer { margin-top: 9px; color: var(--ink); padding: 10px 12px; border-radius: 9px; background: var(--accent-soft); }
+.code-input-transfer progress { display: block; width: 100%; margin-top: 5px; height: 7px; accent-color: var(--accent); }
+@media (max-width: 500px) {
+  dialog.create-project { padding: 16px; }
+  .code-input-drop { padding: 10px; gap: 8px; }
+  .create-project footer .button { flex: 1 1 auto; }
+}

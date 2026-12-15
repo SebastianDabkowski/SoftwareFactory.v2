@@ -7,7 +7,9 @@ internal static class SnykSourceCodeQuality
     public static async Task<SnykCodeReport> ScanAsync(string root, FactoryOptions options, ICommandRunner runner, SnykCredentialStore? credentials, CancellationToken ct)
     {
         if (options.CodeQuality.SnykMode == SnykMode.Disabled) return new("disabled", null, "Snyk jest wyłączony.");
-        if (!WorkspaceManager.Hashes(root).Keys.Any(path => path.StartsWith("src/", StringComparison.OrdinalIgnoreCase) && path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
+        var imported = File.Exists(FactoryStore.SafePath(root, ".factory/import.json"));
+        var files = WorkspaceManager.Hashes(root, null, ct).Keys;
+        if (!imported && !files.Any(path => path.StartsWith("src/", StringComparison.OrdinalIgnoreCase) && path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
             return new("notApplicable", null, "Nie znaleziono kodu C# w src/.");
         DirectoryInfo? directory = null;
         try
@@ -15,6 +17,19 @@ internal static class SnykSourceCodeQuality
             var token = credentials?.ReadEffectiveToken() ?? SnykCredentialStore.EnvironmentToken();
             directory = Directory.CreateTempSubdirectory("sf-snyk-code-");
             var report = Path.Combine(directory.FullName, "code.sarif");
+            if (imported)
+            {
+                // A ZIP may use any source layout. Let Snyk detect languages without sending factory history or prompts.
+                var snapshot = directory.CreateSubdirectory("source").FullName;
+                foreach (var path in files.Where(PlanValidator.IsImportSource))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var target = FactoryStore.SafePath(snapshot, path);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Copy(FactoryStore.SafePath(root, path), target);
+                }
+                root = snapshot;
+            }
             string[] arguments = ["code", "test", "--sarif-file-output=" + report];
             var executable = ProcessTools.FindExecutable(options.CodeQuality.SnykExecutable);
             if (OperatingSystem.IsWindows() && Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase))

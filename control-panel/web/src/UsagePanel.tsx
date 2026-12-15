@@ -1,4 +1,5 @@
-import type { UsageReport, UsageTotals } from './api';
+import { useEffect, useState } from 'react';
+import type { ProjectTiming, TaskSession, UsageReport, UsageTotals } from './api';
 
 const number = new Intl.NumberFormat('pl-PL');
 const millions = new Intl.NumberFormat('pl-PL', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
@@ -42,6 +43,66 @@ export function UsageBreakdown({ usage }: { usage: UsageTotals }) {
   </div>;
 }
 
+const timestamp = new Intl.DateTimeFormat('pl-PL', { dateStyle: 'short', timeStyle: 'medium' });
+function duration(ms: number | null, extra = 0) {
+  if (ms === null) return '—';
+  const seconds = Math.floor((ms + extra) / 1000);
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':');
+}
+const sessionNumber = new Intl.PluralRules('pl-PL');
+function countSessions(count: number) {
+  const category = sessionNumber.select(count);
+  return `${number.format(count)} ${category === 'one' ? 'sesja' : category === 'few' ? 'sesje' : 'sesji'}`;
+}
+
+function Timing({ timing }: { timing: ProjectTiming }) {
+  const [history, setHistory] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    setElapsed(0);
+    if (!timing.runningCount) return;
+    const received = performance.now();
+    const id = window.setInterval(() => setElapsed(performance.now() - received), 1000);
+    return () => window.clearInterval(id);
+  }, [timing]);
+  if (!timing.startedAt) return <p className="usage-timing muted">Brak zapisanych czasów zadań.</p>;
+  const active = timing.runningCount > 0;
+  const delta = active ? elapsed : 0;
+  const latest = timing.sessions[0];
+  const sessionTime = (s: TaskSession) => duration(s.durationMs, s.endedAt ? 0 : delta);
+  const date = (value: string) => <time dateTime={value}>{timestamp.format(new Date(value))}</time>;
+  return <section className="usage-timing" aria-label="Czas pracy nad projektem">
+    <div className="timing-heading">
+      <h3>Czas pracy</h3>
+      <span>{date(timing.startedAt)} <span aria-hidden="true">→</span> {timing.endedAt ? date(timing.endedAt)
+        : active ? <strong>W toku</strong> : 'Brak daty zakończenia'}</span>
+      {latest && <button type="button" aria-expanded={history} aria-controls="usage-sessions" onClick={() => setHistory(!history)}>
+        Historia sesji <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" strokeWidth="1.7" /></svg>
+      </button>}
+    </div>
+    <dl className="usage-fields timing-totals">
+      <div><dt>Czas projektu</dt><dd>{duration(timing.projectMs, delta)}</dd><small>Od pierwszego zadania</small></div>
+      <div><dt>Ostatnia sesja</dt><dd>{latest ? sessionTime(latest) : '—'}</dd><small>{latest?.taskId ?? 'Brak sesji'}{latest && !latest.endedAt && ' · w toku'}</small></div>
+      <div><dt>Suma sesji</dt><dd>{duration(timing.sessionMs, delta * timing.runningCount)}</dd><small>{countSessions(timing.sessionCount)}{active && ` · w toku ${timing.runningCount}`}</small></div>
+      <div><dt>Łączny czas zadań</dt><dd>{duration(timing.taskMs, delta * timing.runningCount)}</dd><small>Rozpoczęto {timing.taskCount}/{timing.totalTasks}</small></div>
+    </dl>
+    <p className="muted">Czas zadań obejmuje przerwy między próbami. Suma sesji obejmuje tylko czas pracy. Równoległe zadania liczą się osobno w obu sumach.</p>
+    {timing.partial && <p className="notice">{timing.attemptCount > timing.sessionCount
+      ? `Czas sesji zapisano dla ${timing.sessionCount} z ${timing.attemptCount} prób. Pozostałe próby pominięto w sumie sesji.`
+      : 'Historia czasu jest niepełna. Pokazujemy tylko zapisane przedziały.'}</p>}
+    <div id="usage-sessions" hidden={!history}>
+      {history && <ol className="usage-sessions" aria-label="Historia sesji od najnowszej">
+        {timing.sessions.map(s => <li key={s.taskId + s.startedAt}>
+          <strong>{s.taskId}</strong>
+          <span>{date(s.startedAt)} → {s.endedAt ? date(s.endedAt) : <strong>W toku</strong>}</span>
+          <b>{sessionTime(s)}</b>
+        </li>)}
+      </ol>}
+    </div>
+  </section>;
+}
+
 export function UsagePanel({ report }: { report: UsageReport }) {
   const { total, other } = report;
   return <details className="panel usage-panel" aria-labelledby="project-usage-title">
@@ -56,6 +117,7 @@ export function UsagePanel({ report }: { report: UsageReport }) {
           <span className="muted">Np. planowanie, przygotowanie uruchomienia lub analiza logów. Te kwoty są już wliczone w sumę projektu.</span></p>}
       </> : <p className="muted">Brak zapisanych danych o zużyciu tokenów i koszcie.</p>}
       {report.partial && <p className="notice" role="status">Nie udało się odczytać całej historii zużycia. Pokazane sumy mogą być niepełne.</p>}
+      {report.timing && <Timing timing={report.timing} />}
     </div>
   </details>;
 }

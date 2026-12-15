@@ -66,7 +66,8 @@ public static class SprintPlanner
         while (plan.Tasks.Any(t => t.Id == $"repair-{number:D4}") || state.RetiredTasks.Any(t => t.Task.Id == $"repair-{number:D4}")) number++;
         var paths = plan.Tasks.Where(t => !t.IsRepair).SelectMany(t => t.OwnedPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (deploymentTestPath is not null)
-            paths = paths.Where(path => path.StartsWith("src/", StringComparison.Ordinal)).Append(deploymentTestPath).ToList();
+            paths = paths.Where(path => path.StartsWith("src/", StringComparison.Ordinal)
+                || state.Business.Import is { } import && PlanValidator.IsImportedTaskPath(path, import)).Append(deploymentTestPath).ToList();
         paths = paths.Where(path => !paths.Any(other => other != path && path.StartsWith(other + "/", StringComparison.OrdinalIgnoreCase))).ToList();
         var repair = new WorkItem
         {
@@ -81,7 +82,7 @@ public static class SprintPlanner
             AcceptanceCriteria = ["The reported regression is fixed and has a meaningful regression test.", "All declared final build/test commands pass without weakening existing checks.", "QA and Reviewer approve the actual fix; no invented test evidence."],
             Verification = plan.Verification.ToList()
         };
-        PlanValidator.Validate(new FactoryPlan { Architecture = plan.Architecture, Tasks = [.. plan.Tasks, repair], Verification = plan.Verification });
+        PlanValidator.Validate(new FactoryPlan { Architecture = plan.Architecture, Tasks = [.. plan.Tasks, repair], Verification = plan.Verification }, state.Business.Import);
         plan.Tasks.Add(repair);
         return repair;
     }

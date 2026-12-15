@@ -162,8 +162,9 @@ public sealed class RuntimeLogMonitor(FactoryStore store, FactoryOptions options
                 + $"Evidence archive: .factory/runtime/{state.Runtime.SessionId}/logs.jsonl\n"
                 + string.Join("\n", evidence.Select(l => $"[{l.Id}] {l.At:O} {l.Service}/{l.Stream}: {l.Text}"));
             var bug = await new BugTracker(store, journal).ReportAsync(state, task, AgentRole.LogAnalyst, description, fingerprint, finding.EvidenceIds);
+            bug.LogSessionId = state.Runtime.SessionId;
             ids.Add(bug.Id);
-            activity?.Invoke($"LogAnalyst: {bug.Id} -> {bug.TaskId} ({bug.Status}); bez automatycznego zamykania ani zmiany dzialajacej aplikacji.");
+            activity?.Invoke($"LogAnalyst: {bug.Id} -> {bug.TaskId} ({bug.Status}). Zapisano zgłoszenie i dowody z logów do weryfikacji w sprincie naprawczym.");
         }
         state.Runtime.LogMonitor.ReviewedIds = state.Runtime.LogMonitor.ReviewedIds.Concat(lines.Where(l => l.Suspicious).Select(l => l.Id)).Distinct().TakeLast(1000).ToList();
         var receipt = new { at = DateTimeOffset.UtcNow, review, logIds = lines.Select(l => l.Id), bugIds = ids };

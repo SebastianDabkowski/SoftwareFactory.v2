@@ -72,6 +72,46 @@ public sealed class PiTransportTests
     }
 
     [Fact]
+    public void OverloadRequiresTheProviderSignal()
+    {
+        Assert.False(PiAgentRunner.IsProviderOverloaded("Codex error: The usage limit has been reached"));
+        Assert.False(PiAgentRunner.IsProviderOverloaded("Database overloaded. Please try again later."));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProviderOverloadResumesBaInSameSessionAndSharesTheRateLimitBudget(bool succeeds)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions
+        {
+            PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 10
+        }, rateLimitDelay: TimeSpan.FromMilliseconds(10), usageLimitDelay: TimeSpan.FromMilliseconds(10));
+        var request = new AgentRequest(AgentRole.Ba, "deployment-recovery", f.Store.ProjectPath("proj1"),
+            "Test instructions", succeeds ? "overload-success" : "overload-exhausted");
+        if (succeeds)
+            Assert.Equal("Resumed after overload", (await runner.RunAsync(request, journal, default)).Summary);
+        else
+            Assert.Contains("Our servers are currently overloaded",
+                (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(request, journal, default))).Message);
+        var events = (await File.ReadAllLinesAsync(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"))).Select(Json.Parse<JsonObject>).ToArray();
+        Assert.DoesNotContain(events, row => (string?)row["kind"] == "agent.usage_limit.retry");
+        var retries = events.Where(row => (string?)row["kind"] == "agent.rate_limit.retry").ToArray();
+        Assert.Equal(succeeds ? 1 : 3, retries.Length);
+        for (var i = 0; i < retries.Length; i++)
+        {
+            var data = retries[i]["data"]!;
+            Assert.Equal(i + 1, (int?)data["retry"]);
+            Assert.Equal(3, (int?)data["maxRetries"]);
+            Assert.Equal(i == 1 ? "rateLimit" : "providerOverloaded", (string?)data["reason"]);
+            Assert.NotNull(data["retryAt"]);
+        }
+        Assert.Equal(succeeds ? 1 : 0, events.Count(row => (string?)row["kind"] == "agent.rate_limit.recovered"));
+    }
+
+    [Fact]
     public async Task CancellationInterruptsRateLimitWait()
     {
         using var f = new Fixture();

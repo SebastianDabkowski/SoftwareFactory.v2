@@ -38,10 +38,11 @@ async function freePort() {
   return port;
 }
 
-async function openPanel(controls = true, cliOverride = cliDll, autoRecovery = false) {
+async function openPanel(controls = true, cliOverride = cliDll, autoRecovery = false, autoRuntimeRepair = false) {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const env = { ...process.env, FACTORY_ROOT: root, FACTORY_CLI_DLL: cliOverride, FACTORY_PANEL_PORT: String(port), FACTORY_AUTO_RECOVERY: autoRecovery ? '1' : '0' };
+  env.FACTORY_AUTO_RUNTIME_REPAIR = autoRuntimeRepair ? '1' : '0';
   env.FACTORY_SELF_FIX_STATE = join(root, 'self-fix-test');
   delete env.FACTORY_CONTROL_TOKEN;
   delete env.SNYK_TOKEN; // Test credential isolation; do not inherit a real operator's token.
@@ -209,7 +210,7 @@ before(async () => {
     runtime: { status: 'running', supervisorProcessId: process.pid, supervisorStartedAt: '2000-01-01T00:00:00Z',
       urls: ['http://127.0.0.1:5080/api/health', 'http://127.0.0.1:5173/', 'https://example.com', 'javascript:void(0)'] },
     sprints: [
-      { id: 'sprint-0001', number: 1, kind: 'mvp', status: 'completed', goal: 'Pierwsza wersja', taskIds: ['task-001', 'task-050'], taskResults: { 'task-001': 'done', 'task-050': 'done' },
+      { id: 'sprint-0001', number: 1, name: 'Logowanie i eksport danych', kind: 'mvp', status: 'completed', goal: 'Pierwsza wersja', taskIds: ['task-001', 'task-050'], taskResults: { 'task-001': 'done', 'task-050': 'done' },
         checks: finalChecks, report: { deploymentExecution: { checks: [{ ...checks[0], exitCode: 0, cases: { passed: 999, failed: 0, notRun: 0 } }] } } },
       { id: 'sprint-0002', number: 2, kind: 'correction', status: 'blocked', goal: 'Poprawki jakości', bugIds: ['bug-001'], taskIds: ['task-001'],
         report: { tasks: [{ id: 'task-001', title: 'Przepływ logowania', status: 'failed', error: blocked, execution: { checks } }] } },
@@ -581,8 +582,9 @@ test('Self Fix history exposes intervention details and counts old and new entri
 
 test('overview, project history, and stale status without a live supervisor', async () => {
   const data = await overview();
-  assert.equal(data.agents.length, 9);
-  assert.ok(data.agents.some(agent => agent.id === 'codequality'));
+  assert.deepEqual(data.agents.map(agent => agent.id).sort(), [
+    'architect', 'ba', 'codequality', 'deployer', 'developer', 'frontenddeveloper', 'loganalyst', 'qa', 'reviewer', 'selffix',
+  ]);
   const frontend = data.agents.find(agent => agent.id === 'frontenddeveloper');
   assert.equal(frontend.hasDefinition, true);
   assert.deepEqual(frontend.profile, { provider: 'example', model: 'react-model', reasoning: 'medium', roleOverride: true });
@@ -607,6 +609,9 @@ test('overview, project history, and stale status without a live supervisor', as
   assert.equal(detail.project.sprintCount, 2);
   assert.deepEqual(detail.usage.total, listed.usage);
   assert.deepEqual(detail.sprints.map(s => s.kind), ['correction', 'mvp']);
+  assert.deepEqual(detail.sprints.map(s => s.name), ['Poprawki · Przepływ logowania', 'Logowanie i eksport danych']);
+  assert.equal(detail.sprints[0].name, listed.latestSprint.name);
+  assert.equal(detail.project.latestSprint.name, listed.latestSprint.name);
   assert.equal(detail.sprints[1].tasks[0].status, 'done');
   assert.deepEqual(detail.board.cards.filter(t => t.column === 'closed').map(t => [t.id, t.title, t.sprintId, t.author]),
     [['task-050', 'Eksport danych', 'sprint-0001', 'Architect']]);
@@ -707,6 +712,221 @@ test('token and cost accounting combines historical Pi and current records once,
   await writeFile(file, current('task-010', { totalTokens: 44, costUsd: 0.5 }));
   assert.equal((await get()).usage.total.totalTokens, 44);
   assert.equal((await get()).usage.partial, false);
+});
+
+async function seedAdr(name) {
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(join(dir, 'history'), { recursive: true });
+  await writeFile(join(dir, 'state.json'), JSON.stringify({ name, status: 'completed', plan: {
+    tasks: [{ id: 'task-101', title: 'Import danych', status: 'done' }],
+  } }));
+  const log = join(dir, 'history', 'events.jsonl');
+  const entry = { title: 'Import w tle', context: 'Duże pliki', decision: 'Użyj kolejki', pros: ['Szybsza odpowiedź'],
+    cons: ['Dodatkowa usługa'], consequences: 'Monitoruj kolejkę', taskIds: ['task-101', 'unknown'] };
+  const row = { agent: 'Architect', kind: 'agent.response', taskId: 'task-101', sprintId: 'sprint-0001',
+    at: '2026-12-15T17:02:43Z', invocationId: 'example', data: { status: 'complete', summary: 'private-summary',
+      architectureDecisions: [entry, { title: 'incomplete' }, { ...entry, title: 'Kolejność zleceń', decision: 'FIFO', taskIds: [] }] } };
+  await writeFile(log, [
+    { ...row, invocationId: 'old', taskId: 'planning', data: { status: 'complete', plan: { architecture: 'Pierwszy plan' } } },
+    { ...row, agent: 'Developer' }, { ...row, data: { ...row.data, status: 'blocked' } },
+    { ...row, data: { ...row.data, messages: [{ to: 'Ba' }] } }, row, row,
+  ].map(item => JSON.stringify(item)).join('\n') + '\n');
+  return { log, row };
+}
+
+test('ADR preserves numbering, projects completed Architect decisions only and links real tasks', async () => {
+  const name = 'adr-api';
+  const { log, row } = await seedAdr(name);
+  const read = async () => (await (await fetch(api + '/api/projects/' + name)).json()).decisions;
+  const records = await read();
+  assert.deepEqual(records.map(x => x.number), ['ADR-0003', 'ADR-0002', 'ADR-0001']);
+  assert.equal(records[0].decision, 'FIFO');
+  assert.deepEqual(records[0].taskIds, ['task-101']);
+  assert.deepEqual(records[1].taskIds, ['task-101']);
+  assert.deepEqual(records[1].pros, ['Szybsza odpowiedź']);
+  assert.equal(records[2].archived, true);
+  assert.equal(records[2].context, null);
+  assert.equal(records[2].decision, 'Pierwszy plan');
+  assert.doesNotMatch(JSON.stringify(records), /private-summary|unknown|incomplete/);
+  await appendFile(log, JSON.stringify({ ...row, invocationId: 'later', taskId: 'planning',
+    data: { status: 'complete', architectureDecisions: [row.data.architectureDecisions[0]] } }) + '\n');
+  const updated = await read();
+  assert.deepEqual(updated.slice(1), records);
+  assert.equal(updated[0].number, 'ADR-0004');
+  assert.deepEqual(updated[0].taskIds, ['task-101']);
+});
+
+test('ADR detail after usage, task dialog and mobile layout', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'adr-ui';
+  await seedAdr(name);
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 360 ? 'dark' : 'light' });
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      await page.locator('.usage-panel + .adr-panel > summary').click();
+      const item = page.locator('.adr-entry').first();
+      await item.locator('summary').click();
+      const text = await item.innerText();
+      for (const label of ['ADR-0003', 'Kontekst', 'Decyzja', 'Plusy', 'Minusy', 'Konsekwencje', 'Monitoruj kolejkę'])
+        assert.ok(text.includes(label), text);
+      assert.match(text, /\d\d:\d\d:43/);
+      assert.ok(await item.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await item.getByRole('button', { name: /task-101/ }).click();
+      await page.locator('.kanban-dialog[open]').waitFor();
+      assert.match(await page.locator('#kanban-card-title').innerText(), /Import danych/);
+      await page.keyboard.press('Escape');
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+const timingMinute = 60_000;
+const timingAt = minute => new Date(Date.UTC(2026, 11, 12, 9) + minute * timingMinute).toISOString();
+
+async function seedProjectTiming(name, legacy = false) {
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(join(dir, 'history'), { recursive: true });
+  const task = (id, first, last, end, attempts) => ({
+    id, title: 'Próba ' + id, status: 'done', attempts,
+    ...(!legacy && { startTask: timingAt(first), sessionStart: timingAt(last), sessionEnd: timingAt(end), endTask: timingAt(end) }),
+  });
+  await writeFile(join(dir, 'state.json'), JSON.stringify({
+    name, status: 'completed', plan: { tasks: [
+      task('task-101', 0, 60, 75, 2), task('task-102', 10, 10, 40, 1), { id: 'task-103', title: 'Bez startu', status: 'pending' },
+    ] },
+    bugs: [{ id: 'bug-001', taskId: 'task-101', status: 'resolved', startTask: timingAt(-5), endTask: timingAt(85),
+      sessionStart: timingAt(60), sessionEnd: timingAt(75) }],
+    sprints: [{ id: 'sprint-0001', number: 1, status: 'completed', taskIds: ['task-101', 'task-102'] },
+      { id: 'sprint-0002', number: 2, status: 'completed', taskIds: ['task-101'] }],
+  }));
+  const event = (minute, taskId, kind, attempts) => JSON.stringify({
+    at: timingAt(minute), taskId, kind, agent: 'orchestrator', runId: 'test',
+    sprintId: minute < 60 ? 'sprint-0001' : 'sprint-0002', data: { attempts, root: 'private-workspace-path' },
+  });
+  await writeFile(join(dir, 'history', 'events.jsonl'), [
+    event(0, 'task-101', 'task.started', 1), event(10, 'task-102', 'task.started', 1),
+    event(20, 'task-101', 'task.failed', 1), event(40, 'task-102', 'task.done'),
+    event(60, 'task-101', 'task.started', 2), event(75, 'task-101', 'task.done'),
+  ].join('\n') + '\n');
+}
+
+async function projectTiming(name) {
+  const response = await fetch(api + '/api/projects/' + name);
+  assert.equal(response.status, 200);
+  return (await response.json()).usage.timing;
+}
+
+test('project timing counts parallel tasks and retries once, including projects with journal-only timing', async () => {
+  for (const legacy of [false, true]) {
+    const name = legacy ? 'timing-legacy' : 'timing-current';
+    await seedProjectTiming(name, legacy);
+    const timing = await projectTiming(name);
+    assert.equal(Date.parse(timing.startedAt), Date.parse(timingAt(0)));
+    assert.equal(Date.parse(timing.endedAt), Date.parse(timingAt(75)));
+    assert.equal(timing.projectMs, 75 * timingMinute);
+    assert.equal(timing.sessionMs, (20 + 30 + 15) * timingMinute);
+    assert.equal(timing.taskMs, (75 + 30) * timingMinute);
+    assert.deepEqual([timing.taskCount, timing.sessionCount, timing.runningCount], [2, 3, 0]);
+    assert.equal(timing.partial, false);
+    assert.deepEqual(timing.sessions.map(s => [s.taskId, Date.parse(s.startedAt), Date.parse(s.endedAt), s.durationMs]), [
+      ['task-101', Date.parse(timingAt(60)), Date.parse(timingAt(75)), 15 * timingMinute],
+      ['task-102', Date.parse(timingAt(10)), Date.parse(timingAt(40)), 30 * timingMinute],
+      ['task-101', Date.parse(timingAt(0)), Date.parse(timingAt(20)), 20 * timingMinute],
+    ]);
+    assert.doesNotMatch(JSON.stringify(timing), /private-workspace-path/);
+    assert.deepEqual(await projectTiming(name), timing);
+  }
+});
+
+test('project timing distinguishes missing dates from an active session and stops after completion', async () => {
+  const name = 'timing-active';
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(dir, { recursive: true });
+  const save = (status, task) => writeFile(join(dir, 'state.json'), JSON.stringify({
+    name, status, plan: { tasks: [{ id: 'task-101', title: 'Praca', ...task }] },
+  }));
+  await save('created', { status: 'pending' });
+  const empty = await projectTiming(name);
+  assert.deepEqual([empty.startedAt, empty.endedAt, empty.projectMs, empty.taskMs, empty.sessionMs], [null, null, null, null, null]);
+  assert.deepEqual([empty.taskCount, empty.sessionCount, empty.runningCount, empty.sessions], [0, 0, 0, []]);
+  const start = Date.now() - 2 * timingMinute;
+  const times = { startTask: new Date(start).toISOString(), sessionStart: new Date(start).toISOString(), attempts: 1 };
+  await save('running', { ...times, status: 'running' });
+  const active = await projectTiming(name);
+  assert.equal(active.runningCount, 1);
+  assert.equal(active.sessions[0].endedAt, null);
+  for (const value of [active.projectMs, active.taskMs, active.sessionMs, active.sessions[0].durationMs])
+    assert.ok(value >= 2 * timingMinute - 1000 && value <= Date.now() - start + 1000, String(value));
+  const end = new Date(start + 2 * timingMinute).toISOString();
+  await save('completed', { ...times, status: 'done', endTask: end, sessionEnd: end });
+  const done = await projectTiming(name);
+  assert.equal(done.runningCount, 0);
+  assert.deepEqual([done.projectMs, done.taskMs, done.sessionMs], [120000, 120000, 120000]);
+});
+
+test('project timing follows interrupted, appended and archived attempts and flags incomplete history', async () => {
+  const name = 'timing-archive';
+  const dir = join(root, 'projects', name, '.factory');
+  const file = join(dir, 'history', 'events.jsonl');
+  await mkdir(dirname(file), { recursive: true });
+  const state = { name, status: 'blocked', plan: { tasks: [] }, retiredTasks: [
+    { task: { id: 'task-101', attempts: 2, status: 'failed' }, retiredAt: timingAt(1550), replacedBy: 'deployment', reason: 'Moved' },
+  ] };
+  await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+  const row = (kind, minute, data = {}) => JSON.stringify({ taskId: 'task-101', kind, at: timingAt(minute), data }) + '\n';
+  await writeFile(file, row('task.started', 0) + row('sprint.interrupted', 40, { stoppedAt: timingAt(30) }));
+  const partial = await projectTiming(name);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.attemptCount, 2);
+  assert.equal(partial.sessionMs, 30 * timingMinute);
+  await appendFile(file, row('task.started', 1500) + row('task.failed', 1510));
+  const full = await projectTiming(name);
+  assert.equal(full.partial, false);
+  assert.deepEqual([full.taskCount, full.sessionCount, full.projectMs, full.taskMs, full.sessionMs],
+    [1, 2, 1510 * timingMinute, 1510 * timingMinute, 40 * timingMinute]);
+  await writeFile(file, row('task.started', 2) + row('task.done', 12));
+  const rotated = await projectTiming(name);
+  assert.equal(rotated.sessionCount, 1);
+  assert.equal(rotated.projectMs, 10 * timingMinute);
+});
+
+test('project timing shows durations and session history on desktop and phone without token records', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'timing-browser';
+  await seedProjectTiming(name);
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 360 ? 'dark' : 'light' });
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      const usage = page.locator('.usage-panel');
+      await usage.locator(':scope > summary').click();
+      const timing = usage.locator('.usage-timing');
+      await timing.waitFor();
+      const text = await timing.innerText();
+      for (const label of ['Czas projektu', 'Ostatnia sesja', 'Suma sesji', 'Łączny czas zadań'])
+        assert.ok(text.includes(label), label);
+      for (const value of ['01:15:00', '00:15:00', '01:05:00', '01:45:00']) assert.ok(text.includes(value), value);
+      const toggle = usage.getByText(/Historia sesji/).first();
+      await toggle.click();
+      const history = usage.locator('.usage-sessions');
+      await history.waitFor();
+      const rows = await history.innerText();
+      for (const value of ['task-101', 'task-102', '00:20:00', '00:30:00', '00:15:00']) assert.ok(rows.includes(value), value);
+      assert.ok(await usage.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await toggle.click();
+      await page.close();
+    }
+    const empty = await browser.newPage();
+    await gotoAsAdmin(empty, api + '/#/projects/sample-app');
+    await empty.locator('.usage-panel > summary').click();
+    await empty.locator('.usage-timing').getByText(/Brak zapisanych czasów zadań/).waitFor({ timeout: 7500 });
+  } finally { await browser.close(); }
 });
 
 test('factory usage sums project histories once, with separate missing costs and partial reads', async () => {
@@ -954,6 +1174,10 @@ test('agent waits replace misleading retry status and clear on recovery', { skip
     assert.match(await warning.innerText(), /HTTP 429/);
     assert.match(await warning.innerText(), /QA · task-101/);
     await page.getByText('Część agentów czeka', {exact:true}).waitFor();
+    activity.waits[0].reason = 'providerOverloaded';
+    await page.locator('.refresh').click();
+    await warning.getByText(/Dostawca modelu jest chwilowo przeciążony/).waitFor();
+    assert.doesNotMatch(await warning.innerText(), /HTTP 429/);
     await warning.getByRole('link').click();
     assert.ok(page.url().endsWith('#/projects/sample-app'));
   } finally { await browser.close(); }
@@ -1592,6 +1816,72 @@ test('real CLI create, background jobs, lock and activity correlation with a fak
   assert.equal((await overview()).agents.flatMap(a => a.invocations).length, 0);
 });
 
+test('ZIP import validates authorization and consent, preserves source and starts only when requested', async () => {
+  const seed = join(root, 'projects', 'zip-seed');
+  await mkdir(join(seed, '.factory'), { recursive: true });
+  await mkdir(join(seed, 'src'), { recursive: true });
+  await writeFile(join(seed, '.factory/state.json'), JSON.stringify({ name: 'zip-seed', status: 'created' }));
+  const source = '// ' + randomBytes(96 * 1024).toString('hex');
+  await writeFile(join(seed, 'src/index.js'), source);
+  const download = await fetch(api + '/api/projects/zip-seed/source.zip');
+  assert.equal(download.status, 200);
+  const archive = Buffer.from(await download.arrayBuffer());
+  assert.ok(archive.length > 65536);
+  const goal = 'Rozszerz istniejącą aplikację o wyszukiwanie';
+  const upload = (name, { data = archive, start = false, confirm = false, auth = true, csrf = true } = {}) => {
+    const body = new FormData();
+    body.set('name', name);
+    body.set('goal', goal);
+    body.set('file', new Blob([data], { type: 'application/zip' }), 'source.zip');
+    body.set('startAfterCreate', String(start));
+    body.set('confirmExecution', String(confirm));
+    const headers = { ...(csrf && { 'X-Factory-Request': '1' }), ...(auth && { Cookie: adminCookies.get(api) }) };
+    return rawFetch(api + '/api/projects/import', { method: 'POST', headers, body });
+  };
+  const name = 'zip-copy';
+  assert.equal((await upload(name, { auth: false, data: 'invalid' })).status, 401);
+  assert.equal((await upload(name, { csrf: false, data: 'invalid' })).status, 403);
+  assert.equal((await upload(name, { start: true })).status, 400);
+  assert.equal((await upload(name, { data: 'invalid' })).status, 400);
+  const response = await upload(name);
+  const job = await response.json();
+  assert.equal(response.status, 202, JSON.stringify(job));
+  assert.equal(job.status, 'succeeded');
+  assert.equal(job.importedFiles, 1);
+  assert.equal((await upload(name)).status, 409);
+  const path = join(root, 'projects', name);
+  assert.equal(await readFile(join(path, 'src/index.js'), 'utf8'), source);
+  assert.equal((await readFile(join(path, 'goal.md'), 'utf8')).trim(), goal);
+  assert.equal(JSON.parse(await readFile(join(path, '.factory/import.json'), 'utf8')).fileCount, 1);
+  const summary = 'Zidentyfikowane wymagania dla wersji źródłowej';
+  await writeFile(join(path, '.factory/import-analysis.json'), JSON.stringify({ summary }));
+  assert.equal((await (await fetch(api + '/api/projects/' + name)).json()).importAnalysis, summary);
+
+  if (process.env.PANEL_TEST_BROWSER === '1') {
+    const { chromium } = await import('playwright');
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await gotoAsAdmin(page);
+      await page.getByRole('button', { name: 'Nowy projekt', exact: true }).click();
+      await page.locator('input[name=name]').fill('zip-browser');
+      await page.locator('textarea[name=goal]').fill(goal);
+      await page.locator('input[type=file]').setInputFiles({ name: 'source.zip', mimeType: 'application/zip', buffer: archive });
+      await page.getByRole('button', { name: 'Utwórz projekt', exact: true }).click();
+      await page.getByText('Zaimportowano kod').first().waitFor({ timeout: 10000 });
+      assert.equal(await readFile(join(root, 'projects/zip-browser/src/index.js'), 'utf8'), source);
+    } finally { await browser.close(); }
+  }
+  const run = await upload('zip-start', { start: true, confirm: true });
+  assert.equal(run.status, 202);
+  const started = await run.json();
+  assert.equal(started.action, 'createAndStart');
+  assert.equal(started.step, 'start');
+  await until(overview, d => d.agents.some(a => a.id === 'ba' && a.invocations.some(i => i.project === 'zip-start')));
+  await until(overview, d => d.jobs.some(j => j.id === started.id && j.status === 'failed'));
+  assert.equal(await readFile(join(root, 'projects/zip-start/src/index.js'), 'utf8'), source);
+});
+
 test('create and start is one job, keeping the project when the fake agent fails', async () => {
   const name = 'create-and-start';
   const goal = 'Cel dla przebiegu uruchomionego z formularza';
@@ -1609,8 +1899,7 @@ test('create and start is one job, keeping the project when the fake agent fails
   assert.equal((await fetch(api + `/api/projects/${name}`)).status, 200);
 });
 
-test('launch and session-scoped stop use the actual factory supervisor', async () => {
-  const name = 'runnable';
+async function seedRunnableProject(name, extra = {}) {
   const dir = join(root, 'projects', name);
   const url = `http://127.0.0.1:${await freePort()}`;
   await mkdir(join(dir, '.factory'), { recursive: true });
@@ -1618,15 +1907,25 @@ test('launch and session-scoped stop use the actual factory supervisor', async (
   await mkdir(join(dir, 'scripts'));
   for (const file of ['scripts/start.ps1', 'scripts/test.ps1', 'scripts/start.sh', 'scripts/test.sh', 'docs/run.md'])
     await writeFile(join(dir, file), '# Fixture (not executed)\n');
-  await writeFile(join(dir, 'service.mjs'), `import {createServer} from 'node:http'; createServer((_, res) => res.end('ready')).listen(${new URL(url).port}, '127.0.0.1');\n`);
+  await writeFile(join(dir, 'service.mjs'), `import {createServer} from 'node:http';
+    const ready = process.env.CRM__BootstrapEmail === 'factory-stage-admin@example.test' && !!process.env.CRM__BootstrapPassword;
+    createServer((_, res) => res.end(ready ? 'ready' : 'missing bootstrap')).listen(${new URL(url).port}, '127.0.0.1');\n`);
   const verification = process.platform === 'win32'
     ? { fileName: 'powershell', arguments: ['-File', 'scripts/test.ps1'] }
     : { fileName: 'bash', arguments: ['scripts/test.sh'] };
   await writeFile(join(dir, '.factory', 'state.json'), JSON.stringify({
-    name, status: 'completed', deployment: { status: 'done', plan: { verification: [verification], services: [
+    name, status: 'completed', ...extra, deployment: { status: 'done', plan: { verification: [verification],
+      probeBootstrap: { loginEnvironment: 'CRM__BootstrapEmail', passwordEnvironment: 'CRM__BootstrapPassword', loginFormat: 'email' },
+      services: [
       { name: 'service', command: { fileName: process.execPath, arguments: ['service.mjs'] }, healthUrl: url, startupTimeoutSeconds: 8 },
     ] } },
   }));
+  return { dir, url };
+}
+
+test('launch and session-scoped stop use the actual factory supervisor', async () => {
+  const name = 'runnable';
+  const { dir, url } = await seedRunnableProject(name);
   const action = `/projects/${name}/actions`;
   const run = async name => {
     const response = await post(action, { action: name, confirmExecution: name === 'launch' });
@@ -1643,6 +1942,9 @@ test('launch and session-scoped stop use the actual factory supervisor', async (
     if (!started.runtime.supervisorAlive)
       await until(overview, snapshot => snapshot.projects.find(p => p.name === name)?.runtime.supervisorAlive, 3000);
     assert.equal(await (await fetch(url)).text(), 'ready');
+    const account = await fetch(api + `/api/projects/${name}/stage-admin`);
+    assert.equal(account.status, 200);
+    assert.equal((await account.json()).login, 'factory-stage-admin@example.test');
     const stopped = await run('stop');
     assert.equal(stopped.runtime.status, 'stopped');
     assert.equal(stopped.runtime.supervisorAlive, false);
@@ -1657,6 +1959,136 @@ test('launch and session-scoped stop use the actual factory supervisor', async (
       await until(read, value => value?.status === 'stopped' || value?.status === 'failed');
     }
   }
+});
+
+test('runtime repair stops only the reported Dev session, starts once, and allows a confirmed manual retry', async () => {
+  // The host and Dev service are real. Only the subsequent sprint uses a failing stub, never an agent.
+  const stub = join(root, 'runtime-repair-cli');
+  await mkdir(stub);
+  await writeFile(join(stub, 'stub.csproj'), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>SoftwareFactory.Cli</AssemblyName></PropertyGroup></Project>');
+  await writeFile(join(stub, 'Program.cs'), `
+    using System.IO;
+    using System.Text.Json;
+    var file = Path.Combine(args[3], "projects", args[1], ".factory", "state.json");
+    using var state = JsonDocument.Parse(File.ReadAllText(file));
+    var runtime = state.RootElement.GetProperty("runtime");
+    File.AppendAllText(Path.Combine(args[3], "repair.jsonl"), JsonSerializer.Serialize(new { args, runtime }) + System.Environment.NewLine);
+    return 19;`);
+  execFileSync('dotnet', ['build', join(stub, 'stub.csproj'), '-o', join(stub, 'out'), '--nologo'], { stdio: 'pipe' });
+  const name = 'repair-dev';
+  const session = randomBytes(16).toString('hex');
+  const plan = { architecture: 'fixture', tasks: [{ id: 'task-101', title: 'Dev fixture', status: 'done', ownedPaths: ['service.mjs'] }] };
+  const bug = { id: 'bug-0001', taskId: 'task-101', reportedBy: 'logAnalyst', title: 'Dev error', status: 'open',
+    logFingerprint: 'A'.repeat(64), logEvidenceIds: [randomBytes(16).toString('hex')], description: `Runtime session: ${session}; version: unknown.` };
+  const { dir, url } = await seedRunnableProject(name, { plan, bugs: [bug] });
+  await seedRunnableProject('repair-stopped', { plan, bugs: [bug], runtime: { sessionId: session, status: 'stopped' } });
+  await seedRunnableProject('repair-stale', { plan, bugs: [bug], runtime: { sessionId: randomBytes(16).toString('hex'), status: 'failed' } });
+  await seedRunnableProject('repair-closed', { plan, bugs: [{ ...bug, status: 'resolved' }], runtime: { sessionId: session, status: 'failed' } });
+  const host = spawn('dotnet', [cliDll, 'runtime-host', name, '--root', root, '--session', session, '--allow-exec'],
+    { cwd: root, windowsHide: true, stdio: 'ignore' });
+  const route = `/projects/${name}`;
+  const detail = async base => (await fetch(base + '/api' + route)).json();
+  const stop = join(dir, '.factory', 'runtime', session, 'stop.request');
+  let panel;
+  try {
+    const active = await until(() => detail(api), d => d.project.runtime.status === 'running' && d.project.runtime.supervisorAlive);
+    assert.equal(active.project.lock, 'held');
+    assert.deepEqual(active.runtimeRepair.bugIds, [bug.id]);
+    assert.equal(active.runtimeRepair.canResume, true);
+    assert.equal((await post(route + '/actions', { action: 'runtime-repair', confirmExecution: false })).status, 400);
+    assert.equal((await post(route + '/actions', { action: 'runtime-repair', confirmExecution: true }, '')).status, 401);
+    assert.equal(await (await fetch(url)).text(), 'ready');
+
+    const base = await openPanel(true, join(stub, 'out', 'SoftwareFactory.Cli.dll'), false, true);
+    panel = instances.find(instance => instance.base === base);
+    const jobs = async () => (await (await fetch(base + '/api/overview')).json()).jobs.filter(job => job.action === 'runtime-repair');
+    const first = await until(jobs, list => list.some(job => job.project === name && job.status === 'failed'), 30000);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].step, 'start');
+    assert.equal(first[0].exitCode, 19);
+    assert.equal((await readFile(stop, 'utf8')).trim(), session);
+    await assert.rejects(fetch(url));
+    const failed = await until(() => detail(base), d => d.runtimeRepair?.phase === 'failed');
+    assert.equal(failed.runtimeRepair.canResume, true);
+    assert.equal(failed.project.lock, 'free');
+    const retry = await post(route + '/actions', { action: 'runtime-repair', confirmExecution: true }, adminCookies.get(base), base);
+    assert.equal(retry.status, 202);
+    const manual = await retry.json();
+    assert.equal(manual.action, 'runtime-repair');
+    const all = await until(jobs, list => list.some(job => job.id === manual.id && job.status === 'failed'));
+    assert.equal(all.length, 2);
+    const calls = (await readFile(join(root, 'repair.jsonl'), 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(calls.length, 2);
+    for (const { args, runtime } of calls) {
+      assert.deepEqual(args.slice(0, 2), ['start', name]);
+      assert.ok(args.includes('--allow-exec'));
+      assert.ok(!args.includes('--retry-failed'));
+      assert.equal(runtime.sessionId, session);
+      assert.equal(runtime.status, 'stopped');
+    }
+    panel.child.kill();
+    await panel.exited;
+    const crashed = { ...bug, logSessionId: session, description: 'Evidence from the final runtime review' };
+    const failedDev = { sessionId: session, status: 'failed' };
+    await seedRunnableProject('repair-crash', { plan, bugs: [crashed], runtime: failedDev });
+    await seedRunnableProject('repair-no-evidence', { plan, bugs: [{ ...crashed, logEvidenceIds: [] }], runtime: failedDev });
+    await seedRunnableProject('repair-wrong-role', { plan, bugs: [{ ...crashed, reportedBy: 'qa' }], runtime: failedDev });
+    await seedRunnableProject('repair-blocked', { plan, status: 'blocked', bugs: [crashed], runtime: failedDev });
+    await seedRunnableProject('repair-prior', { plan, bugs: [crashed], runtime: failedDev });
+    await writeFile(join(root, 'projects', 'repair-prior', '.factory', 'runtime-repair.json'),
+      JSON.stringify([{ at: new Date(0).toISOString(), bugIds: [bug.id], fingerprints: [bug.logFingerprint] }]));
+    const reboot = await openPanel(true, join(stub, 'out', 'SoftwareFactory.Cli.dll'), false, true);
+    panel = instances.find(instance => instance.base === reboot);
+    const restarted = await until(async () => (await (await fetch(reboot + '/api/overview')).json()).jobs,
+      list => list.some(job => job.project === 'repair-crash' && job.status === 'failed'));
+    assert.deepEqual(restarted.filter(job => job.action === 'runtime-repair').map(job => job.project), ['repair-crash']);
+    assert.equal((await detail(reboot)).runtimeRepair.phase, 'failed');
+    assert.equal((await post('/projects/repair-stale/actions', { action: 'runtime-repair', confirmExecution: true },
+      adminCookies.get(reboot), reboot)).status, 409);
+  } finally {
+    if (panel) { panel.child.kill(); await panel.exited; }
+    if (host.exitCode === null) {
+      await writeFile(stop, session);
+      await until(() => host.exitCode, code => code !== null);
+    }
+  }
+});
+
+test('runtime repair view explains Dev downtime and requires consent even when Dev holds the project lock', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const requests = [];
+    await page.route('**/api/projects/sample-app', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      Object.assign(data.project, { status: 'completed', lock: 'held' });
+      data.runtimeRepair = { bugIds: ['bug-0910', 'bug-0911'], phase: requests.length ? 'stopping' : 'manual', canResume: !requests.length };
+      await route.fulfill({ response, json: data });
+    });
+    await page.route('**/api/projects/sample-app/actions', async route => {
+      requests.push(route.request().postDataJSON());
+      await route.fulfill({ status: 202, json: { id: 'repair-ui', project: 'sample-app', action: 'runtime-repair', step: 'stop',
+        status: 'running', startedAt: new Date().toISOString(), finishedAt: null, exitCode: null } });
+    });
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    const repair = page.locator('.runtime-repair');
+    await repair.getByText(/bug-0910, bug-0911/).first().waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Wznów po błędzie' }).isDisabled(), true);
+    const resume = repair.getByRole('button', { name: 'Wznów naprawę' });
+    await resume.click();
+    const dialog = page.getByRole('dialog');
+    assert.match(await dialog.innerText(), /zatrzyma.*Dev/);
+    const confirm = dialog.getByRole('button', { name: 'Potwierdź' });
+    await confirm.click();
+    assert.equal(requests.length, 0);
+    await dialog.getByRole('checkbox', { name: /koszty/ }).check();
+    await confirm.click();
+    await repair.getByText(/zatrzymuje Dev przed naprawą/).waitFor();
+    assert.deepEqual(requests, [{ action: 'runtime-repair', confirmExecution: true }]);
+    assert.equal(await resume.count(), 0);
+  } finally { await browser.close(); }
 });
 
 test('factory usage remains global when filtering projects, handles missing data and fits on phones', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
@@ -1967,6 +2399,25 @@ test('admin can rename a project in the panel without changing its link', { skip
     await link.click();
     await page.getByRole('heading', { name: displayName, exact: true }).waitFor();
   } finally { await browser.close(); }
+});
+
+test('sprint names use archived labels without changing state or overriding planned names', async () => {
+  const name = 'archived-sprints';
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(dir, { recursive: true });
+  const state = JSON.stringify({ name, status: 'completed', sprints: [
+    { id: 'sprint-0001', number: 1, name: 'Logowanie pracowników' },
+    { id: 'sprint-0002', number: 2, goal: 'Dodawanie konta' },
+  ] });
+  await writeFile(join(dir, 'state.json'), state);
+  const path = join(dir, 'sprint-names.json');
+  await writeFile(path, JSON.stringify({ 'sprint-0001': 'Inna nazwa', 'sprint-0002': 'Rejestracja nowego handlowca' }));
+  const read = async () => (await (await fetch(api + '/api/projects/' + name)).json()).sprints.map(s => s.name);
+  assert.deepEqual(await read(), ['Rejestracja nowego handlowca', 'Logowanie pracowników']);
+  assert.equal((await overview()).projects.find(p => p.name === name).latestSprint.name, 'Rejestracja nowego handlowca');
+  await writeFile(path, '{');
+  assert.deepEqual(await read(), ['Dodawanie konta', 'Logowanie pracowników']);
+  assert.equal(await readFile(join(dir, 'state.json'), 'utf8'), state);
 });
 
 test('project sprint status follows the saved sprint as it finishes', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
@@ -2281,7 +2732,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       await projectTable.getByRole('columnheader', { name: 'Tokeny / koszt wg Pi' }).waitFor();
       const projectRow = projectTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'sample-app', exact: true }) });
       await projectRow.getByText('2 / 1 / 2', { exact: true }).waitFor();
-      await projectRow.getByText('Ostatni: #2 Naprawczy', { exact: true }).waitFor();
+      await projectRow.getByText('#2 · Poprawki · Przepływ logowania', { exact: true }).waitFor();
       await projectRow.getByText('39,660 M tokenów', { exact: true }).waitFor();
       await projectRow.getByText(/17,80\s+USD/).waitFor();
       if (viewport.width < 800) {
@@ -2294,7 +2745,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();
@@ -2336,6 +2787,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.equal(await quality.getByRole('table', { name: 'Podatności Snyk według projektu i ważności' }).count(), 0);
       const sprintState = page.locator('.sprint-state-row');
       await sprintState.getByText('sprint-0002', { exact: true }).waitFor();
+      await sprintState.getByText('Poprawki · Przepływ logowania', { exact: true }).waitFor();
       assert.equal(await sprintState.locator('dt').textContent(), 'Ostatni sprint');
       assert.equal(await sprintState.locator('.badge').textContent(), 'Zablokowany');
       const marker = toggle => toggle.evaluate(el => {
@@ -2407,6 +2859,9 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.notEqual(await history.getAttribute('open'), null);
       assert.deepEqual(await marker(historyToggle), qualityArrow);
       const sprint = history.locator('details.sprint').filter({ hasText: 'sprint-0002' });
+      await history.getByText('Logowanie i eksport danych', { exact: true }).waitFor();
+      assert.equal(await sprint.locator('.sprint-name strong').textContent(), 'Poprawki · Przepływ logowania');
+      assert.match(await sprint.locator('.sprint-name small').textContent(), /sprint-0002 · Naprawczy/);
       await sprint.locator(':scope > summary').click();
       await sprint.getByText('Poprawki jakości', { exact: true }).waitFor();
       await sprint.getByText('Dziennik prób i odmów zakresu', { exact: true }).click();

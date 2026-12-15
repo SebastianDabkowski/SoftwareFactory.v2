@@ -12,6 +12,17 @@
 
 W lewym menu i tabeli projektów widać **postęp prac**. Panel dzieli liczbę ukończonych zadań i rozwiązanych błędów przez łączną liczbę zadań i błędów na Kanbanie. W pokazanym przykładzie 11 z 17 zadań oraz 11 z 12 błędów daje **22/29 = 75,9%**. Stan uruchomienia aplikacji jest widoczny osobno w kolumnie „Aplikacja”.
 
+## Rozwijanie istniejącego kodu z ZIP
+
+1. Wybierz **Nowy projekt**, podaj nazwę i opisz, co ma się zmienić w aplikacji. Dołącz ZIP ze źródłami. Możesz użyć archiwum pobranego z fabryki lub przygotowanego we własnym repozytorium.
+2. Wybierz **Utwórz projekt**, aby zapisać kod i cel na później. Jeśli chcesz od razu rozpocząć analizę, zaznacz **Uruchom fabrykę od razu po utworzeniu projektu**, potwierdź zgodę na wykonanie kodu i użycie modeli, a następnie wybierz **Utwórz i uruchom**.
+3. Po starcie BA sprawdza istniejące funkcje, reguły i testy. Wynik z odniesieniami do plików znajdziesz w sekcji **Analiza zaimportowanego kodu**. Następnie BA opracowuje wymagania docelowe, a Architekt planuje zadania potrzebne do osiągnięcia celu.
+4. Agenci wprowadzają zmiany, wykonują testy i przegląd kodu. W panelu jakości można sprawdzić wyniki Snyk dla zależności i kodu źródłowego, jeśli skanowanie jest włączone. Fabryka weryfikuje uruchomienie na Stage i Dev. Błędy wykryte przez QA i podczas weryfikacji wydania trafiają na Kanban.
+
+**Przygotowanie ZIP.** Limit wynosi 50 MiB przed rozpakowaniem, 200 MiB po rozpakowaniu, 32 MiB na plik i 10 000 wpisów. Import tworzy nowy projekt. Fabryka pomija m.in. własną historię, poprzedni cel, katalogi `.git`, `node_modules`, `bin`, `obj` oraz pliki `.env`. Archiwa zaszyfrowane i dowiązania są odrzucane.
+
+**Przesyłaj wyłącznie zaufany kod.** Usuń hasła, klucze i dane klientów również z plików źródłowych. Filtr nazw nie wykrywa sekretów w treści. Po uruchomieniu fabryka może wykonywać skrypty projektu i przekazywać kod dostawcom modeli oraz do Snyk.
+
 ## Architektura fabryki
 
 Do tego samego silnika prowadzą dwie drogi. W panelu operator wysyła polecenie do API, które uruchamia proces CLI. Z terminala można wywołać CLI bezpośrednio. W obu przypadkach silnik korzysta z tych samych plików projektu.
@@ -249,6 +260,18 @@ Dla wcześniejszych sprintów wygeneruj raporty bez modelu:
 ```
 
 Wstecznie odtwarzamy tylko zapisane dane. Nie przypisujemy staremu sprintowi aktualnej wersji/URL ani nie deklarujemy brakujących dowodów testów. Nie wykonuj `--sync`, gdy inny proces trzyma blokadę projektu.
+
+### Automatyczna naprawa zgłoszeń LogAnalyst
+
+Panel z ustawionym CLI i `FACTORY_AUTO_RUNTIME_REPAIR=1` sam uruchamia sprint naprawczy, gdy LogAnalyst zgłosi błąd z dowodami z bieżącej sesji Dev zakończonego projektu. Ustawienie obejmuje wszystkie projekty i pozwala uruchamiać płatnych agentów. Zwykłe ostrzeżenia w logach nie wystarczą.
+
+Panel rezerwuje operację dla projektu, prosi o zatrzymanie wskazanej sesji Dev i czeka na zwolnienie blokady. Fabryka ponownie otwiera powiązane zadanie, przekazuje dowody Developerowi, przeprowadza QA i przegląd, a po akceptacji publikuje nową wersję. Poprzedni Stage pozostaje dostępny do publikacji. Panel nie wznawia w ten sposób ręcznie zatrzymanego Dev ani zablokowanego sprintu.
+
+Numer zgłoszenia i etap naprawy widać w sterowaniu projektem. Przycisk **Wznów naprawę** pozwala ponowić nieudaną próbę. [Dokumentacja panelu](control-panel/README.md) opisuje zabezpieczenia przed wielokrotnym uruchomieniem agentów.
+
+W projektach ze wskazanym katalogiem w `.factory/public-vite-build.json` podgląd QA odtwarza brakujące zależności Vite i buduje frontend z właściwą ścieżką Dev w kopii zadania. Serwer łączący API i interfejs ma dzięki temu gotowe pliki już w chwili pierwszego sprawdzenia HTTP.
+
+Jeśli przeglądarki nadal wysyłają stare ciasteczka CRM z `Path=/`, w usłudze publicznego routera można ustawić `FACTORY_ISOLATE_CRM_COOKIES=CRM-v3`. Wartość to lista identyfikatorów projektów oddzielonych przecinkami. Dla wybranych projektów router rozdziela nazwy ciasteczek `crm_session` i `crm_csrf` między Dev, QA i Stage. Produkcja pozostaje bez zmian. Po włączeniu tej opcji użytkownicy ponownie logują się do tych środowisk.
 
 ### Naprawa błędnie przypisanego problemu startu
 

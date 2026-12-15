@@ -117,6 +117,7 @@ public sealed partial class FactoryOrchestrator
             var sprint = SprintPlanner.Begin(state, selected);
             sprint.AutomaticDeploymentRecovery = automaticDeploymentRecovery;
             sprint.Goal = proposal.Goal;
+            sprint.Name = SprintNames.Display(state, sprint, proposal.Name);
             sprint.DemoSteps = proposal.DemoSteps;
             sprint.FeedbackIds = state.Feedback.Receipts.Where(r => r.Decisions.Any(d => d.Outcome == FeedbackOutcome.Accepted
                     && d.TaskIds.Any(selected.Contains))).Select(r => r.Id)
@@ -127,7 +128,7 @@ public sealed partial class FactoryOrchestrator
             state.Error = null;
             store.Save(state);
             await journal.AppendAsync("sprint.started", "sprint", "orchestrator", sprint);
-            onActivity?.Invoke($"=== {sprint.Id} ({sprint.Kind}): {string.Join(", ", selected)} ===");
+            onActivity?.Invoke($"=== {sprint.Id} — {sprint.Name} ({sprint.Kind}): {string.Join(", ", selected)} ===");
             var phase = "implementation";
             try
             {

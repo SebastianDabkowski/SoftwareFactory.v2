@@ -1,4 +1,4 @@
-export type SprintSummary = { id: string; number: number; status: string; kind: string };
+export type SprintSummary = { id: string; number: number; name?: string; status: string; kind: string };
 export type Runtime = { status: string; supervisorAlive: boolean; version: string | null; urls: string[]; links: { kind: string; name: string | null; url: string }[]; error: string | null };
 export type Project = {
   name: string; displayName?: string; status: string; updatedAt: string; sprintCount: number; activeSprintId: string | null;
@@ -68,7 +68,12 @@ export type UsageTotals = {
   cacheReadTokens: number | null; cacheWriteTokens: number | null; costUsd: number | null;
   tokenRecords: number; costRecords: number; providerCosts: number;
 };
-export type UsageReport = { total: UsageTotals; other: UsageTotals; partial: boolean };
+export type TaskSession = { taskId: string; startedAt: string; endedAt: string | null; durationMs: number };
+export type ProjectTiming = {
+  startedAt: string | null; endedAt: string | null; projectMs: number | null; taskMs: number | null; sessionMs: number | null;
+  taskCount: number; totalTasks: number; sessionCount: number; attemptCount: number; runningCount: number; partial: boolean; sessions: TaskSession[];
+};
+export type UsageReport = { total: UsageTotals; other: UsageTotals; partial: boolean; timing?: ProjectTiming };
 export type TicketComment = { id: string; at: string | null; author: string; kind: string; body: string; attempt: number | null };
 export type BoardCard = { id: string; number: string; kind: FeedbackKind; title: string; description: string | null;
   column: BoardColumn; author: string; sprintId: string | null; completed: boolean; note: string | null; error: string | null;
@@ -81,7 +86,14 @@ export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: Board
 export type Submission = { id: string; kind: FeedbackKind; title: string; description: string; createdAt: string; hasScreenshot: boolean;
   outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean; awaitingReply?: boolean };
 export type RequirementArea = { key: string; analysis: string | null; goal: string | null };
-export type ProjectDetail = { project: Project; goal: string; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
+export type RuntimeRepair = { bugIds: string[]; phase: 'pending' | 'stopping' | 'starting' | 'failed' | 'manual'; canResume: boolean };
+export type DecisionRecord = {
+  number: string; at: string; title: string; context: string | null; decision: string;
+  pros: string[]; cons: string[]; consequences: string | null; taskIds: string[]; sprintId: string | null; archived: boolean;
+};
+export type ProjectDetail = { project: Project; goal: string; importAnalysis?: string | null; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
+  decisions?: DecisionRecord[];
+  runtimeRepair?: RuntimeRepair | null;
   requirements?: RequirementArea[];
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
   publicAppOrigin?: string | null;
@@ -97,8 +109,9 @@ export type Agent = { id: string; name: string; description: string; hasDefiniti
 export type AgentProfile = { provider: string | null; model: string | null; thinking: string | null };
 export type AgentModelConfiguration = { revision: string; defaults: AgentProfile; reasoningLevels: string[]; selfFixGitHubSync: boolean;
   roles: { id: string; name: string; overrides: AgentProfile }[] };
-export type Action = 'create' | 'start' | 'retry' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality';
+export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality';
 export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null };
+export type ImportJob = Job & { importedFiles?: number; skippedFiles?: number };
 export type SelfFixStatus = {
   phase: string; mode: string; updatedAt: string; checkedAt: string | null; nextCheckAt: string | null;
   outcome: string | null; project: string | null; sprint: string | null; task: string | null; category: string | null;
@@ -153,6 +166,40 @@ export function renameProject(project: string, displayName: string) {
 export function command(action: Action, name: string, goal: string, confirmExecution: boolean, startAfterCreate = false) {
   return postJson<Job>(action === 'create' ? '/projects' : `/projects/${encodeURIComponent(name)}/actions`,
     action === 'create' ? { name, goal, startAfterCreate, confirmExecution } : { action, confirmExecution });
+}
+
+export function importProjectCode(name: string, goal: string, confirmExecution: boolean, startAfterCreate: boolean,
+  file: File, onUpload: (percent: number) => void): Promise<ImportJob> {
+  const form = new FormData();
+  form.set('name', name);
+  form.set('goal', goal);
+  form.set('startAfterCreate', String(startAfterCreate));
+  form.set('confirmExecution', String(confirmExecution));
+  form.set('file', file);
+  // XMLHttpRequest exposes real upload progress. The server still validates the archive after transfer.
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/projects/import');
+    xhr.setRequestHeader('X-Factory-Request', '1');
+    xhr.responseType = 'json';
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total) onUpload(Math.floor(100 * event.loaded / event.total));
+    };
+    xhr.upload.onload = () => onUpload(100);
+    xhr.onload = () => {
+      if (xhr.status === 401) window.dispatchEvent(new Event(sessionEnded));
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const fallback = xhr.status === 413 ? 'Archiwum przekracza limit rozmiaru serwera.'
+          : `Import nie powiódł się (HTTP ${xhr.status}).`;
+        reject(new Error(xhr.response?.title || fallback));
+      } else if (!xhr.response?.project || !xhr.response?.id) {
+        reject(new Error('Brak potwierdzenia importu. Sprawdź listę projektów przed kolejną próbą.'));
+      } else resolve(xhr.response);
+    };
+    xhr.onerror = xhr.onabort = xhr.ontimeout = () =>
+      reject(new Error('Przerwano połączenie. Sprawdź listę projektów przed kolejną próbą.'));
+    xhr.send(form);
+  });
 }
 
 export function updateSnykSettings(token: string | null) {

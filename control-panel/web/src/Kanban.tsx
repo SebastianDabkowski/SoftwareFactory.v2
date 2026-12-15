@@ -34,10 +34,10 @@ function duration(start: string | null | undefined, end: string | null | undefin
   return [hours, minutes, seconds].map(value => String(value).padStart(2, '0')).join(':');
 }
 
-export function Kanban({ project, cards, submissions, feedbackError, canComment, onCommentSaved }: {
+export function Kanban({ project, cards, selected, setSelected, submissions, feedbackError, canComment, onCommentSaved }: {
+  selected?: BoardCard; setSelected: (card?: BoardCard) => void;
   project: string; cards: BoardCard[]; submissions: Submission[]; feedbackError: string | null; canComment: boolean; onCommentSaved: () => void;
 }) {
-  const [selected, setSelected] = useState<BoardCard>();
   const [filter, setFilter] = useState<'all' | BoardCard['kind']>('all');
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {

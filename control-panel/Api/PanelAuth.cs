@@ -20,7 +20,8 @@ internal static class PanelAuth
         // and a cross-origin script cannot set it without a successful preflight.
         if (!HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method))
         {
-            if (!request.HasJsonContentType()) { await Problem(415, "Oczekiwano application/json.").ExecuteAsync(context); return; }
+            var importing = HttpMethods.IsPost(request.Method) && request.Path.Equals("/api/projects/import", StringComparison.OrdinalIgnoreCase);
+            if (!importing && !request.HasJsonContentType()) { await Problem(415, "Oczekiwano application/json.").ExecuteAsync(context); return; }
             if (request.Headers["X-Factory-Request"] != "1") { await Problem(403, "Żądanie musi pochodzić z panelu.").ExecuteAsync(context); return; }
         }
         context.Items[IdentityKey] = identity;

@@ -404,6 +404,40 @@ public sealed class DeploymentHandoffTests
     }
 
     [Fact]
+    public async Task ExplicitRetryRestoresScriptsAfterProviderOverloadDuringDeploymentConsultation()
+    {
+        using var f = new Fixture();
+        var factory = Factory(f);
+        var phase = 0;
+        f.Agents.OnRun = request =>
+        {
+            if (phase == 1 && request.TaskId == "deployment-recovery" && request.Role == AgentRole.Ba)
+                throw new InvalidOperationException("Codex error: Our servers are currently overloaded. Please try again later.");
+            var result = f.Agents.Default(request);
+            if (request.Role == AgentRole.Deployer)
+            {
+                var path = FactoryStore.SafePath(request.WorkingDirectory, "scripts/candidate.txt");
+                if (phase == 0)
+                {
+                    FactoryStore.AtomicWrite(path, "retained");
+                    result.Status = "blocked";
+                }
+                else Assert.Equal("retained", File.ReadAllText(path));
+            }
+            return Task.FromResult(result);
+        };
+        await Assert.ThrowsAsync<AgentBlockedException>(() => factory.StartAsync("proj1", true));
+        phase = 1;
+        var outage = await Assert.ThrowsAsync<InvalidOperationException>(() => factory.StartAsync("proj1", true, retryFailed: true));
+        Assert.Contains("overloaded", outage.Message);
+        Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "scripts/candidate.txt")));
+        phase = 2;
+        var state = await factory.StartAsync("proj1", true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, state.Status);
+        Assert.Equal("retained", File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "scripts/candidate.txt")));
+    }
+
+    [Fact]
     public async Task BlockedCandidateWithUnownedChangesIsNotEligibleForRework()
     {
         using var f = new Fixture();

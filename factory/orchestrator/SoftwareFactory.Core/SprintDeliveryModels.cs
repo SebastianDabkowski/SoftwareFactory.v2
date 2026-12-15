@@ -89,6 +89,7 @@ public sealed class FeedbackDecision
 }
 public sealed class SprintProposal
 {
+    public string? Name { get; set; }
     public string Goal { get; set; } = "";
     public List<string> DemoSteps { get; set; } = [];
     public List<string> TaskIds { get; set; } = [];
@@ -108,5 +109,6 @@ public sealed class SprintPlanningInput
     public string? FeedbackId { get; set; }
     public List<FeedbackNote> Notes { get; set; } = [];
     public List<string> PreviousSprintGoals { get; set; } = [];
+    public List<string> PreviousSprintNames { get; set; } = [];
     public List<FeedbackContext> FeedbackHistory { get; set; } = [];
 }

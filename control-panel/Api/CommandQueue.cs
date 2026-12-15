@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using SoftwareFactory.Core;
 
-internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<CommandQueue> log, string? selfFixDirectory = null)
+internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<CommandQueue> log, string? selfFixDirectory = null,
+    bool autoRuntimeRepair = false)
 {
+    public bool AutoRuntimeRepair => cliDll is not null && autoRuntimeRepair;
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Job> _jobs = [];
     private const int MaxParallel = 2;
@@ -14,7 +16,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
     }
 
     public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null,
-        DeploymentSelfFix? deploymentSelfFix = null)
+        DeploymentSelfFix? deploymentSelfFix = null, PreparedImport? import = null, bool automaticRepair = false)
     {
         if (cliDll is null) throw new InvalidOperationException("Commands are disabled.");
         lock (_gate)
@@ -22,13 +24,31 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             var running = _jobs.Values.Where(j => j.Status == "running").ToArray();
             if (running.Length >= MaxParallel || running.Any(j => string.Equals(j.Project, project, StringComparison.OrdinalIgnoreCase)))
                 return null;
+            if (automaticRepair && (action != "runtime-repair" || !AutoRuntimeRepair)) return null;
             var executable = ResolveCli(selfFixRevision);
-            var job = new Job(Guid.NewGuid(), project, action, action == "createAndStart" ? "create" : action,
-                "running", DateTimeOffset.UtcNow, null, null);
+            // Publish under the same reservation as ordinary create/start commands.
+            // The CLI must never see a partially extracted tree or re-create the project.
+            var now = DateTimeOffset.UtcNow;
+            var createdOnly = import != null && action == "create";
+            var job = new Job(Guid.NewGuid(), project, action, action == "createAndStart" ? (import == null ? "create" : "start") : action,
+                createdOnly ? "succeeded" : "running", now, createdOnly ? now : null, createdOnly ? 0 : null)
+                { ImportedFiles = import?.Summary.FileCount, SkippedFiles = import?.Summary.SkippedCount };
+            if (import != null)
+            {
+                var destination = FactoryStore.SafePath(store.Root, $"projects/{project}");
+                Directory.Move(import.ProjectPath, destination);
+            }
+            RuntimeRepair? repair = null;
+            if (action == "runtime-repair")
+            {
+                repair = RuntimeRepair.Reserve(store, project, automaticRepair);
+                if (repair is null) return null;
+                job = job with { Step = "stop" };
+            }
             _jobs[job.Id] = job;
             foreach (var old in _jobs.Values.Where(j => j.FinishedAt is not null).OrderByDescending(j => j.FinishedAt).Skip(MaxHistory).ToArray())
                 _jobs.Remove(old.Id);
-            _ = Task.Run(() => ExecuteAsync(job, goal, executable, deploymentSelfFix));
+            if (!createdOnly) _ = Task.Run(() => ExecuteAsync(job, goal, executable, deploymentSelfFix, repair));
             return job;
         }
     }
@@ -52,19 +72,24 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         return path;
     }
 
-    private async Task ExecuteAsync(Job job, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix)
+    private async Task ExecuteAsync(Job job, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix, RuntimeRepair? repair)
     {
         int? code = null;
         try
         {
             log.LogInformation("Running factory operation {Action} for {Project} (job {JobId})", job.Action, job.Project, job.Id);
+            if (repair is not null)
+            {
+                await repair.PrepareAsync();
+                lock (_gate) _jobs[job.Id] = job = job with { Step = "start" };
+            }
             if (job.Action == "stop" && await SupervisorProbe.TryStopLinuxAsync(store, job.Project, log) is { } linuxExit)
             {
                 code = linuxExit;
                 return;
             }
             code = await RunCliAsync(job, job.Step, goal, executable, deploymentSelfFix);
-            if (job.Action == "createAndStart" && code == 0)
+            if (job.Action == "createAndStart" && job.Step == "create" && code == 0)
             {
                 lock (_gate) _jobs[job.Id] = job with { Step = "start" };
                 code = null;
@@ -74,6 +99,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         catch (Exception ex) { log.LogError(ex, "Factory command failed to run (job {JobId})", job.Id); }
         finally
         {
+            repair?.Dispose();
             lock (_gate)
                 _jobs[job.Id] = _jobs[job.Id] with { Status = code == 0 ? "succeeded" : "failed", ExitCode = code, FinishedAt = DateTimeOffset.UtcNow };
         }
@@ -124,4 +150,8 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
     }
 }
 
-internal sealed record Job(Guid Id, string Project, string Action, string Step, string Status, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, int? ExitCode);
+internal sealed record Job(Guid Id, string Project, string Action, string Step, string Status, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, int? ExitCode)
+{
+    public int? ImportedFiles { get; init; }
+    public int? SkippedFiles { get; init; }
+}

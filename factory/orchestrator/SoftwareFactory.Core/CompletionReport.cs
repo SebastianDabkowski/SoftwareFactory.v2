@@ -95,7 +95,7 @@ public static class CompletionReport
                 SprintStatus.Completed => "Ukończony", SprintStatus.NeedsRework => "Do poprawy", SprintStatus.Blocked => "Zablokowany",
                 SprintStatus.Interrupted => "Przerwany", _ => "W toku"
             };
-            html.AppendLine($"<tr><td>{label}</td><td>{status}</td><td>{E(sprint.Goal)}</td></tr>");
+            html.AppendLine($"<tr><td>{label}<br>{E(SprintNames.Display(state, sprint))}</td><td>{status}</td><td>{E(sprint.Goal)}</td></tr>");
         }
         html.AppendLine("</tbody></table></section></main></body></html>");
         ct.ThrowIfCancellationRequested();

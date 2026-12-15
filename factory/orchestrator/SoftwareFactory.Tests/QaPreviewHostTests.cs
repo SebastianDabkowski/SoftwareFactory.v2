@@ -290,6 +290,59 @@ public sealed class QaPreviewHostTests
         Assert.True(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), ".factory/qa-runtime.json")));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CombinedPreviewBuildsTheMountedCandidateBeforeReadiness(bool buildSucceeds)
+    {
+        using var f = new Fixture();
+        var project = f.Store.ProjectPath("proj1");
+        var candidate = CreateViteCandidate(f);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(project, ".factory/public-vite-build.json"), Json.Serialize("src/frontend"));
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "src/frontend/package-lock.json"), "{}");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "server.mjs"), """
+            import http from 'node:http';
+            import fs from 'node:fs';
+            http.createServer((_, res) => {
+              res.writeHead(fs.readFileSync('src/frontend/dist/index.html','utf8') === '/app/proj1/dev/' ? 200 : 404);
+              res.end();
+            }).listen(Number(process.argv[2]),'127.0.0.1');
+            """);
+        f.Commands.OnRunWithEnvironment = (command, env) =>
+        {
+            Assert.Equal("npm", command.FileName);
+            Assert.Equal("src/frontend", command.WorkingDirectory);
+            if (command.Arguments[0] == "ci")
+            {
+                Assert.Contains("--ignore-scripts", command.Arguments);
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "src/frontend/node_modules/vite/bin/vite.js"), "");
+                return new CommandResult(0, "");
+            }
+            Assert.Equal(new[] { "run", "build" }, command.Arguments);
+            Assert.Equal("/app/proj1/dev/", env!["VITE_BASE_PATH"]);
+            if (!buildSucceeds) return new CommandResult(1, "build error");
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "src/frontend/dist/index.html"), env["VITE_BASE_PATH"]);
+            return new CommandResult(0, "");
+        };
+        var plan = new LocalDeployment
+        {
+            Services = [new("crm", new("node", ["server.mjs", "5173"]), "http://127.0.0.1:5173/", 10)]
+        };
+        if (buildSucceeds)
+        {
+            await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+            preview.EnsureAlive();
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<IOException>(() => QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None));
+            Assert.Contains("frontend build failed", error.Message);
+        }
+        Assert.Equal(2, f.Commands.Calls.Count);
+        Assert.False(File.Exists(FactoryStore.SafePath(project, "src/frontend/dist/index.html")));
+        Assert.False(File.Exists(FactoryStore.SafePath(project, ".factory/qa-runtime.json")));
+    }
+
     [Fact]
     public async Task VitePreviewRequiresLockfileBeforeInstallOrStart()
     {
@@ -345,6 +398,40 @@ public sealed class QaPreviewHostTests
         Assert.Contains("token=[REDACTED]", failure.Message);
         Assert.DoesNotContain(QaPreviewHost.TestPassword, failure.Message);
         Assert.DoesNotContain("private-value", failure.Message);
+    }
+
+    [Theory]
+    [InlineData(404, "ok", true)]
+    [InlineData(404, "unhealthy", false)]
+    [InlineData(403, "ok", false)]
+    public async Task MissingCsrfRouteRequiresConfirmedBackendHealth(int code, string status, bool recover)
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var candidate = FactoryStore.SafePath(root, "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "probe.mjs"), $$"""
+            import http from 'node:http';
+            http.createServer((q,s)=>{
+              if(q.url==='/api/health') {
+                s.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
+                s.end(JSON.stringify({status:'{{status}}'}));
+              } else s.writeHead({{code}}).end();
+            }).listen(Number(process.argv[3]),'127.0.0.1');
+            """);
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["probe.mjs", "--port", "5080"]), "http://127.0.0.1:5080/api/csrf", 3)];
+        var runtime = FactoryStore.SafePath(root, ".factory/qa-runtime.json");
+        async Task Start()
+        {
+            await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+            var json = File.ReadAllText(runtime);
+            Assert.Contains("/api/health", json);
+            Assert.DoesNotContain("/api/csrf", json);
+        }
+        if (recover) await Start();
+        else Assert.Contains($"HTTP {code}", (await Assert.ThrowsAsync<IOException>(Start)).Message);
+        Assert.False(File.Exists(runtime));
     }
 
     [Fact]

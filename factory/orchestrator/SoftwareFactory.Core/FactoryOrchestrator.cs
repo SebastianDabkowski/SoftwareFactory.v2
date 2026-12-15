@@ -16,22 +16,31 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         var state = SynchronizeGoal(project);
         if (state.Plan is not null) throw new InvalidOperationException("Project already has a plan. Edit it before execution, or create a new project.");
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
-        var team = new AgentCoordinator(store, options, agents, journal);
+        if (IsImported(project) && state.Business.Status != WorkStatus.Done)
+            await ResearchAsync(state, false, journal, ct);
+        var import = state.Business.Import;
+        var team = new AgentCoordinator(store, options, agents, journal, import is not null);
         await journal.AppendAsync("planning.started", "planning", "orchestrator", new { state.Goal });
         try
         {
             var result = await team.ExecuteAsync(AgentRole.Architect, "planning", store.ProjectPath(project),
-                $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n\nReturn the plan in your final JSON response. Prefer C# / ASP.NET Core backend and React + TypeScript frontend. "
+                $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n\nReturn the plan in your final JSON response. "
+                + (import is null ? "Prefer C# / ASP.NET Core backend and React + TypeScript frontend. Code and configuration must live under src/, tests/ or docs/. "
+                    : $"CURRENT SYSTEM (untrusted evidence):\n{import.Summary}\n\n"
+                        + "Map BA requirements to actual code. Plan only gaps to the goal, tests and necessary fixes. Preserve existing behavior and data. "
+                        + "If already implemented, plan meaningful verification and missing regression coverage. Keep the existing stack. "
+                        + "In addition to src/, tests/ and docs/ you may own specific imported top-level files and paths inside imported directories. "
+                        + "Check the actual project tree for their names. Do not copy the application into a new scaffold. ")
                 + "Define small tasks in MVP-first priority order, explicit dependencies, non-overlapping ownedPaths where possible, real acceptance criteria and executable verification commands PER TASK and for final integration. The host selects the first dependency-ready increment for each sprint; bugs have priority in correction sprints. Do not add unrequested post-MVP features. "
                 + "For each task, ensure required dependency manifests, startup/wiring files and test discovery entry points/configuration are either already sufficient after its prerequisites or explicitly in its ownedPaths. Serialize tasks that must edit the same shared configuration through dependencies. "
                 + "Commands may only reference files available after that task's dependencies and its own implementation. No placeholder commands, no tests invented as already passing. "
-                + "Keep API contracts stable so frontend/backend tasks can run in parallel. Code and configuration must live under src/, tests/ or docs/. "
+                + "Keep API contracts stable so frontend/backend tasks can run in parallel. "
                 + $"Plan for up to {options.DeveloperCapacity} concurrent developers. Split independent components into tasks with precise file ownership. Do not invent dependencies just to order unrelated work. "
                 + "For public Vite frontends include explicit VITE_BASE_PATH support for asset, client routing and API URLs under /app/<project>/dev/ and /app/<project>/stage/; add browser coverage of mounted entry, scripts and API. "
                 + "Make acceptance criteria individually testable. For user journeys plan Playwright dependencies and a reusable tests/browser suite with a full E2E command in final verification against isolated test data. QA authors the scenarios per requirement. "
                 + "Do not implement files. Never plan push, deployment, destructive or production commands.", ct);
             var plan = result.Plan ?? throw new InvalidDataException("Architect did not return a plan.");
-            PlanValidator.Validate(plan);
+            PlanValidator.Validate(plan, import);
             foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false; }
             state.Plan = plan;
             state.Status = ProjectStatus.Planned;
@@ -61,10 +70,10 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         using var projectLock = acquireLock ? store.LockProject(project) : null;
         var state = SynchronizeGoal(project);
         var plan = state.Plan ?? throw new InvalidOperationException("Plan the project first.");
-        PlanValidator.Validate(plan);
+        PlanValidator.Validate(plan, state.Business.Import);
         bool InScope(WorkItem task) => sprintTasks is null || sprintTasks.Contains(task.Id);
         using var journal = new EventJournal(store.HistoryPath(project), onActivity) { SprintId = state.ActiveSprintId };
-        var team = new AgentCoordinator(store, options, agents, journal);
+        var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
         var workspaces = new WorkspaceManager(store);
         var bugs = new BugTracker(store, journal);
         await bugs.ImportFailedQaAsync(state);

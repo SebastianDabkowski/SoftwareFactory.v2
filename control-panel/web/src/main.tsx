@@ -12,6 +12,7 @@ import { importProjectCode, type ImportJob, type RuntimeRepair } from './api';
 import { ScenarioReportPanel, TestReportPanel } from './TestReportPanel';
 import { price, shortPrice, tokenMillions, tokens, UsagePanel, UsageSummary } from './UsagePanel';
 import { SettingsPage } from './SettingsPage';
+import { EvalPage, evalPath, type EvalFilters, type EvalReport } from './EvalPage';
 import { AuthGate } from './AuthGate';
 import { ThemePicker, ThemeProvider } from './Theme';
 import { AgentAvatar, FactoryMark } from './AgentArt';
@@ -25,6 +26,7 @@ import './theme.css';
 
 const glyphs = {
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  evals: 'M3 3v18h18M6 15l5-6 4 3 6-8M16 4h5v5',
   logout: 'M10 4H4v16h6M10 12h11m-5-5 5 5-5 5',
   panel: 'M3 6q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2ZM9 4v16',
   refresh: 'M20 5v6h-6M4 19v-6h6M5 9a7.5 7.5 0 0 1 13-3l2 4M4 14l2 4a7.5 7.5 0 0 0 13-3',
@@ -102,7 +104,7 @@ function NotificationToast({ notification, close }: { notification: PanelNotific
   </div>;
 }
 
-function usePolling<T>(path: string | null) {
+function usePolling<T>(path: string | null, interval = 5000) {
   const [snapshot, setSnapshot] = useState<{ path: string; value?: T; error?: string }>({ path: '' });
   const refresh = useRef<() => void>(() => undefined);
   useEffect(() => {
@@ -121,13 +123,13 @@ function usePolling<T>(path: string | null) {
         if (!controller.signal.aborted) setSnapshot(previous => ({ path, value: previous.path === path ? previous.value : undefined, error: errorText(error) }));
       } finally {
         pending = false;
-        if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
+        if (!controller.signal.aborted) timer = setTimeout(poll, interval);
       }
     };
     refresh.current = poll;
     void poll();
     return () => { controller.abort(); clearTimeout(timer); refresh.current = () => undefined; };
-  }, [path]);
+  }, [path, interval]);
   return { value: snapshot.path === path ? snapshot.value : undefined, error: snapshot.path === path ? snapshot.error : undefined, refresh };
 }
 
@@ -138,6 +140,7 @@ const nav = [
   { path: '#/', label: 'Przegląd', icon: 'overview' },
   { path: '#/projects', label: 'Projekty', icon: 'projects' },
   { path: '#/agents', label: 'Agenty', icon: 'agents' },
+  { path: '#/evals', label: 'Oceny agentów', icon: 'evals' },
   { path: selfFixHistoryPath, label: 'Historia Self Fix', icon: 'clock' },
   { path: '#/settings', label: 'Ustawienia', icon: 'settings' },
 ] as const;
@@ -149,7 +152,7 @@ function useRoute() {
     return () => window.removeEventListener('hashchange', change);
   }, []);
   const match = /^#\/projects\/([a-z0-9_-]+)$/i.exec(hash);
-  return { page: hash === selfFixHistoryPath ? 'selfFixHistory' : hash === '#/settings' ? 'settings' : hash === '#/agents' ? 'agents' : hash === '#/projects' || match ? 'projects' : 'overview', name: match?.[1] };
+  return { page: hash === selfFixHistoryPath ? 'selfFixHistory' : hash === '#/settings' ? 'settings' : hash === '#/agents' ? 'agents' : hash === '#/evals' ? 'evals' : hash === '#/projects' || match ? 'projects' : 'overview', name: match?.[1] };
 }
 
 function App({ account, logout }: { account: Account; logout: () => Promise<void> }) {
@@ -160,6 +163,8 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
     overview.value && !overview.value.agentActivity?.progress ? '/agent-activity' : null);
   const server = usePolling<ServerMetrics>(page === 'overview' && !name ? '/server-metrics' : null);
   const detail = usePolling<ProjectDetail>(name ? `/projects/${encodeURIComponent(name)}` : null);
+  const [evalFilters, setEvalFilters] = useState<EvalFilters>({ mode: 'online', days: 30, role: '', project: '', model: '' });
+  const evals = usePolling<EvalReport>(page === 'evals' ? evalPath(evalFilters) : null, 15000);
   const [modal, setModal] = useState<{ action: Action; name?: string }>();
   const [notification, setNotification] = useState<PanelNotification>();
   const [submittedJob, setSubmittedJob] = useState<Job>();
@@ -197,7 +202,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
   const [collapsed, setCollapsed] = useState(false);
   const recentlyUpdated = data?.projects.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 5);
   const signOut = () => logout().catch(err => notify('Nie udało się wylogować', errorText(err), 'error'));
-  const stage = name ? 'Szczegóły projektu' : page === 'selfFixHistory' ? 'Historia Self Fix' : page === 'settings' ? 'Ustawienia' : page === 'agents' ? 'Agenty' : page === 'projects' ? 'Projekty' : 'Przegląd';
+  const stage = name ? 'Szczegóły projektu' : page === 'selfFixHistory' ? 'Historia Self Fix' : nav.find(item => item.icon === page)?.label;
   const create = () => setModal({ action: 'create' });
   return <div className={collapsed ? 'app-shell collapsed' : 'app-shell'}>
     <a className="skip" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>Przejdź do treści</a>
@@ -237,7 +242,7 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
           <ThemePicker />
           <span className="connection"><span className={`dot ${data && !overview.error ? 'online' : ''}`} />{overview.error ? 'Brak połączenia' : data ? `Odczyt o ${time(data.sampledAt)}` : 'Łączenie…'}</span>
           <button className="plain-icon refresh" title="Odśwież dane" aria-label="Odśwież dane" onClick={() => {
-            overview.refresh.current(); bridge.refresh.current(); server.refresh.current(); detail.refresh.current();
+            overview.refresh.current(); bridge.refresh.current(); server.refresh.current(); detail.refresh.current(); evals.refresh.current();
           }}><Icon name="refresh" size={17}/></button>
         </div>
       </header>
@@ -263,7 +268,8 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
               detail.refresh.current(); overview.refresh.current();
             }} />
             : !detail.error && <p className="empty">Wczytuję projekt…</p>}
-        </> : page === 'selfFixHistory' ? <SelfFixHistoryPage notify={notify} /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
+        </> : page === 'evals' ? <EvalPage filters={evalFilters} change={setEvalFilters} data={evals.value} error={evals.error} />
+          : page === 'selfFixHistory' ? <SelfFixHistoryPage notify={notify} /> : page === 'settings' ? <SettingsPage account={account} onModelsSaved={() => overview.refresh.current()} /> : <>
           <div className="page-head"><div>
             <h1>{page === 'overview' ? 'Centrum operacyjne' : stage}</h1>
             {page === 'agents' && data && <p className="subtitle agent-counts">

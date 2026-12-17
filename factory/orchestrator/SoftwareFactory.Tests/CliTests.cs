@@ -7,6 +7,25 @@ namespace SoftwareFactory.Tests;
 public sealed class CliTests
 {
     [Fact]
+    public async Task EvaluationDefaultsToReplayAndUnattendedStartNeverGrantsLiveConsent()
+    {
+        using var f = new Fixture();
+        File.WriteAllText(Path.Combine(f.Store.Root, "factory.json"), Json.Serialize(new FactoryOptions
+        {
+            AllowUnattendedStart = true, PiExecutable = "no-paid-model"
+        }));
+        var denied = await InvokeAsync(f.Store.Root, "eval", "--live", "--root", f.Store.Root);
+        Assert.Equal(1, denied.ExitCode);
+        Assert.Contains("requires --allow-exec", denied.Output);
+        Assert.False(Directory.Exists(Path.Combine(f.Store.Root, "evals")));
+        var replay = await InvokeAsync(f.Store.Root, "eval", "--root", f.Store.Root);
+        Assert.True(replay.ExitCode == 0, replay.Output);
+        var history = Path.Combine(f.Store.Root, "evals", "results");
+        Assert.False(File.Exists(Path.Combine(history, "live.jsonl")));
+        Assert.Equal(6, File.ReadAllLines(Path.Combine(history, "test.jsonl")).Length);
+    }
+
+    [Fact]
     public async Task StagePrepareCreatesReadableReleaseAndRequiresExecutionConsentForRun()
     {
         using var f = new Fixture();

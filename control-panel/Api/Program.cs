@@ -57,6 +57,7 @@ builder.Services.AddRateLimiter(options =>
 });
 builder.Services.AddSingleton(new FactoryStore(root));
 builder.Services.AddSingleton<FactoryView>();
+builder.Services.AddSingleton<AgentEvalDashboard>();
 builder.Services.AddSingleton<ProjectUsage>();
 builder.Services.AddSingleton<ServerMetrics>();
 builder.Services.AddSingleton<ScopeApproval>();
@@ -96,6 +97,7 @@ PanelAuth.Map(api);
 api.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 api.MapGet("/server-metrics", (ServerMetrics metrics) => Results.Ok(metrics.Sample()));
 api.MapGet("/self-fix/history", () => Results.Ok(FactoryView.ReadSelfFixHistory()));
+AgentEvalDashboard.Map(api);
 api.MapGet("/overview", async (FactoryView view, CancellationToken ct) =>
     Results.Ok(await view.OverviewAsync(cli is not null, ct)));
 api.MapGet("/settings/snyk", (HttpContext context, FactoryStore store) =>

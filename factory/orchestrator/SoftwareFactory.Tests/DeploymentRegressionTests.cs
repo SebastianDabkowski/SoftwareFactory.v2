@@ -88,7 +88,15 @@ public sealed class DeploymentRegressionTests
         var task = Assert.Single(result.Plan!.Tasks, t => t.IsRepair);
         Assert.Equal(Repair, task.Id);
         Assert.Equal(WorkStatus.Failed, task.Status);
-        Assert.Equal(new[] { "src/task-101", Spec }, task.OwnedPaths);
+        // The shared browser suite is granted by the host. The repair itself only owns the original source and failed spec.
+        Assert.Equal(new[] { "src/task-101", Spec, "tests/browser" }, task.OwnedPaths);
+        Assert.Contains("tests/browser", task.PreGrantedPaths);
+        var evaluations = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), AgentEvalHistory.FileName))
+            .Select(Json.Parse<AgentEvalSample>).Where(sample => sample.TaskId == Repair);
+        var delivery = Assert.Single(evaluations, sample => sample.Purpose == "implementation-verification");
+        Assert.Equal("Developer", delivery.Role);
+        Assert.Equal("fail", delivery.Outcome);
+        Assert.Contains("hosta", Assert.Single(delivery.Checks).Label);
         Assert.Equal(new[] { "task-101" }, task.DependsOn);
         Assert.Contains("sprint-0001", result.Bugs[0].SprintIds);
         Assert.Equal(before.Bugs[0].Description, result.Bugs[0].Description);

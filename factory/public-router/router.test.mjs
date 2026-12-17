@@ -77,6 +77,13 @@ test('routes active project frontend and API; rejects stopped and untrusted targ
     assert.equal(await (await fetch(base + '/app/CRM-v1/dev/foo')).text(), 'frontend:/app/CRM-v1/dev/foo');
     assert.equal(await (await fetch(base + '/app/CRM-v1/dev/api/tasks')).text(), 'backend:/api/tasks');
     delete state.runtime.publicBasePath; await save();
+    const split = { project: state.name, runtime: { ...state.runtime, sessionId: 'b'.repeat(32) },
+      services: state.deployment.plan.services, preserveBasePath: true };
+    await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(split));
+    assert.equal(await (await fetch(base + '/app/CRM-v1/dev/invoices')).text(), 'frontend:/app/CRM-v1/dev/invoices');
+    const apiCheck = await fetch(base + '/app/CRM-v1/dev/api/health?qa=1');
+    assert.equal(await apiCheck.text(), 'backend:/api/health?qa=1');
+    assert.equal(apiCheck.headers.get('x-factory-qa-session'), split.runtime.sessionId);
     const preview = { project: 'CRM-v1', runtime: { status: 'running', sessionId: 'a'.repeat(32), urls: [`http://127.0.0.1:${apiPort}/`] },
       services: [{ name: 'frontend', healthUrl: `http://127.0.0.1:${apiPort}/` }], preserveBasePath: true };
     await writeFile(path.join(dir, 'qa-runtime.json'), JSON.stringify(preview));

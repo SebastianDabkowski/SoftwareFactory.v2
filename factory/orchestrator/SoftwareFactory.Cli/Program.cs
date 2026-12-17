@@ -22,6 +22,7 @@ internal static class FactoryCli
             var allowed = command switch
             {
                 "init" or "agents" => new[] { "root" },
+                "eval" => ["root", "live", "allow-exec"],
                 "doctor" => ["root", "docker", "repair"],
                 "create" => ["root", "project", "goal", "goal-file"],
                 "plan" => ["root", "project", "file"],
@@ -68,6 +69,22 @@ internal static class FactoryCli
             var ct = cancellation.Token;
             switch (command)
             {
+                case "eval":
+                    var live = flags.ContainsKey("live");
+                    if (live && !flags.ContainsKey("allow-exec"))
+                        throw new InvalidOperationException("Live evaluation consumes model tokens and requires --allow-exec.");
+                    Console.WriteLine(live ? "Testy na modelach Pi (zużywają tokeny)." : "Testy regresji z symulowanymi odpowiedziami, bez wywołań AI.");
+                    var samples = await AgentEvalScenarios.RunAsync(store, options, live, ct);
+                    await AgentEvalHistory.SaveTestsAsync(store, live, samples, ct);
+                    foreach (var sample in samples)
+                    {
+                        Console.WriteLine($"{sample.Role} / {sample.TaskId}  {sample.Outcome}");
+                        foreach (var check in sample.Checks.Where(check => !check.Passed))
+                            Console.WriteLine($"  - {check.Label}");
+                    }
+                    var passed = samples.Count(sample => sample.Outcome == "pass");
+                    Console.WriteLine($"Zaliczone: {passed}/{samples.Count}. Wyniki w panelu → Oceny agentów.");
+                    return passed > 0 && passed == samples.Count ? 0 : 2;
                 case "create":
                     var name = Required(flags, "project");
                     if (flags.ContainsKey("goal") && flags.ContainsKey("goal-file")) throw new ArgumentException("Specify only one of --goal or --goal-file.");
@@ -472,7 +489,7 @@ internal static class FactoryCli
         {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"Expected --option, got: {args[i]}");
             var key = args[i][2..];
-            var value = key is "allow-exec" or "retry-failed" or "sync" or "foreground" or "no-log-agent" or "watch-logs" or "messages" or "tokens" or "docker" or "repair" ? null
+            var value = key is "allow-exec" or "retry-failed" or "sync" or "foreground" or "no-log-agent" or "watch-logs" or "messages" or "tokens" or "docker" or "repair" or "live" ? null
                 : ++i < args.Length && !args[i].StartsWith("--", StringComparison.Ordinal) ? args[i]
                 : throw new ArgumentException($"Missing value: --{key}");
             if (!flags.TryAdd(key, value)) throw new ArgumentException($"Duplicate option: --{key}");
@@ -592,6 +609,8 @@ internal static class FactoryCli
                                          Interactive consent; application supervisor in a separate console/process
 
         init [--root <factory>]          Initialize config and agent roles (no overwrite)
+        eval                            Run simulated agent regression scenarios without model calls
+        eval --live --allow-exec        Test actual agents with synthetic tasks (consumes tokens)
         create <project> [--goal "..."]  Optional initial goal, or --goal-file path
         start [project] [--allow-exec]   Full pipeline; prompts unless --allow-exec or allowUnattendedStart is set
               [--parallel 1..5] [--max-sprints 1..20] [--tasks-per-sprint 6]

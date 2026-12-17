@@ -40,6 +40,27 @@ public sealed class EventJournal(string directory, Action<string>? onActivity = 
         if (kind is not ("pi.event" or "pi.stderr" or "token.usage")) onActivity?.Invoke($"[{(SprintId is null ? taskId : SprintId + "/" + taskId)}] {agent}: {kind}");
     }
 
+    // Observe only. Neither a grader issue nor a locked/damaged sidecar can change a project decision.
+    internal async Task ObserveAsync(Func<AgentEvalSample> evaluate)
+    {
+        try
+        {
+            var sample = evaluate();
+            await _gate.WaitAsync();
+            try
+            {
+                Directory.CreateDirectory(directory);
+                var path = FactoryStore.SafePath(directory, AgentEvalHistory.FileName);
+                await File.AppendAllTextAsync(path, AgentEvalHistory.Line(sample));
+            }
+            finally { _gate.Release(); }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning("Agent evaluation unavailable ({0}).", ex.GetType().Name);
+        }
+    }
+
     internal async Task SaveTestRunAsync(TestRunEvidence report)
     {
         await _gate.WaitAsync();

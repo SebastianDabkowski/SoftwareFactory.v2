@@ -241,7 +241,7 @@ after(async () => {
 });
 
 test('projects and reports require login, invites are single-use, admin can revoke access, and password change revokes sessions', async () => {
-  for (const path of ['/overview', '/projects/sample-app', '/projects/sample-app/stage-admin', '/projects/sample-app/code-quality', '/projects/sample-app/tasks/task-050/code-quality', '/admin/accounts', '/settings/snyk', '/admin/agent-models', '/admin/public-origin']) {
+  for (const path of ['/overview', '/evals?mode=online&days=7', '/projects/sample-app', '/projects/sample-app/stage-admin', '/projects/sample-app/code-quality', '/projects/sample-app/tasks/task-050/code-quality', '/admin/accounts', '/settings/snyk', '/admin/agent-models', '/admin/public-origin']) {
     assert.equal((await rawFetch(api + '/api' + path, { headers: { 'X-Factory-Token': 'discarded-legacy-token' } })).status, 401);
   }
   assert.deepEqual(await (await rawFetch(api + '/api/auth/session')).json(), { account: null });
@@ -263,6 +263,7 @@ test('projects and reports require login, invites are single-use, admin can revo
   assert.deepEqual((await race[index].json()).account, { username, isAdmin: false, enabled: true });
   const readAs = (path, session = cookie) => rawFetch(api + '/api' + path, { headers: { Cookie: session } });
   assert.equal((await readAs('/projects/sample-app/code-quality')).status, 200);
+  assert.equal((await readAs('/evals?mode=online&days=7')).status, 200);
   assert.equal((await readAs('/projects/sample-app/stage-admin')).status, 403);
   assert.equal((await post('/projects/sample-app/display-name', { displayName: 'Nieautoryzowana zmiana' }, cookie)).status, 403);
   assert.equal((await readAs('/admin/accounts')).status, 403);
@@ -294,6 +295,87 @@ test('projects and reports require login, invites are single-use, admin can revo
   assert.equal((await login(newPassword)).status, 200);
   await post('/auth/logout', {}, current);
   assert.equal((await readAs('/overview', current)).status, 401);
+});
+
+test('agent evals CLI replay arrives in the panel without mixing project or live model results', async () => {
+  for (const role of ['reviewer', 'qa']) await writeFile(join(root, 'agents', role + '.md'), 'Read-only fixture');
+  execFileSync('dotnet', [cliDll, 'eval', '--root', root], { encoding: 'utf8' });
+  const report = await (await fetch(api + '/api/evals?mode=test')).json();
+  assert.equal(report.partial, false);
+  assert.equal(report.recent.length, 6);
+  assert.equal(report.trend.reduce((total, day) => total + day.passed, 0), 6);
+  assert.ok(report.recent.every(row => row.project === null && row.outcome === 'pass' && row.id));
+  assert.equal((await (await fetch(api + '/api/evals?mode=live')).json()).recent.length, 0);
+  assert.equal((await fetch(api + '/api/evals?mode=live&project=sample-app')).status, 400);
+  assert.equal((await fetch(api + '/api/evals?mode=test&model=invalid')).status, 400);
+  assert.equal((await fetch(api + '/api/evals?mode=live&model=bad%20model')).status, 400);
+  assert.equal((await fetch(api + '/api/evals?days=365')).status, 400);
+});
+
+test('agent evals dashboard separates modes, renders daily trends and exposes criteria on desktop and phone',
+  { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  const sample = (days, outcome, role = 'Reviewer') => ({
+    id: randomBytes(16).toString('hex'), at: new Date(Date.now() - days * 86400000).toISOString(),
+    role, taskId: 'task-001', purpose: role === 'Qa' ? 'qa' : 'code-review', outcome, model: 'model-v2',
+    checks: [{ label: 'Poprawna struktura odpowiedzi', passed: outcome === 'pass' }],
+  });
+  const lines = rows => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+  const history = join(root, 'projects', 'sample-app', '.factory', 'history', 'agent-evals.jsonl');
+  await writeFile(history, lines([sample(0, 'fail'), sample(1, 'pass'), sample(2, 'error'), sample(3, 'skip'),
+    { ...sample(4, 'pass', 'Qa'), model: 'vendor/other+v1' }, sample(20, 'pass')]));
+  await mkdir(join(root, 'evals', 'results'), { recursive: true });
+  await writeFile(join(root, 'evals', 'results', 'test.jsonl'), lines([sample(0, 'pass')]) + '{"partial":');
+  try {
+    for (const width of [1440, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 360 ? 'dark' : 'light' });
+      page.setDefaultTimeout(5000);
+      await gotoAsAdmin(page, api);
+      await page.getByRole('navigation').getByRole('link', { name: 'Oceny agentów' }).click();
+      const score = page.locator('.eval-score strong');
+      await page.locator('.eval-score strong', { hasText: '75%' }).waitFor();
+      assert.equal(await page.locator('.eval-point').count(), 4);
+      assert.ok(await page.locator('.eval-tick span').evaluateAll(ticks =>
+        ticks.every(label => label.getBoundingClientRect().height < 20)));
+      const day = page.getByRole('slider', { name: 'Dzienny wynik ocen' });
+      await day.press('End');
+      assert.match(await day.getAttribute('aria-valuetext'), /, 0%,/);
+      await day.press('ArrowLeft');
+      assert.match(await day.getAttribute('aria-valuetext'), /, 100%,/);
+      await page.getByRole('button', { name: '90 dni', exact: true }).click();
+      await page.locator('.eval-plot input[max="89"]').waitFor();
+      await day.press('End');
+      await page.getByRole('button', { name: '7 dni', exact: true }).click();
+      await page.locator('.eval-score strong', { hasText: '66,7%' }).waitFor();
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await page.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'evals-' + width + '.png'), fullPage: true });
+      await page.getByRole('combobox', { name: 'Projekt' }).selectOption('sample-app');
+      const models = page.getByRole('combobox', { name: 'Model' });
+      await models.selectOption('vendor/other+v1');
+      await page.locator('.eval-score strong', { hasText: '100%' }).waitFor();
+      assert.equal(await page.locator('.eval-point').count(), 1);
+      assert.equal(await page.locator('.eval-recent details').count(), 1);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await models.selectOption('');
+      await page.locator('.eval-score strong', { hasText: '66,7%' }).waitFor();
+      await page.locator('.eval-role', { hasText: 'Reviewer' }).click();
+      await page.locator('.eval-score strong', { hasText: '50%' }).waitFor();
+      await page.getByLabel('Tylko niezaliczone i błędy').check();
+      assert.equal(await page.locator('.eval-recent details').count(), 2);
+      await page.locator('.eval-recent summary', { hasText: 'Nie zaliczono' }).click();
+      await page.locator('.eval-recent details[open]').getByText(/Poprawna struktura odpowiedzi/).waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.getByRole('button', { name: 'Testy offline' }).click();
+      await page.getByText(/Historia jest niepełna/).waitFor();
+      assert.equal(await score.innerText(), '100%');
+      await page.getByRole('button', { name: 'Testy z modelem' }).click();
+      await page.getByText('Brak ocen w wybranym okresie').waitFor();
+      await page.getByRole('button', { name: 'Wyczyść filtry' }).click();
+      await page.getByText(/--live --allow-exec/).waitFor();
+      await page.close();
+    }
+  } finally { await browser.close(); }
 });
 
 test('server metrics require login and report actual capacity and CPU samples', async () => {

@@ -15,6 +15,7 @@ var store = new FactoryStore(Environment.GetEnvironmentVariable("FACTORY_ROOT") 
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.WebHost.ConfigureKestrel(server => server.ListenHandle(3));
 builder.Services.AddSingleton(store);
+builder.Services.AddSingleton<AgentEvalDashboard>();
 builder.Services.AddRateLimiter(options =>
 {
     ProjectCodeArchive.ConfigureLimits(options);
@@ -22,7 +23,9 @@ builder.Services.AddRateLimiter(options =>
 });
 var app = builder.Build();
 app.UseRateLimiter();
-ProjectCodeArchive.Map(app.MapGroup("/api"));
+var api = app.MapGroup("/api");
+ProjectCodeArchive.Map(api);
+AgentEvalDashboard.Map(api);
 var gate = new SemaphoreSlim(1);
 ActivitySnapshot? cached = null;
 app.MapGet("/api/agent-activity", async (HttpContext context, CancellationToken ct) =>

@@ -95,7 +95,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
             catch (SocketException) { }
         }
         foreach (var service in services.Where(FrontendMount.IsFrontend))
-            await PrepareViteAsync(workspace, service.Command, commands, ct);
+            if (ViteLaunch.Matches(service.Command))
+                await EnsureViteAsync(workspace, service.Command.WorkingDirectory, commands, ct);
         // A combined API/SPA server serves generated files. Restored backend-only
         // candidates omit both dist and node_modules. Build only the configured mount
         // inside the candidate, before exposing preview data or bootstrap credentials.
@@ -240,26 +241,14 @@ public sealed class QaPreviewHost : IAsyncDisposable
         published = true;
     }
 
-    private async Task PrepareViteAsync(string workspace, CommandSpec launch, ICommandRunner commands, CancellationToken ct)
-    {
-        const string entry = "node_modules/vite/bin/vite.js";
-        if (!Path.GetFileNameWithoutExtension(launch.FileName).Equals("node", StringComparison.OrdinalIgnoreCase)
-            || launch.Arguments.FirstOrDefault() is not (entry or "./" + entry)) return;
-
-        await EnsureViteAsync(workspace, launch.WorkingDirectory, commands, ct);
-    }
-
     private async Task EnsureViteAsync(string workspace, string workingDirectory, ICommandRunner commands, CancellationToken ct)
     {
-        const string entry = "node_modules/vite/bin/vite.js";
         var directory = FactoryStore.SafePath(workspace, workingDirectory);
-        var vite = FactoryStore.SafePath(directory, entry);
+        var vite = FactoryStore.SafePath(directory, ViteLaunch.Entry);
         if (File.Exists(vite)) return;
 
         // A restored candidate carries tracked source, without the generated node_modules directory.
-        if (!File.Exists(FactoryStore.SafePath(directory, "package.json"))
-            || !(File.Exists(FactoryStore.SafePath(directory, "package-lock.json"))
-                || File.Exists(FactoryStore.SafePath(directory, "npm-shrinkwrap.json"))))
+        if (!ViteLaunch.CanRestore(directory))
             throw new IOException($"QA preview cannot restore Vite dependencies in {workingDirectory}: package.json and an npm lockfile are required.");
 
         var install = new CommandSpec("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
@@ -270,7 +259,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
             var output = Redact(result.Output);
             throw new IOException($"QA preview npm ci failed in {workingDirectory} (exit {result.ExitCode}). {output[^Math.Min(output.Length, 2000)..]}");
         }
-        if (!File.Exists(FactoryStore.SafePath(directory, entry)))
+        if (!File.Exists(FactoryStore.SafePath(directory, ViteLaunch.Entry)))
             throw new IOException($"QA preview npm ci finished in {workingDirectory}, but Vite is missing from the installed dependencies.");
     }
 

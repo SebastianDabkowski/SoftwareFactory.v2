@@ -4,6 +4,7 @@
 .artifacts/
 factory/projects/*/
 factory/workspaces/*/
+factory/evals/results/
 factory/.secrets/
 !factory/projects/.gitkeep
 !factory/workspaces/.gitkeep

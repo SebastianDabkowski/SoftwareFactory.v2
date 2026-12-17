@@ -2,6 +2,7 @@ namespace SoftwareFactory.Core;
 
 public static class DeploymentValidator
 {
+    internal const int MaxStartupSeconds = 300;
     public const string LaunchHarnessFile = "scripts/verify-launch.mjs";
     public static readonly string[] RequiredFiles = ["scripts/start.ps1", "scripts/test.ps1", "scripts/start.sh", "scripts/test.sh", "docs/run.md"];
 
@@ -49,9 +50,13 @@ public static class DeploymentValidator
         var ports = new HashSet<int>();
         foreach (var service in plan.Services)
         {
+            if (service is null || string.IsNullOrWhiteSpace(service.Name))
+                throw new InvalidDataException("Every deployment service requires a name.");
             FactoryStore.ValidateId(service.Name);
-            if (!names.Add(service.Name) || service.StartupTimeoutSeconds is < 1 or > 300)
-                throw new InvalidDataException("Invalid or duplicate service name/startup timeout.");
+            if (!names.Add(service.Name))
+                throw new InvalidDataException($"Duplicate service name '{service.Name}' (names are case-insensitive).");
+            if (service.StartupTimeoutSeconds is < 1 or > MaxStartupSeconds)
+                throw new InvalidDataException($"Service '{service.Name}': startupTimeoutSeconds={service.StartupTimeoutSeconds} must be in 1..{MaxStartupSeconds}.");
             PlanValidator.ValidateCommands([service.Command]);
             var executable = Path.GetFileName(service.Command.FileName);
             if (executable.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || executable.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
@@ -122,8 +127,7 @@ public static class DeploymentValidator
             || option.Equals("--pathbase", StringComparison.OrdinalIgnoreCase)
             || (option.StartsWith("--", StringComparison.Ordinal) && option.EndsWith("_PATH_BASE", StringComparison.OrdinalIgnoreCase)))
             return true;
-        return option == "--base" && Path.GetFileNameWithoutExtension(service.Command.FileName).Equals("node", StringComparison.OrdinalIgnoreCase)
-            && service.Command.Arguments[0].Replace('\\', '/') is "node_modules/vite/bin/vite.js" or "./node_modules/vite/bin/vite.js";
+        return option == "--base" && ViteLaunch.Matches(service.Command);
     }
 
     internal static bool IsTestWrapper(CommandSpec command, bool windows)

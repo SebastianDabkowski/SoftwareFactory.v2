@@ -4,26 +4,24 @@ public static class PlanValidator
 {
     public static void Validate(FactoryPlan plan, ImportAnalysis? import = null)
     {
+        ValidateOutline(plan);
+        foreach (var task in plan.Tasks) ValidateDetails(task, import);
+    }
+
+    internal static void ValidateOutline(FactoryPlan plan)
+    {
         if (string.IsNullOrWhiteSpace(plan.Architecture) || plan.Tasks is not { Count: > 0 and <= 100 })
             throw new InvalidDataException("A plan requires architecture and 1-100 tasks.");
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var task in plan.Tasks)
         {
+            if (task is null || string.IsNullOrWhiteSpace(task.Id) || string.IsNullOrWhiteSpace(task.Title)
+                || task.DependsOn is null || task.DependsOn.Any(string.IsNullOrWhiteSpace))
+                throw new InvalidDataException("A plan requires a task ID, title and valid dependencies for every task.");
             FactoryStore.ValidateId(task.Id);
             if (task.Id.Equals("business", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("deployment", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("sprint-planning", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Reserved stage identifier: {task.Id}");
             if (!ids.Add(task.Id)) throw new InvalidDataException($"Duplicate task: {task.Id}");
-            if (string.IsNullOrWhiteSpace(task.Title) || string.IsNullOrWhiteSpace(task.Description)
-                || task.AcceptanceCriteria is not { Count: > 0 } || task.AcceptanceCriteria.Any(string.IsNullOrWhiteSpace)
-                || task.OwnedPaths is not { Count: > 0 } || task.DependsOn is null)
-                throw new InvalidDataException($"Incomplete task: {task.Id}");
-            foreach (var path in task.OwnedPaths)
-            {
-                if (!IsTaskPath(path) && !(import is not null && IsImportedTaskPath(path, import)))
-                    throw new InvalidDataException($"Task {task.Id} must own explicit src/, tests/ or docs/ paths (not factory metadata): {path}");
-                _ = FactoryStore.SafePath(Path.GetTempPath(), path);
-            }
-            ValidateCommands(task.Verification);
         }
         var visited = new HashSet<string>();
         var active = new HashSet<string>();
@@ -42,6 +40,21 @@ public static class PlanValidator
         }
         foreach (var task in plan.Tasks) Visit(task);
         ValidateCommands(plan.Verification);
+    }
+
+    internal static void ValidateDetails(WorkItem task, ImportAnalysis? import)
+    {
+        if (string.IsNullOrWhiteSpace(task.Description)
+            || task.AcceptanceCriteria is not { Count: > 0 } || task.AcceptanceCriteria.Any(string.IsNullOrWhiteSpace)
+            || task.OwnedPaths is not { Count: > 0 })
+            throw new InvalidDataException($"Incomplete task: {task.Id}");
+        foreach (var path in task.OwnedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !IsTaskPath(path) && !(import is not null && IsImportedTaskPath(path, import)))
+                throw new InvalidDataException($"Task {task.Id} must own explicit src/, tests/ or docs/ paths (not factory metadata): {path}");
+            _ = FactoryStore.SafePath(Path.GetTempPath(), path);
+        }
+        ValidateCommands(task.Verification);
     }
 
     public static void ValidateCommands(List<CommandSpec> commands)

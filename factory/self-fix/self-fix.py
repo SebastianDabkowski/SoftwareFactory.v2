@@ -237,6 +237,18 @@ def model_flags(config):
     return flags
 
 
+def repair_flags(flags, timeouts):
+    """Reduce only the repair call's reasoning budget after a repair timeout."""
+    if not timeouts or "--thinking" not in flags:
+        return flags
+    levels = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+    index = flags.index("--thinking") + 1
+    ceiling = "medium" if timeouts == 1 else "low"
+    if flags[index] not in levels or levels.index(flags[index]) <= levels.index(ceiling):
+        return flags
+    return [*flags[:index], ceiling, *flags[index + 1:]]
+
+
 def write_status(cache, enabled, phase, outcome=None, incident=None):
     now = datetime.now(timezone.utc)
     finished = phase == "waiting"
@@ -258,6 +270,10 @@ def write_status(cache, enabled, phase, outcome=None, incident=None):
     temporary.replace(cache / "status.json")
 
 
+class ModelTimeout(subprocess.TimeoutExpired):
+    """Distinguish a read-only Pi timeout from git, verification and deployment timeouts."""
+
+
 def ask_self_fix(source, flags, env, prompt, evidence):
     instructions = (
         "You are Self Fix for Software Factory. Inspect the checked-out factory source using read-only tools. "
@@ -265,11 +281,19 @@ def ask_self_fix(source, flags, env, prompt, evidence):
         "Preserve permissions, provider safeguards and verification. "
         "Never change a project's files, run commands, or publish code. Return only a JSON object."
     )
-    output = run([os.environ.get("SELF_FIX_PI", "pi"), "--mode", "json", "--no-session",
-                  "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
-                  "--tools", "read,grep,find,ls", *flags, "-p",
-                  f"{instructions}\n{prompt}\nEvidence: {json.dumps(evidence, ensure_ascii=False)}"],
-                 source, env=env, timeout=300)
+    retry = evidence.get("retryAfterTimeout", False)
+    if retry:
+        instructions += (" A previous call timed out. Use the completed steps in the evidence. "
+                         "Limit inspection to relevant files, avoid repeated searches and answer concisely.")
+    timeout = 600 if retry else 480
+    try:
+        output = run([os.environ.get("SELF_FIX_PI", "pi"), "--mode", "json", "--no-session",
+                      "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
+                      "--tools", "read,grep,find,ls", *flags, "-p",
+                      f"{instructions}\n{prompt}\nEvidence: {json.dumps(evidence, ensure_ascii=False)}"],
+                     source, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ModelTimeout("pi", timeout) from None
     messages = [json.loads(line) for line in output.splitlines() if line.strip()]
     final = next(event["message"] for event in reversed(messages)
                  if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant")
@@ -322,6 +346,19 @@ def propose_repair(root, source, incident, env, report, decision=None):
     flags = model_flags(read_settings(root))
     evidence = {"project": project, "sprint": sprint, "task": task, "attempt": attempts,
                 "category": category, **read_evidence(root, incident)}
+    if ("MODULE_NOT_FOUND" in evidence["error"]
+            and "node_modules/vite/bin/vite.js" in evidence["error"].replace("\\", "/")):
+        evidence["dependencyCheck"] = (
+            "Check the Node entry point in the service command, including options before the script. "
+            "Inspect ViteLaunch.cs and QaPreviewHost.cs for locked dependency restoration in QA workspaces. "
+            "Distinguish a missing Vite executable from a missing module imported by the application.")
+    elif category == "qa-preview":
+        evidence["routingCheck"] = (
+            "Check factory/public-router/router.mjs before attributing a proxy objection to application code. "
+            "For separate frontend and backend services the QA router forwards /app/<project>/dev/api/... "
+            "directly to backend /api/... without Vite. Verify the actual client URL and server route.")
+    if decision.get("retryAfterTimeout"):
+        evidence["retryAfterTimeout"] = True
     rework = task not in ("sprint", "deployment") and re.fullmatch(
         r"Rework conflict: .+ changed in the accepted project\. Inspect the rejected workspace before retrying\.",
         evidence["error"])
@@ -410,7 +447,12 @@ def propose_repair(root, source, incident, env, report, decision=None):
         return None, f"{safe_text(diagnosis, 200)} Następny krok — {safe_text(plan, 195)}", None
 
     report("repairing")
-    result = ask_self_fix(source, flags, env,
+    repair_timeouts = decision.get("repairTimeouts", 0)
+    if repair_timeouts:
+        evidence["repairRetry"] = (
+            "Reuse the completed diagnosis and plan. Inspect just the source and tests needed to check the plan. "
+            "Produce the smallest correct diff and a focused regression test. Avoid unrelated refactoring.")
+    result = ask_self_fix(source, repair_flags(flags, repair_timeouts), env,
         "Step 3. Implement the factory plan as a standard git unified diff in the patch string and explain the "
         "change briefly in Polish in the summary field. Include regression coverage. Modify only orchestrator C# "
         "sources/tests, factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
@@ -656,6 +698,15 @@ def repair(incident, root, candidate_path, report, decision=None):
         return "resumed"
 
 
+def save_model_retry(path, decision, timeouts):
+    # Never persist raw prompts, process output, credentials or generated patches.
+    fields = ("base", "diagnosis", "owner", "plan", "lastFailure")
+    saved = {k: decision[k] for k in fields if k in decision}
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"decision": saved, "timeouts": timeouts}), encoding="utf-8")
+    temporary.replace(path)
+
+
 def main():
     root = Path(os.environ["SELF_FIX_FACTORY_ROOT"])
     cache = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/softwarefactory-self-fix"))
@@ -716,7 +767,13 @@ def main():
                 coordinates = " / ".join(map(str, current))
                 phase = "preparing"
                 failure_summary = None
-                decision = {}
+                checkpoint = cache / f"model-retry-{key}.json"
+                decision, timeouts = {}, {}
+                if checkpoint.is_file():
+                    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                    decision, timeouts = saved["decision"], saved["timeouts"]
+                    decision["retryAfterTimeout"] = True
+                    decision["repairTimeouts"] = timeouts.get("repairing", 0)
 
                 def report(next_phase):
                     nonlocal phase
@@ -735,6 +792,18 @@ def main():
                     except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
                         detail = failure_detail(error, phase)
                         decision["lastFailure"] = f"{phase}: {detail}"
+                        if isinstance(error, ModelTimeout):
+                            # A new timer invocation gets a fresh systemd time budget. repair()
+                            # checks the live source revision before reusing completed steps.
+                            timeouts[phase] = timeouts.get(phase, 0) + 1
+                            print(f"Self Fix {phase} timeout {timeouts[phase]}/3: {detail}", flush=True)
+                            if timeouts[phase] < 3:
+                                save_model_retry(checkpoint, decision, timeouts)
+                                outcome = "detected"
+                                return
+                            outcome = "failed"
+                            failure_summary = f"Trzy przekroczenia czasu na etapie {phase}. {detail}"
+                            break
                         print(f"Self Fix attempt {attempt}/3 failed: {phase} {detail}", file=sys.stderr, flush=True)
                         if attempt == 3:
                             outcome = "failed"
@@ -747,6 +816,7 @@ def main():
                 temporary = receipt.with_suffix(".tmp")
                 temporary.write_text(outcome, encoding="utf-8")
                 temporary.replace(receipt)
+                checkpoint.unlink(missing_ok=True)
         except Exception:
             outcome = "failed"
             raise

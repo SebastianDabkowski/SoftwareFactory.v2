@@ -104,7 +104,7 @@ public sealed class RuntimeLogMonitor(FactoryStore store, FactoryOptions options
         var request = new AgentRequest(AgentRole.LogAnalyst, "runtime-logs", store.ProjectPath(project), instructions, prompt) { Purpose = "runtime-log-analysis" };
         await journal.AppendAsync("agent.request", request.TaskId, "LogAnalyst", new { request.Prompt, request.Instructions, request.Purpose }, request.InvocationId);
         AgentResult result;
-        try { result = await agents.RunAsync(request, journal, deadline.Token); }
+        try { result = await OnlineAgentEval.RunAsync(agents, request, options, journal, deadline.Token, lines); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !_shutdown.IsCancellationRequested)
         { throw new TimeoutException("LogAnalyst exceeded its bounded analysis deadline; inspect logs before explicit retry."); }
         await journal.AppendAsync("agent.response", request.TaskId, "LogAnalyst", result, request.InvocationId);

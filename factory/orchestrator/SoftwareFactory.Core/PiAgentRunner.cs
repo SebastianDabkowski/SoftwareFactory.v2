@@ -217,12 +217,15 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                         await SendAsync(new { id = commandId, type = "prompt", message =
                             "Return your complete previous JSON with all original fields plus a valid architectureDecisions array. "
                             + "One Polish entry per decision with title, context, decision, pros and cons (nonempty string arrays), "
-                            + "consequences (string), taskIds (array). Use [] only for routine sprint selection or factual consultation "
+                            + "consequences (string), taskIds (array). Use [] only for a task batch without new decisions, routine sprint selection or factual consultation "
                             + "without decisions. Do not repeat work, change the decision or call tools." });
                         continue;
                     }
                     if (accepted && outputLimited)
                     {
+                        // The planner can reduce this request immediately. Never parse a truncated plan.
+                        if (request is { Role: AgentRole.Architect, TaskId: "planning", Purpose: "architecture-planning" or SplitPlanning.Part })
+                            throw new InvalidDataException(OutputLimitError);
                         if (repair || outputLimitRetried) throw new InvalidDataException(OutputLimitError);
                         outputLimitRetried = true;
                         await journal.AppendAsync("agent.output_limit.retry", request.TaskId, request.Role.ToString(),

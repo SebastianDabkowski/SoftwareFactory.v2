@@ -1,7 +1,7 @@
-# The main panel authenticates both read-only routes before the Unix socket.
+# The main panel authenticates all read-only routes before the Unix socket.
 @agentActivity {
     method GET
-    path /api/agent-activity /api/projects/*/source.zip
+    path /api/agent-activity /api/projects/*/source.zip /api/evals
 }
 handle @agentActivity {
     route {

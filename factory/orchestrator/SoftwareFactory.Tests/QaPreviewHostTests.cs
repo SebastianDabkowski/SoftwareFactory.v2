@@ -54,6 +54,35 @@ public sealed class QaPreviewHostTests
     }
 
     [Fact]
+    public async Task BackendReceivesCrmBasePathWithoutBootstrap()
+    {
+        using var f = new Fixture();
+        var candidate = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "backend.mjs"), """
+            import http from 'node:http';
+            const base = process.env.CRM_BASE_PATH;
+            http.createServer((req, res) => {
+                res.writeHead(base && req.url === base + 'api/health' ? 200 : 404).end(base);
+            }).listen(Number(process.argv[2]), '127.0.0.1');
+            """);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var healthUrl = $"http://127.0.0.1:{port}/app/proj1/dev/api/health";
+        var plan = new LocalDeployment
+        {
+            Services = [new("backend", new("node", ["backend.mjs", port.ToString()]), healthUrl, 10)]
+        };
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+
+        Assert.Null(preview.BootstrapLogin);
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        Assert.Equal("/app/proj1/dev/", await http.GetStringAsync(healthUrl));
+    }
+
+    [Fact]
     public async Task CandidateUsesDisposableDataAndRemovesItsRouteOnStop()
     {
         using var f = new Fixture();

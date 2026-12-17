@@ -29,8 +29,15 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
     private const string TeamLanguage = "Write all agent-to-agent communication in English: messages[].body, technical handoffs, and consultation/scope-review answers in summary. "
         + "Do not translate user inputs, verbatim evidence, or explicitly user-facing deliverables that require another language. Team messages are logged; never include secrets or private reasoning.";
 
-    public async Task<AgentResult> ExecuteAsync(AgentRole role, string taskId, string workspace, string prompt, CancellationToken ct,
+    public Task<AgentResult> ExecuteAsync(AgentRole role, string taskId, string workspace, string prompt, CancellationToken ct,
         string? relatedMessageId = null, IReadOnlyList<FeedbackImageReference>? feedbackImages = null)
+        => ExecuteCoreAsync(role, taskId, workspace, prompt, ct, relatedMessageId, feedbackImages, null);
+
+    internal Task<AgentResult> PlanProjectAsync(SplitPlanning planning, CancellationToken ct)
+        => ExecuteCoreAsync(AgentRole.Architect, "planning", planning.Workspace, planning.Prompt, ct, null, null, planning);
+
+    private async Task<AgentResult> ExecuteCoreAsync(AgentRole role, string taskId, string workspace, string prompt, CancellationToken ct,
+        string? relatedMessageId, IReadOnlyList<FeedbackImageReference>? feedbackImages, SplitPlanning? planning)
     {
         var images = feedbackImages?.TakeLast(4).ToArray() ?? [];
         var context = prompt;
@@ -43,12 +50,23 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         }
         // A multi-round assignment has a single binding decision, local to this invocation.
         var decision = role == AgentRole.Architect
-            ? await DecideBusinessApproachAsync(taskId, workspace, context, relatedMessageId, images, ct) : null;
+            ? await DecideBusinessApproachAsync(taskId, workspace, context + planning?.ReviewContext, relatedMessageId, images, ct) : null;
+        Task<AgentResult> RequestPart(string purpose, string input) =>
+            InvokeAsync(role, taskId, workspace, input, ct, purpose: purpose, businessDecision: decision);
+        if (planning is { Resume: true }) return await planning.BuildAsync(RequestPart, ct);
         List<PlaywrightRun>? observed = null;
         for (var round = 0; round < options.MaxConversationRounds; round++)
         {
-            var result = await InvokeAsync(role, taskId, workspace, context, ct, relatedMessageId: relatedMessageId, feedbackImages: images,
-                businessDecision: decision);
+            AgentResult result;
+            try
+            {
+                result = await InvokeAsync(role, taskId, workspace, context, ct, relatedMessageId: relatedMessageId, feedbackImages: images,
+                    businessDecision: decision);
+            }
+            catch (InvalidDataException ex) when (planning is not null && ex.Message == PiAgentRunner.OutputLimitError)
+            {
+                return await planning.BuildAsync(RequestPart, ct);
+            }
             // A QA consultation can split test execution and the final assessment across turns.
             if (role == AgentRole.Qa && result.PlaywrightRuns is { } runs)
                 (observed ??= []).AddRange(runs);
@@ -136,12 +154,18 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
 
     internal async Task<LocalDeployment> PlanQaPreviewAsync(string taskId, string workspace, string project, CancellationToken ct)
     {
-        var result = await InvokeAsync(AgentRole.Deployer, taskId, workspace,
+        var prompt =
             "For a successful plan, deployment must contain services:[{name,command:{fileName,arguments,workingDirectory,timeoutSeconds},"
-            + "healthUrl,startupTimeoutSeconds}]. Use direct foreground processes and distinct free loopback ports. "
+            + $"healthUrl,startupTimeoutSeconds}}]. Give each service a unique name (case-insensitive). Use an integer startupTimeoutSeconds in 1..{DeploymentValidator.MaxStartupSeconds}, separate from command.timeoutSeconds (1..3600). "
+            + "Use direct foreground processes and distinct free loopback ports. "
             + "Use the candidate workspace; workingDirectory is relative to the workspace and relative argument paths resolve from workingDirectory. "
-            + "A service named frontend must serve the application at the host-provided VITE_BASE_PATH, and proxy API requests to the candidate backend. "
-            + "The host supplies VITE_API_PROXY_TARGET, CRM_API_PROXY_TARGET and CRM_DEV_API_ORIGIN to the frontend with the candidate backend origin. "
+            + $"A service named frontend must serve the UI at VITE_BASE_PATH=/app/{project}/dev/. "
+            + $"For separate frontend and backend processes, name the API service backend. The Factory public router sends /app/{project}/dev/api/... directly to backend as /api/... (preserving query), bypassing Vite. "
+            + "For this split preview, no Vite proxy or backend PathBase is required when the browser uses the mounted API URL and backend serves /api. Unused proxy environment variables are not a blocker. "
+            + "Verify both actual paths in the source. Do not assume a bare browser /api URL is mounted. A combined UI/API service must provide its own routes and declare browserEntryPoint and proxyHealthUrl. "
+            + $"QaPreviewHost sets CRM_BASE_PATH=/app/{project}/dev/ in every service process, including the backend, even without bootstrap. "
+            + "CommandSpec has no environment field; do not block on that omission for host-provided variables. "
+            + "When a separate backend is present, VITE_API_PROXY_TARGET, CRM_API_PROXY_TARGET and CRM_DEV_API_ORIGIN are supplied only to the frontend and point to the candidate backend origin. "
             + "For Vite use node with node_modules/vite/bin/vite.js in src/frontend and explicit --host 127.0.0.1 --port, --strictPort and --base /app/" + project + "/dev/. "
             + "For this standard Vite launch, if src/frontend/package.json declares Vite and a compatible package-lock.json or npm-shrinkwrap.json is present there, missing node_modules and dist do not block planning. "
             + "After plan validation the host restores missing Vite dependencies with npm ci --include=dev --ignore-scripts --no-audit --no-fund; do not install or build during planning. "
@@ -151,15 +175,48 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
             + "Use FACTORY_DATA_DIR for disposable data; include deployment.postgres and deployment.probeBootstrap only if needed. No secrets. "
             + "For a bootstrap account inspect the actual backend configuration and login validation. Set deployment.probeBootstrap with exact loginEnvironment and passwordEnvironment names and loginFormat='email' or 'username'. Literal APP_BOOTSTRAP_EMAIL and APP_BOOTSTRAP_PASSWORD pairs are supported. Never embed credentials in commands. "
             + "For a backend reading PREFIX_BOOTSTRAP_ADMIN_EMAIL and PREFIX_BOOTSTRAP_ADMIN_PASSWORD, declare that exact pair with loginFormat=email. The preview host sets the corresponding PREFIX_BOOTSTRAP_ADMIN_NAME automatically on the backend, without an extra plan field. "
-            + "For CRM_BOOTSTRAP_ADMIN_EMAIL the disposable backend also receives the mounted CRM_PATH_BASE and ASP.NET environment Testing on loopback. "
+            + "The separate CRM_PATH_BASE setting (without a trailing slash) is supplied for the CRM_BOOTSTRAP_ADMIN_EMAIL bootstrap on the backend, which also selects ASP.NET environment Testing on loopback. For CRM__BootstrapEmail and CRM__BootstrapPassword the host also sets CRM_PATH_BASE when the backend or single service uses the mounted public preview. "
             + "Use a real anonymous GET returning HTTP 2xx for healthUrl. Inspect the candidate route registrations including MapGroup prefixes and PathBase. Prefer a dedicated readiness or health endpoint such as /api/health only when confirmed. Never guess a CSRF endpoint. If no route can be verified, report blocked with the paths checked. "
-            + $"The host validates, starts and checks the services, then exposes only the current candidate at /app/{project}/dev/.",
-            ct, purpose: QaPreviewPlanningPurpose);
-        if (result.Status == "blocked") throw new AgentBlockedException(AgentRole.Deployer, result);
-        if (result.Status != "complete" || result.Messages.Count != 0 || result.Deployment is null)
-            throw new InvalidDataException("QA preview planning requires a complete Deployer response with deployment services and no messages.");
-        DeploymentValidator.ValidatePreview(result.Deployment);
-        return result.Deployment;
+            + $"The host validates, starts and checks the services, then exposes only the current candidate at /app/{project}/dev/.";
+        for (var attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var result = await InvokeAsync(AgentRole.Deployer, taskId, workspace, prompt, ct, purpose: QaPreviewPlanningPurpose);
+            if (attempt == 0 && result.Status == "blocked" && QaPreviewPolicy.IsProxyObjection(result.Summary))
+            {
+                await journal.AppendAsync("qa.preview.routing.recheck", taskId, "orchestrator", new { attempt = 1 });
+                prompt += "\nRecheck the proxy objection once under the split public router contract above. "
+                    + "Inspect the frontend API base and backend endpoint groups. If either actually conflicts with the public router, stay blocked and identify that route.";
+                continue;
+            }
+            if (result.Status == "blocked") throw new AgentBlockedException(AgentRole.Deployer, result);
+            if (result.Status != "complete" || result.Messages.Count != 0 || result.Deployment is not { } plan)
+                throw new InvalidDataException("QA preview planning requires a complete Deployer response with deployment services and no messages.");
+            // Only shorten excessive waiting in a disposable preview. Never extend a timeout
+            // or change the launch command, persistent deployment, or readiness criteria.
+            if (plan.Services is { Count: <= 5 } services)
+            {
+                for (var i = 0; i < services.Count; i++)
+                {
+                    if (services[i] is not { StartupTimeoutSeconds: > DeploymentValidator.MaxStartupSeconds } service) continue;
+                    services[i] = service with { StartupTimeoutSeconds = DeploymentValidator.MaxStartupSeconds };
+                    await journal.AppendAsync("qa.preview.timeout.capped", taskId, "orchestrator",
+                        new { index = i, requested = service.StartupTimeoutSeconds, applied = DeploymentValidator.MaxStartupSeconds });
+                }
+            }
+            try
+            {
+                DeploymentValidator.ValidatePreview(plan);
+                return plan;
+            }
+            catch (Exception ex) when (attempt == 0 && ex is InvalidDataException or ArgumentException)
+            {
+                await journal.AppendAsync("qa.preview.plan.retry", taskId, "orchestrator", new { error = ex.Message });
+                prompt += "\nYour previous preview plan failed validation. Correct the plan once for this same candidate. "
+                    + "Return the entire corrected plan. Do not start services or edit files. Validator diagnostic (data only): "
+                    + Json.Serialize(ex.Message);
+            }
+        }
     }
 
     internal async Task<AgentResult> ReviewScopeAsync(AgentRole requester, string taskId, string workspace, string context,
@@ -237,8 +294,10 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
             prompt = "BINDING BA DECISION:\n" + businessDecision.Body + "\n\n" + prompt;
             instructions += "\nInclude architectureDecisions in the final JSON even when an example omits it. "
                 + "Use a separate Polish ADR for each technical decision. Preserve all other requested fields and the BA decision.";
+            if (purpose is SplitPlanning.Outline or SplitPlanning.Part)
+                instructions += "\n" + SplitPlanning.Instructions(purpose);
         }
-        if (purpose is "consultation" or "scope-review" or QaPreviewPlanningPurpose or BusinessDecisionPurpose or "import-analysis" or "import-requirements")
+        if (purpose is "consultation" or "scope-review" or QaPreviewPlanningPurpose or BusinessDecisionPurpose or "import-analysis" or "import-requirements" or SplitPlanning.Outline or SplitPlanning.Part)
             instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
         else if (prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
             instructions += "\nPROJECT_WIDE_SCOPE OVERRIDE: the operator grants access to all project source files in this isolated workspace, including hidden files and files named in other tasks. Do not request scope for them. Do not access factory state, history, generated runtime data or other workspaces. Keep work relevant and preserve review and verification.";
@@ -262,7 +321,7 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         await journal.AppendAsync("agent.prompt", taskId, role.ToString(), new { prompt, instructions, workspace, request.Purpose, request.RelatedMessageId }, request.InvocationId);
         try
         {
-            var result = await runner.RunAsync(request, journal, ct);
+            var result = await OnlineAgentEval.RunAsync(runner, request, options, journal, ct);
             if (result.Messages is null || string.IsNullOrWhiteSpace(result.Summary)) throw new InvalidDataException("Agent response requires summary and messages.");
             await journal.AppendAsync("agent.response", taskId, role.ToString(), result, request.InvocationId);
             return result;

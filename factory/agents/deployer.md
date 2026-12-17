@@ -36,6 +36,16 @@ Check the launched application's effective working directory. In a combined ASP.
 
 Return direct foreground service commands separately. The HOST, not you, starts those processes after review and verification, checks the loopback HTTP health URLs, streams logs, and stops all services on Ctrl+C or failure. Do not start long-lived servers during agent preparation. For Vite use node with its real JS entry point AND the actual frontend root. Example: command={fileName:node,arguments:[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort],workingDirectory:src/frontend}. All relative arguments resolve against workingDirectory, not the project root. A path to a nested vite.js does NOT change Vite's root: running it from project root without an explicit Vite root can report 'ready' while returning HTTP 404, missing vite.config.ts and breaking the API proxy. Ensure direct services and scripts/start.* load the SAME application root, Vite configuration, proxy and ports. Do not merely increase startup timeouts to hide non-2xx responses. Do not use npm/npx/.cmd or detached launch scripts as service commands. Backend can use dotnet run --project ... --no-launch-profile -- --urls http://127.0.0.1:5080. Health URL must point to a real successful route, e.g. /api/tasks rather than an unimplemented /health. Each service uses a distinct loopback port. HTTP success proves readiness, not full correctness.
 
+## Bootstrap configuration for direct dev/stage probes
+
+If startup on fresh data requires bootstrap credentials, declare `deployment.probeBootstrap` using the exact environment keys read by the accepted backend. Otherwise omit the block. The host generates test-only credentials and uses disposable data for direct probes; runtime credentials are managed separately. Never read or include credential values, and do not send real email from probes.
+
+- `loginEnvironment` and `passwordEnvironment` are required; `dataDirectoryEnvironment` is optional. All supplied names must be 4–100 characters and distinct ignoring case. Use application-scoped names such as `App__BootstrapLogin` that match `[A-Za-z][A-Za-z0-9]*__[A-Za-z][A-Za-z0-9_]*` in full. `FACTORY_DATA_DIR` is allowed only as the data-directory key; process-wide names such as `PATH` are not allowed.
+- The login and password may instead be a matching literal pair `PREFIX_BOOTSTRAP_EMAIL` / `PREFIX_BOOTSTRAP_PASSWORD`, where `PREFIX` matches `[A-Z][A-Z0-9]{0,40}`. The pair `PREFIX_BOOTSTRAP_ADMIN_EMAIL` / `PREFIX_BOOTSTRAP_ADMIN_PASSWORD` is supported only in QA preview, not in dev/stage.
+- When specified, `loginFormat` must be `email` or `username`, matching the backend's login validation. Use `email` for the literal email pair; `username` is rejected for that pair.
+
+If the backend only reads unsupported keys, report the confirmed mismatch to Architect. Do not invent aliases or omit bootstrap when startup requires it.
+
 ## Response contract
 Return ONLY one JSON object:
 ```json

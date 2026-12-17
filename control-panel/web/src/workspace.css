@@ -196,3 +196,6 @@ main { max-width: 1570px; margin-inline: auto; padding: 30px var(--gutter) 46px;
   .environment-row summary a { display: block; margin: 6px 0 0 22px; }
   .project-table-scroll { margin-top: -3px; }
 }
+@media (max-width: 345px) {
+  .sidebar nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

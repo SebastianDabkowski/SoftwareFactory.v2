@@ -19,6 +19,90 @@ deploy = runpy.run_path(str(SOURCE / "deploy-local.py"))
 
 
 class RepairTests(unittest.TestCase):
+    def run_monitor(self, repair, model):
+        main = worker["main"]
+        with patch.dict(main.__globals__, repair=repair, run=model), patch.dict(os.environ,
+                SELF_FIX_ENABLED="1", SELF_FIX_FACTORY_ROOT=str(self.root), STATE_DIRECTORY=str(self.cache)):
+            main()
+
+    def test_timeout_budget_is_per_phase_and_timer_resumes_the_saved_decision(self):
+        def answer(data):
+            return json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": json.dumps(data)}]}})
+
+        def repair(incident, root, candidate, report, decision):
+            decision["base"] = "validated-base"
+            diff, _, _ = worker["propose_repair"](root, root, incident, {}, report, decision)
+            self.assertEqual(diff, "factory diff")
+            return "verified"
+
+        timeout = subprocess.TimeoutExpired("private-command", 480, output="private-output")
+        model = Mock(side_effect=[timeout, timeout, answer({"diagnosis": "Saved diagnosis"}),
+                                  timeout, answer({"owner": "factory", "plan": "Saved plan"}),
+                                  timeout, answer({"patch": "factory diff", "summary": "done"})])
+        for _ in range(4):
+            self.run_monitor(repair, model)
+            self.assertFalse(list(self.cache.glob("repair-mail-triage-*")))
+            checkpoint, = self.cache.glob("model-retry-*.json")
+            self.assertNotIn("private", checkpoint.read_text())
+        self.run_monitor(repair, model)
+        self.assertFalse(checkpoint.exists())
+        self.assertEqual(model.call_count, 7)
+        self.assertEqual(model.call_args_list[0].kwargs["timeout"], 480)
+        self.assertEqual(model.call_args_list[1].kwargs["timeout"], 600)
+        self.assertIn("Saved diagnosis", model.call_args.args[0][-1])
+        self.assertIn("Saved plan", model.call_args.args[0][-1])
+        self.assertEqual(next(self.cache.glob("repair-mail-triage-*")).read_text(), "verified")
+
+    def test_repair_timeout_reduces_thinking_on_retries_without_changing_provider_or_replanning(self):
+        (self.root / "factory.json").write_text(json.dumps({"agentProfiles": {
+            "SelfFix": {"provider": "synthetic", "model": "test-model", "thinking": "max"}}}))
+        state = json.loads(self.state.read_text())
+        state["plan"]["tasks"][0]["error"] = (
+            "QA preview service failed. Error: Cannot find module '/src/frontend/node_modules/vite/bin/vite.js' MODULE_NOT_FOUND")
+        self.state.write_text(json.dumps(state))
+
+        def repair(incident, root, candidate, report, decision):
+            decision.setdefault("diagnosis", "No Vite")
+            decision.setdefault("owner", "factory")
+            decision.setdefault("plan", "Verify script")
+            worker["propose_repair"](root, root, incident, {}, report, decision)
+            return "verified"
+
+        timeout = subprocess.TimeoutExpired("pi", 600)
+        done = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": json.dumps({"patch": "test", "summary": "done"})}]}})
+        model = Mock(side_effect=[timeout, timeout, done])
+        for _ in range(3):
+            self.run_monitor(repair, model)
+        self.assertEqual(model.call_count, 3)
+        for call, level in zip(model.call_args_list, ["max", "medium", "low"]):
+            args = call.args[0]
+            self.assertEqual(args[args.index("--thinking") + 1], level)
+            self.assertEqual(args[args.index("--provider") + 1], "synthetic")
+            self.assertEqual(args[args.index("--model") + 1], "test-model")
+            self.assertIn("dependencyCheck", args[-1])
+            self.assertIn("Step 3", args[-1])
+            self.assertEqual("repairRetry" in args[-1], level != "max")
+        self.assertFalse(list(self.cache.glob("model-retry-*.json")))
+        for level in ("minimal", "off", "low"):
+            flags = ["--thinking", level]
+            self.assertEqual(worker["repair_flags"](flags, 2), flags)
+
+    def test_repeated_model_timeout_stops_after_three_calls_for_one_phase(self):
+        def repair(incident, root, candidate, report, decision):
+            return worker["propose_repair"](root, root, incident, {}, report, decision)
+
+        model = Mock(side_effect=subprocess.TimeoutExpired("private-command", 480))
+        for _ in range(4):
+            self.run_monitor(repair, model)
+        self.assertEqual(model.call_count, 3)
+        self.assertFalse(list(self.cache.glob("model-retry-*.json")))
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(history), 1)
+        self.assertIn("diagnosing", history[0]["summary"])
+        self.assertNotIn("private", str(history))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -165,6 +165,54 @@ public sealed class DeploymentHandoffTests
         Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
     }
 
+    [Theory]
+    [InlineData("App__BootstrapLogin", "App__BootstrapPassword", null, "username")]
+    [InlineData("App__BootstrapEmail", "App__BootstrapPassword", "App__DataDirectory", "email")]
+    [InlineData("APP_BOOTSTRAP_EMAIL", "APP_BOOTSTRAP_PASSWORD", "FACTORY_DATA_DIR", "email")]
+    [InlineData("APP_BOOTSTRAP_EMAIL", "APP_BOOTSTRAP_PASSWORD", null, null)]
+    public void ProbeBootstrapAcceptsDocumentedDeclarationsInDevAndStage(
+        string login, string password, string? dataDirectory, string? loginFormat)
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.ProbeBootstrap = new(login, password, dataDirectory) { LoginFormat = loginFormat };
+        DeploymentValidator.Validate(plan);
+        Assert.Equal(plan.ProbeBootstrap, DeploymentValidator.StagePlan(plan).ProbeBootstrap);
+    }
+
+    [Theory]
+    [InlineData(null, "App__Password", null, null)]
+    [InlineData("App__Login", null, null, null)]
+    [InlineData("", "App__Password", null, null)]
+    [InlineData("APP_BOOTSTRAP_LOGIN", "App__Password", null, null)]
+    [InlineData("App__Login", "app__login", null, null)]
+    [InlineData("App__Login", "App__Password", "APP__PASSWORD", null)]
+    [InlineData("PATH", "App__Password", null, null)]
+    [InlineData("App__Login", "App__Password", "PATH", null)]
+    [InlineData("FACTORY_DATA_DIR", "App__Password", null, null)]
+    [InlineData("App__Login", "FACTORY_DATA_DIR", null, null)]
+    [InlineData("APP_BOOTSTRAP_EMAIL", "OTHER_BOOTSTRAP_PASSWORD", null, "email")]
+    [InlineData("APP_BOOTSTRAP_EMAIL", "APP_BOOTSTRAP_PASSWORD", null, "username")]
+    [InlineData("App__Login", "App__Password", null, "phone")]
+    public void ProbeBootstrapRejectsInvalidDeclarationsInDevAndStage(
+        string? login, string? password, string? dataDirectory, string? loginFormat)
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.ProbeBootstrap = new(login!, password!, dataDirectory) { LoginFormat = loginFormat };
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.StagePlan(plan));
+    }
+
+    [Fact]
+    public void ProbeBootstrapAdminEmailPairIsPreviewOnly()
+    {
+        var plan = FakeAgents.TestDeployment();
+        plan.ProbeBootstrap = new("APP_BOOTSTRAP_ADMIN_EMAIL", "APP_BOOTSTRAP_ADMIN_PASSWORD") { LoginFormat = "email" };
+
+        DeploymentValidator.ValidatePreview(plan);
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.Validate(plan));
+        Assert.Throws<InvalidDataException>(() => DeploymentValidator.StagePlan(plan));
+    }
+
     [Fact]
     public async Task RepeatedDirectProbeExceptionStopsAutomaticRetriesAndRetainsOneBug()
     {
@@ -177,7 +225,11 @@ public sealed class DeploymentHandoffTests
         Assert.Equal(2, result.Deployment.Attempts);
         Assert.Contains("Powtarzający się błąd", result.Error);
         Assert.Equal(2, Assert.Single(result.Bugs).Occurrences);
-        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "deployment-recovery");
+        var recovery = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "deployment-recovery");
+        Assert.Contains("supported only in QA preview, not dev/stage", recovery.Prompt);
+        Assert.Contains("revalidation of a saved plan", recovery.Prompt);
+        var deployer = f.Agents.Calls.Last(r => r.Role == AgentRole.Deployer && r.TaskId == "deployment");
+        Assert.Contains("supported only in QA preview, not dev/stage", deployer.Prompt);
     }
 
     [Fact]

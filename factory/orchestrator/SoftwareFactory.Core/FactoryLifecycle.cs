@@ -171,6 +171,12 @@ public sealed partial class FactoryOrchestrator
         }
     }
 
+    private const string DeploymentProbeBootstrapContract =
+        "For dev/stage, loginEnvironment and passwordEnvironment are required when deployment.probeBootstrap is present; dataDirectoryEnvironment is optional. "
+        + "All supplied names must be 4–100 characters, distinct ignoring case, and match [A-Za-z][A-Za-z0-9]*__[A-Za-z][A-Za-z0-9_]* in full (e.g. App__BootstrapLogin). FACTORY_DATA_DIR is allowed only as dataDirectoryEnvironment. "
+        + "The login/password keys may instead be a matching PREFIX_BOOTSTRAP_EMAIL / PREFIX_BOOTSTRAP_PASSWORD pair with PREFIX matching [A-Z][A-Z0-9]{0,40}. PREFIX_BOOTSTRAP_ADMIN_EMAIL / PREFIX_BOOTSTRAP_ADMIN_PASSWORD is supported only in QA preview, not dev/stage. "
+        + "Use loginFormat=email or username according to backend validation, or omit it to let the host infer the format. The literal email pair does not allow username. ";
+
     private async Task PrepareDeploymentAsync(ProjectState state, bool retryFailed, EventJournal journal, CancellationToken ct)
     {
         if (state.Deployment.Status == WorkStatus.Done)
@@ -236,7 +242,9 @@ public sealed partial class FactoryOrchestrator
                     "DEPLOYMENT FAILURE TRIAGE. Inspect the accepted application and the evidence below, read-only. "
                     + "Decide the concrete corrective approach and explain which component must change: deployment scripts, application source, host verification or external configuration. "
                     + "Identify the exact cause supported by evidence, how to verify the correction, and whether operator input or credentials are required. "
-                    + "The host supports deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?}: it supplies generated temporary credentials and an isolated data directory during direct service verification. For startup requiring test bootstrap, identify the exact app-scoped variable names and have Deployer declare this in its deployment plan. Runtime configuration remains separate. "
+                    + DeploymentProbeBootstrapContract
+                    + "For a bootstrap validation failure, distinguish a newly rejected candidate from revalidation of a saved plan only if supported by evidence; otherwise say what is missing. "
+                    + "Compare only the declared key names and loginFormat against the accepted backend's configuration reads and login validation. Do not read credential values or .env files. If the backend reads only unsupported keys, report the mismatch without proposing fictitious aliases. "
                     + "Do not request or reveal secrets, weaken tests, alter persistent data, or claim a fix was verified. "
                     + "Return status=complete, messages=[], with an actionable decision in summary. "
                     + "If the change is outside the Deployer scope, say so explicitly; do not pretend it can edit application source or the factory host.\n\n"
@@ -266,7 +274,9 @@ public sealed partial class FactoryOrchestrator
                 + "If the accepted app requires local PostgreSQL and reads an ASP.NET Core connection string, declare deployment.postgres:{connectionStringEnv:exact ConnectionStrings__ key,majorVersion:15..18}. "
                 + "The host injects a dynamic loopback connection string: direct-service checks use disposable databases, while supervised launches use a durable project-specific Docker volume. Never drop or reset a runtime database; apply reviewed, repeatable migrations. "
                 + "For file-backed data use the host-provided runtime FACTORY_DATA_DIR; direct-service checks set a separate temporary directory. Do not embed secrets. Keep wrapper and automated tests independent with their own isolated data. Return needsVerification, not blocked just because no database is currently running. "
-                + "If a fresh isolated database requires bootstrap credentials before startup, include deployment.probeBootstrap:{loginEnvironment,passwordEnvironment,dataDirectoryEnvironment?,loginFormat}, using exact application-scoped environment variable names (e.g. Crm__BootstrapAdminLogin). Set loginFormat to email or username based on actual login validation. The host supplies generated test-only credentials and the temporary data directory to the direct probe, never the runtime. No secret values in the plan. "
+                + "If startup on fresh data requires bootstrap credentials, declare deployment.probeBootstrap using the exact keys the accepted backend reads; otherwise omit it. The host uses generated test-only credentials and disposable data for direct dev/stage probes. Runtime credentials are managed separately. No secret values in plans or commands. "
+                + DeploymentProbeBootstrapContract
+                + "If the backend only supports keys outside this contract, report the confirmed mismatch to Architect instead of inventing aliases or dropping required bootstrap. "
                 + $"Current OS: {(OperatingSystem.IsWindows() ? "Windows" : "Unix")}. Include a real host invocation of scripts/test.{(OperatingSystem.IsWindows() ? "ps1" : "sh")} in verification. "
                 + "Services must be direct foreground executable commands (dotnet/node, not npm shell shims or detached launchers), one long-running service per entry. "
                 + "For Vite set command.workingDirectory=src/frontend and arguments=[node_modules/vite/bin/vite.js,--host,127.0.0.1,--port,5173,--strictPort], adjusting actual paths/port. Calling a nested vite.js does not set the Vite app root. Check the effective working directory of the launched application: dotnet run --project can start the app in the .csproj directory. For a combined .NET/Vite host, resolve the frontend build path from that effective directory, e.g. ../frontend/dist from src/backend. Never embed an absolute task workspace path in the plan. For an explicit browser base-path argument, such as --TODO_PATH_BASE /, use the same HTTP path as the service healthUrl. "

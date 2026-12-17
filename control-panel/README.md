@@ -1,5 +1,7 @@
 # SoftwareFactory.v2 — panel operacyjny
 
+[Oceny agentów](../README.md#oceny-agentów) są dostępne dla wszystkich zalogowanych użytkowników pod `#/evals`. Panel pobiera wyniki z `GET /api/evals` co 15 sekund podczas oglądania strony. Parametry to `mode` (`online`, `test`, `live`), `days` (7, 30 lub 90) oraz opcjonalne `role`, `model` (online i live) i `project` (tylko online). Domyślnie pokazuje 30 dni pracy online. Odczyt nie uruchamia agentów.
+
 Osobna aplikacja React/TypeScript + ASP.NET Core (.NET 10). Panel korzysta z istniejących danych v2; nie zmienia orkiestratora, definicji agentów ani istniejących projektów podczas odczytu. Sterowanie korzysta z istniejących poleceń CLI i protokołu supervisora.
 
 - **Przegląd i projekty:** stan procesu fabryki, liczba i ostatni sprint, wersja źródeł oraz stan uruchomionej aplikacji. W szczegółach: typ i wynik każdego sprintu, daty, zadania, wersja, cel i zgłoszenia.

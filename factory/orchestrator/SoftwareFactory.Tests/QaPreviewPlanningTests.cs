@@ -6,6 +6,127 @@ namespace SoftwareFactory.Tests;
 public sealed class QaPreviewPlanningTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SplitPreviewExplainsMountedApiAndRequiresAValidPlanAfterProxyObjection(bool corrected)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var team = new AgentCoordinator(f.Store, new FactoryOptions(), f.Agents, journal);
+        var calls = 0;
+        f.Agents.OnRun = request =>
+        {
+            calls++;
+            Assert.Contains("/app/proj1/dev/api/... directly to backend as /api/...", request.Prompt);
+            Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions);
+            if (calls == 2) Assert.Contains("Recheck the proxy objection", request.Prompt);
+            return Task.FromResult(calls == 2 && corrected
+                ? new AgentResult { Summary = "Split", Deployment = new() { Services = [Service("backend", 90), Service("frontend", 90, 5173)] } }
+                : new AgentResult { Status = "blocked", Summary = "No Vite proxy for VITE_BASE_PATH + /api" });
+        };
+        var planning = team.PlanQaPreviewAsync("task-101", f.Store.ProjectPath("proj1"), "proj1", default);
+        if (corrected) Assert.Equal(2, (await planning).Services.Count);
+        else await Assert.ThrowsAsync<AgentBlockedException>(() => planning);
+        Assert.Equal(2, calls);
+        Assert.Empty(f.Commands.Calls);
+    }
+
+    [Fact]
+    public void FreshWorkspaceRestoresLockedPlaywrightBeforeBrowserChecksOnlyOnce()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var browser = Path.Combine(root, "tests", "browser");
+        FactoryStore.AtomicWrite(Path.Combine(browser, "package.json"), """{"devDependencies":{"@playwright/test":"1.0.0"}}""");
+        var checks = new List<CommandSpec> { new("npm", ["ci"], "src/frontend"), new("npm", ["run", "test:e2e", "--", "specs/contractors.spec.ts"], "tests/browser") };
+        QaPreviewPolicy.PrepareBrowserChecks(root, checks);
+        Assert.Equal(2, checks.Count);
+        FactoryStore.AtomicWrite(Path.Combine(browser, "package-lock.json"), "{}");
+        QaPreviewPolicy.PrepareBrowserChecks(root, checks);
+        QaPreviewPolicy.PrepareBrowserChecks(root, checks);
+        Assert.Equal(3, checks.Count);
+        Assert.Equal("tests/browser", checks[1].WorkingDirectory);
+        Assert.Contains("--ignore-scripts", checks[1].Arguments);
+        Assert.Equal("test:e2e", checks[2].Arguments[1]);
+        checks.RemoveAt(1);
+        FactoryStore.AtomicWrite(Path.Combine(browser, "node_modules", ".bin", OperatingSystem.IsWindows() ? "playwright.cmd" : "playwright"), "");
+        QaPreviewPolicy.PrepareBrowserChecks(root, checks);
+        Assert.Equal(2, checks.Count);
+    }
+
+    private static LocalService Service(string name, int timeout, int port = 5080) =>
+        new(name, new("node", ["server.js"], TimeoutSeconds: 3600), $"http://127.0.0.1:{port}/api/health", timeout);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(301)]
+    public void StrictValidatorIdentifiesWrongTimeout(int seconds)
+    {
+        var plan = new LocalDeployment { Services = [Service("backend", seconds)] };
+        var error = Assert.Throws<InvalidDataException>(() => DeploymentValidator.ValidatePreview(plan));
+        Assert.Contains("backend", error.Message);
+        Assert.Contains($"startupTimeoutSeconds={seconds}", error.Message);
+        Assert.Contains("1..300", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapsPreviewTimeoutAndOnlyReplansForOtherErrors(bool duplicate)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var team = new AgentCoordinator(f.Store, new FactoryOptions(), f.Agents, journal);
+        var calls = 0;
+        f.Agents.OnRun = request =>
+        {
+            calls++;
+            Assert.Equal("qa-preview-planning", request.Purpose);
+            Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions);
+            Assert.Contains("1..300", request.Prompt);
+            if (calls == 2)
+            {
+                Assert.Contains("Duplicate service name", request.Prompt);
+                Assert.Contains("BACKEND", request.Prompt);
+                Assert.Contains("case-insensitive", request.Prompt);
+            }
+            return Task.FromResult(new AgentResult { Summary = "Preview", Deployment = new()
+            {
+                Services = [Service("backend", 420), Service(duplicate && calls == 1 ? "BACKEND" : "frontend", 180, 5173)]
+            } });
+        };
+        var plan = await team.PlanQaPreviewAsync("task-110", f.Store.ProjectPath("proj1"), "proj1", default);
+        Assert.Equal(duplicate ? 2 : 1, calls);
+        Assert.Equal(300, plan.Services[0].StartupTimeoutSeconds);
+        Assert.Equal(3600, plan.Services[0].Command.TimeoutSeconds);
+        Assert.Equal(180, plan.Services[1].StartupTimeoutSeconds);
+        Assert.Empty(f.Commands.Calls);
+    }
+
+    [Fact]
+    public void RecheckOfLegacyPlanningFailureRequiresSavedCandidateAndBaseline()
+    {
+        using var f = new Fixture();
+        var task = f.Plan.Tasks[0];
+        task.FailureKind = FailureKind.Infrastructure;
+        task.Error = "Cannot prepare temporary QA preview: Invalid or duplicate service name/startup timeout.";
+        task.Execution.DeveloperSummary = "Candidate ready";
+        task.ReworkWorkspace = "attempt-01";
+        var root = Path.Combine(f.Store.WorkspacePath("proj1", task.Id), task.ReworkWorkspace);
+        Directory.CreateDirectory(root);
+        Assert.False(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+        File.WriteAllText(root + ".baseline.json", "{}");
+        Assert.True(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+        FactoryStore.AtomicWrite(Path.Combine(root, "src/frontend/package.json"), "{}");
+        task.Error = "Cannot prepare temporary QA preview: Deployer blocked: VITE_BASE_PATH and /api missing API_PROXY_TARGET";
+        Assert.True(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+        task.Error = "Cannot prepare temporary QA preview: Deployer blocked: Missing backend";
+        Assert.False(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+        task.Error = "QA: regression";
+        Assert.False(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+    }
+
+    [Theory]
     [InlineData("", "Agent response requires summary and messages.")]
     [InlineData("Preview plan.", "Deployment needs 1-5 foreground services.")]
     public async Task PreviewPlanningUsesSeparateReadOnlyContractAndKeepsValidation(string summary, string error)
@@ -26,13 +147,20 @@ public sealed class QaPreviewPlanningTests
         await factory.PlanAsync("proj1");
         var state = await factory.RunAsync("proj1", true);
 
-        var request = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Deployer);
+        var requests = f.Agents.Calls.Where(r => r.Role == AgentRole.Deployer).ToArray();
+        Assert.Equal(summary.Length == 0 ? 1 : 2, requests.Length);
+        var request = requests[0];
         Assert.Equal("qa-preview-planning", request.Purpose);
         Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions);
         Assert.Contains("non-empty summary", request.Instructions);
         Assert.Contains("messages=[]", request.Instructions);
         Assert.Contains("\"run\", \"--project\"", request.Prompt);
         Assert.Contains("relative argument paths resolve from workingDirectory", request.Prompt);
+        Assert.Contains("CRM_BASE_PATH=/app/proj1/dev/ in every service process, including the backend, even without bootstrap", request.Prompt);
+        Assert.Contains("CommandSpec has no environment field; do not block on that omission for host-provided variables", request.Prompt);
+        Assert.Contains("VITE_API_PROXY_TARGET, CRM_API_PROXY_TARGET and CRM_DEV_API_ORIGIN are supplied only to the frontend", request.Prompt);
+        Assert.Contains("CRM_PATH_BASE setting (without a trailing slash) is supplied for the CRM_BOOTSTRAP_ADMIN_EMAIL bootstrap", request.Prompt);
+        Assert.Contains("For CRM__BootstrapEmail and CRM__BootstrapPassword the host also sets CRM_PATH_BASE", request.Prompt);
         var candidate = FactoryStore.SafePath(request.WorkingDirectory, "src/frontend");
         Assert.True(File.Exists(Path.Combine(candidate, "package.json")));
         Assert.True(File.Exists(Path.Combine(candidate, "package-lock.json")));

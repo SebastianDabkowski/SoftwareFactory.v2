@@ -204,7 +204,8 @@ public sealed record ArchitectureDecision(string Title, string Context, string D
     internal static bool ValidReport(AgentRequest request, AgentResult result) =>
         request.Role != AgentRole.Architect || request.Purpose is null || result.Status != "complete"
         || result.ArchitectureDecisions is { } records && records.All(record => record?.IsComplete() == true)
-            && (records.Count > 0 || (result.Plan is null && request.Purpose is "consultation" or "sprint-planning"));
+            && (records.Count > 0 || request.Purpose == SplitPlanning.Part
+                || (result.Plan is null && request.Purpose is "consultation" or "sprint-planning"));
 }
 public sealed record DeploymentSourceRegression(string BugId, string TestPath);
 

@@ -8,6 +8,8 @@ Trasa `GET /api/projects/{name}/source.zip` ma tę samą obsługę w panelu i cz
 
 ## Aktywność agentów
 
+Czytnik obsługuje również `GET /api/evals` z tymi samymi filtrami co panel. Caddy weryfikuje sesję przez główny panel przed przekazaniem zapytania do gniazda. Przed usunięciem importu potwierdź dostępność ocen w głównym API i odpowiedź 401 dla użytkownika bez sesji.
+
 Nowy panel zwraca `agentActivity` w chronionej odpowiedzi `GET /api/overview`. Przy standardowym uruchomieniu nie trzeba dodawać usług ani tras. Dane pochodzą z ostatnich 4 MiB dziennika każdego zajętego projektu. Bardzo duże równoległe przebiegi mogą wypchnąć starsze informacje poza to okno. Odczyt nie zmienia stanu projektu i nie wywołuje agentów.
 
 Terminy ponowienia po wyczerpaniu limitu i po HTTP 429 pochodzą z dziennika. Odliczanie jest odświeżane przy kolejnym odczycie panelu. Upływ terminu nie potwierdza rozpoczęcia pracy. Po pięciu minutach bez zdarzeń i bez otwartego wywołania panel sygnalizuje brak aktywności, jeśli polecenie lub sprint nadal trwa. Przyczyną może być też operacja techniczna.

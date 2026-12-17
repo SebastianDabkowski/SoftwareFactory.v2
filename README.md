@@ -59,6 +59,10 @@ flowchart TD
 4. **Wydanie i nadzór.** Deployer przygotowuje plan usług i skrypty. Po weryfikacji host uruchamia środowiska i sprawdza ich gotowość przez HTTP. Log Analyst analizuje wybrane zdarzenia z działających usług. Automatyczny przebieg nie publikuje na produkcji.
 5. **Obsługa blokad.** Self Fix analizuje awarie fabryki i proponuje poprawki do weryfikacji. Jeśli zmiany wymaga kod tworzonej aplikacji, przekazuje sprawę do Architekta i BA.
 
+**Długie plany projektu.** Gdy model osiągnie limit długości odpowiedzi podczas tworzenia pierwszego planu, silnik od razu poprosi Architekta o zarys z zależnościami i poleceniami testów końcowych. Następnie Architekt opisze po trzy zadania. Jeśli odpowiedź znów okaże się za długa, silnik zmniejszy partię do dwóch zadań, a potem do jednego. Każda część korzysta z tej samej decyzji BA.
+
+Sprawdzone partie trafiają do `.factory/planning-parts.json`. Przy wznowieniu BA potwierdza zgodność zarysu z wymaganiami. Zmiana celu lub kontekstu planowania unieważnia zapis. Jeśli nawet jedno zadanie przekroczy limit, ukończone partie pozostaną dostępne do wznowienia. Pierwszy sprint może ruszyć dopiero po walidacji całego planu.
+
 ### Gdzie szukać w kodzie
 
 | Obszar | Punkt wejścia |
@@ -575,6 +579,26 @@ Historia może zawierać kod i dane wrażliwe z stdout/stderr/promptów; to nie 
 Host odrzuca symlinki/junctions i traversal w swoich operacjach. Nie edytuj projektu kanonicznego podczas run/start. Undo nie cofa instalacji, baz danych, zewnętrznych efektów poleceń ani dowolnych zapisów skryptów poza manifestem. Nie uruchamiaj kilku projektów na tych samych portach. Kontrolowane Ctrl+C czyści procesy; brutalne zabicie factory/systemu może zostawić usługi — nie zabijamy ich potem tylko na podstawie starego PID, aby nie uszkodzić obcych procesów.
 
 Kody wyjścia: 0 sukces, 1 błąd komendy/konfiguracji, 2 implementacja blocked lub oczekujący cleanup stop, 130 anulowanie/Ctrl+C. Po zwykłym zatrzymaniu aplikacji stan implementacji pozostaje completed, runtime przechodzi na stopped. Sukces oddzielnego launch/start wymaga potwierdzenia HTTP READY wszystkich usług przez supervisor, a nie tylko odbioru handshake `starting`. Awaria startu zwraca kod 1; późniejsze błędy już działającej aplikacji pozostają widoczne w status/logs.
+
+## Oceny agentów
+
+W panelu wybierz **Oceny agentów** (`#/evals`). Każde zalogowane konto ma dostęp do wyników wszystkich projektów. Widok odświeża się co 15 sekund. Wybierz rolę i okres 7, 30 lub 90 dni. Dla ocen online możesz wybrać projekt. W widokach **Online** i **Testy z modelem** możesz też wybrać model, żeby zobaczyć jego wyniki i trend. Na wykresie wskaż dzień lub użyj strzałek. Rozwiń wynik, żeby sprawdzić ocenione kryteria.
+
+| Widok | Skąd pochodzą wyniki |
+|---|---|
+| Online | Nowe wywołania w orkiestratorze i wyniki weryfikacji zmian. Tryb obserwacji nie wywołuje dodatkowego modelu i nie blokuje sprintu. |
+| Testy offline | Scenariusze regresji z przygotowanymi odpowiedziami. Sprawdzają współpracę koordynatora i mechanizmu oceniania bez zużywania tokenów. |
+| Testy z modelem | Te same zadania i kryteria dla prawdziwych modeli skonfigurowanych w Factory. Wymagają osobnego uruchomienia z jawną zgodą na koszt. |
+
+W katalogu `SoftwareFactory.v2` wykonaj `.\factory eval` (Linux `./factory.sh eval`). Pełne `dotnet test SoftwareFactory.v2.slnx` także zapisuje wyniki scenariuszy offline przy standardowej kompilacji w repozytorium. Do uruchomienia tylko tych scenariuszy w xUnit służy filtr `--filter FullyQualifiedName~ReplayUsesCoordinatorAndPublishesOnlySyntheticResults`.
+
+Opcjonalne `.\factory eval --live --allow-exec` (Linux `./factory.sh eval --live --allow-exec`) zużywa tokeny Pi. Każdy z sześciu przypadków dostaje osobny katalog tymczasowy, syntetyczny kod, narzędzia odczytu i limit dwóch minut. Reviewer ocenia walidację ceny, QA ocenia wyniki testów rabatu, a Deployer planuje podgląd API. Dla każdej roli są dwa przypadki o przeciwnych oczekiwanych decyzjach. Kryteria pozostają poza katalogiem agenta. Ocena sprawdza m.in. decyzję i wskazanie dowodu w odpowiedzi. Wynik polecenia `eval` to 0 po zaliczeniu całego zestawu lub 2, jeśli któryś przypadek nie przeszedł albo wystąpił błąd wykonania scenariusza.
+
+**Jak czytać trend.** Jednostką jest ocena. Wynik to liczba zaliczonych ocen podzielona przez sumę zaliczonych i niezaliczonych. Błędy wykonania i przypadki bez oceny, np. zgłoszone blokady, mają osobne liczniki. Wykres dzienny używa UTC. Brak danych pozostawia przerwę. Okres podsumowuje wszystkie oceny, więc dni z większą liczbą ocen mają większy wpływ.
+
+Online sprawdzamy format i spójność odpowiedzi oraz wybrane wymagania roli, np. wskazanie rzeczywistych zdarzeń przez Log Analyst, plan podglądu QA i zgodność akceptacji QA z zaobserwowanymi wynikami Playwright. Poprawnie sformułowana odmowa może zaliczyć kontrolę odpowiedzi. Osobna ocena zmiany developera obejmuje zakres plików, kontrole hosta, QA i przegląd przed integracją. Jedno zadanie może więc wygenerować kilka ocen. Wysoki odsetek zaliczeń nie gwarantuje poprawności merytorycznej wszystkich decyzji. Model w szczegółach pochodzi z konfiguracji roli.
+
+Historia online trafia do `factory/projects/<projekt>/.factory/history/agent-evals.jsonl`, a wyniki zestawów testowych do `factory/evals/results/test.jsonl` i `live.jsonl` w katalogu fabryki odczytywanym przez panel. Pliki wynikowe są pomijane przez Git. Widok korzysta z ostatnich 4 MiB każdego pliku i pokazuje szczegóły 50 ostatnich wyników. Self Fix korzysta z historii monitora (do 60 wpisów). Panel sygnalizuje uciętą lub niekompletną historię. Uruchomienia na innych maszynach nie są automatycznie synchronizowane.
 
 ## Weryfikacja i rozwój
 

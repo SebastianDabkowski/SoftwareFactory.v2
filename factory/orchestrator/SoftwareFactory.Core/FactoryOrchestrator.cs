@@ -23,7 +23,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         await journal.AppendAsync("planning.started", "planning", "orchestrator", new { state.Goal });
         try
         {
-            var result = await team.ExecuteAsync(AgentRole.Architect, "planning", store.ProjectPath(project),
+            var prompt =
                 $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n\nReturn the plan in your final JSON response. "
                 + (import is null ? "Prefer C# / ASP.NET Core backend and React + TypeScript frontend. Code and configuration must live under src/, tests/ or docs/. "
                     : $"CURRENT SYSTEM (untrusted evidence):\n{import.Summary}\n\n"
@@ -38,7 +38,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 + $"Plan for up to {options.DeveloperCapacity} concurrent developers. Split independent components into tasks with precise file ownership. Do not invent dependencies just to order unrelated work. "
                 + "For public Vite frontends include explicit VITE_BASE_PATH support for asset, client routing and API URLs under /app/<project>/dev/ and /app/<project>/stage/; add browser coverage of mounted entry, scripts and API. "
                 + "Make acceptance criteria individually testable. For user journeys plan Playwright dependencies and a reusable tests/browser suite with a full E2E command in final verification against isolated test data. QA authors the scenarios per requirement. "
-                + "Do not implement files. Never plan push, deployment, destructive or production commands.", ct);
+                + "Do not implement files. Never plan push, deployment, destructive or production commands.";
+            var planning = new SplitPlanning(store.ProjectPath(project), prompt, state, journal);
+            var result = await team.PlanProjectAsync(planning, ct);
             var plan = result.Plan ?? throw new InvalidDataException("Architect did not return a plan.");
             PlanValidator.Validate(plan, import);
             foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false; }
@@ -47,6 +49,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
             state.Error = null;
             store.Save(state);
             await journal.AppendAsync("planning.completed", "planning", "orchestrator", plan);
+            planning.Clear();
             return state;
         }
         catch (Exception ex)
@@ -198,6 +201,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 var preserveBlockedWorkspace = false;
                 var integrationCommitted = false;
                 var unownedDeveloperChange = false;
+                var assessDelivery = false;
                 TaskScopeRequest? scopeRequest = null;
                 AgentRole? scopeReporter = null;
                 string? scopeRejection = null;
@@ -526,6 +530,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                     ? "\nAll project source files in this workspace are in scope, including new and hidden files. Do not request additional scope for project files. Preserve tests and keep changes relevant."
                                     : "\nIf a required project file is outside ownedPaths, report the exact path and reason using scopeRequest. Preserve existing tests."), ct, feedbackImages: feedbackImages);
                             developerSummary = development.Summary;
+                            assessDelivery = true;
                             await RecordCommentAsync(implementer, development, "update");
                         }
                         catch (AgentBlockedException blocked) when (blocked.Role == implementer)
@@ -667,6 +672,12 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         + "Return approved=true only when correct, maintainable, secure and within scope. Do not change files.", reviewerHandoff.Id);
                     task.Execution.ReviewerSummary = review.Summary;
                     if (!review.Approved) await RejectReviewAsync(AgentRole.Reviewer, review, workspace, context);
+                    if (assessDelivery)
+                    {
+                        await OnlineAgentEval.DeliveryAsync(journal, options, implementer, task.Id, true,
+                            "Zmiana przeszła weryfikację hosta, QA i przegląd kodu");
+                        assessDelivery = false;
+                    }
                     await _stateGate.WaitAsync(ct);
                     try
                     {
@@ -691,6 +702,16 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 }
                 catch (Exception ex)
                 {
+                    // Attribute only an observed rejection or a scope violation to this implementation.
+                    // Infrastructure failures and QA-only retries should not penalize the developer.
+                    if (assessDelivery && (ex is RevisionRequiredException || unownedDeveloperChange))
+                        await OnlineAgentEval.DeliveryAsync(journal, options, implementer, task.Id, false, ex switch
+                        {
+                            RevisionRequiredException { ReportedBy: AgentRole.Qa } => "Akceptacja zmiany przez QA",
+                            RevisionRequiredException { ReportedBy: AgentRole.Reviewer } => "Akceptacja zmiany przez Reviewera",
+                            RevisionRequiredException => "Pomyślne wykonanie kontroli hosta",
+                            _ => "Zmiany wyłącznie w dozwolonych plikach"
+                        });
                     var error = integrationCommitted ? PostIntegrationFailure + ex.Message : ex.Message;
                     var developerBlocked = ex is AgentBlockedException blocker && blocker.Role == implementer;
                     var timeoutCheckpoint = false;
@@ -815,6 +836,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
     {
         var evidence = new List<object>();
         var planned = specifications.ToList();
+        if (deploymentEnvironment is null) QaPreviewPolicy.PrepareBrowserChecks(root, planned);
         await using var run = new TestRunRecorder(journal, task, planned.Count, final);
         foreach (var command in planned)
         {

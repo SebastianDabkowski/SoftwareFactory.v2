@@ -63,6 +63,7 @@ internal static class PanelAuth
         admin.AddEndpointFilter((context, next) => Current(context.HttpContext)?.Account.IsAdmin == true
             ? next(context) : ValueTask.FromResult<object?>(Problem(403, "Wymagane jest konto administratora.")));
         AgentModelSettingsEndpoints.Map(admin.MapGroup("/agent-models"));
+        AgentSkillEndpoints.Map(admin.MapGroup("/agent-skills"));
         PublicOriginSettingsEndpoints.Map(admin.MapGroup("/public-origin"));
         admin.MapGet("/accounts", (PanelAccounts accounts) => Results.Ok(accounts.AdminView()));
         admin.MapPost("/invite", (PanelAccounts accounts) => Results.Ok(new { code = accounts.RotateInvite() }));

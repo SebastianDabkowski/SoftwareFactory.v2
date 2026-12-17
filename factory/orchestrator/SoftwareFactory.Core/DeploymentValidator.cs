@@ -139,13 +139,18 @@ public static class DeploymentValidator
             : executable == "bash" && args.Contains("scripts/test.sh", StringComparer.Ordinal);
     }
 
+    internal const string PostgresVersionError = "Managed PostgreSQL requires deployment.postgres.majorVersion in 15..18.";
+    internal const string PostgresKeyError = "Managed PostgreSQL requires deployment.postgres.connectionStringEnv = ConnectionStrings__<name> (20..80 characters total, name matches [A-Za-z0-9_]+, no credentials).";
+
     internal static void ValidatePostgres(LocalPostgres? postgres)
     {
         if (postgres is null) return;
         const string prefix = "ConnectionStrings__";
-        if (postgres.MajorVersion is < 15 or > 18 || postgres.ConnectionStringEnv is not { Length: > 19 and <= 80 } name
+        if (postgres.MajorVersion is < 15 or > 18)
+            throw new InvalidDataException(PostgresVersionError);
+        if (postgres.ConnectionStringEnv is not { Length: > 19 and <= 80 } name
             || !name.StartsWith(prefix, StringComparison.Ordinal) || name[prefix.Length..].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_'))
-            throw new InvalidDataException("Managed PostgreSQL requires majorVersion 15..18 and an ASP.NET Core ConnectionStrings__<name> environment key (no credentials).");
+            throw new InvalidDataException(PostgresKeyError);
     }
 
     // Existing prepared plans can still run; NEW candidates must exercise the actual wrappers

@@ -6,6 +6,12 @@ W nagłówku wybranego projektu każdy zalogowany użytkownik może wybrać **Po
 
 Trasa `GET /api/projects/{name}/source.zip` ma tę samą obsługę w panelu i czytniku przejściowym. W drugim przypadku sesję sprawdza Caddy za pośrednictwem panelu. Przed usunięciem importu sprawdź, czy główny panel obsługuje już obie funkcje. Bez logowania pobranie musi zwracać 401.
 
+## Skille agentów podczas aktualizacji panelu
+
+Przed włączeniem usługi utwórz katalog `/opt/softwarefactory/SoftwareFactory.v2/factory/.agent-skills` z właścicielem `factory:factory` i trybem `0700`. Usługa może zapisywać tylko w tym katalogu fabryki. Główny panel musi autoryzować `GET /api/admin/agent-models` wyłącznie dla administratorów.
+
+Caddy sprawdza sesję administratora na tej trasie przed przekazaniem zapytań do `/api/admin/agent-skills` i operacji zapisu. Znacznik administratora ustawia wyłącznie proxy po potwierdzeniu sesji. Zachowaj ograniczenie dostępu do gniazda, usuwanie nagłówka na innych trasach i wymóg `X-Factory-Request: 1` przy zapisie JSON. Przed wyłączeniem usługi pomocniczej sprawdź odczyt i zapis biblioteki w głównym API.
+
 ## Aktywność agentów
 
 Czytnik obsługuje również `GET /api/evals` z tymi samymi filtrami co panel. Caddy weryfikuje sesję przez główny panel przed przekazaniem zapytania do gniazda. Przed usunięciem importu potwierdź dostępność ocen w głównym API i odpowiedź 401 dla użytkownika bez sesji.

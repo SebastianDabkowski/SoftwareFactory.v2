@@ -6,6 +6,7 @@ factory/projects/*/
 factory/workspaces/*/
 factory/evals/results/
 factory/.secrets/
+factory/.agent-skills/
 !factory/projects/.gitkeep
 !factory/workspaces/.gitkeep
 *.user

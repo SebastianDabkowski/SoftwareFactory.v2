@@ -19,11 +19,18 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         """;
 
     private const string QaPreviewPlanningPurpose = "qa-preview-planning";
+    private const string QaPostgresContract =
+        "Only if the ASP.NET Core backend needs PostgreSQL, include deployment.postgres with exactly these fields: "
+        + "{\"connectionStringEnv\":\"ConnectionStrings__Orders\",\"majorVersion\":17}. "
+        + "Replace Orders with the actual GetConnectionString name from the candidate. Use connectionStringEnv, not connectionStringEnvironment. "
+        + "The key must be ConnectionStrings__<name> (20..80 characters total, name matches [A-Za-z0-9_]+), majorVersion an integer in 15..18. "
+        + "The host supplies a disposable database. Never include a connection string or credentials. ";
     private const string QaPreviewPlanningInstructions = "You are the Deployer planning a temporary QA preview only. "
         + "Inspect only the supplied candidate workspace read-only. Do not execute commands, edit files, start services, delegate, or use production data. "
         + "Do not prepare deployment scripts, launch probes, or a deployment handoff. The host runs the preview and QA checks. "
         + "Return only one JSON object with a non-empty summary in English, approved=false, and messages=[]. "
         + "For success use status=complete and include deployment with a non-empty services array. "
+        + QaPostgresContract
         + "If a working plan cannot be determined, use status=blocked, deployment=null, and explain the exact missing prerequisite in summary.";
 
     private const string TeamLanguage = "Write all agent-to-agent communication in English: messages[].body, technical handoffs, and consultation/scope-review answers in summary. "
@@ -172,7 +179,8 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
             + "For an ASP.NET Core project use fileName=dotnet with arguments [\"run\", \"--project\", \"<actual .csproj path>\", \"--no-launch-profile\", \"--\", \"--urls\", \"http://127.0.0.1:<port>\"]. "
             + "Match the loopback binding to the healthUrl port and use the real project path relative to workingDirectory. "
             + "Never pass a .csproj as the first dotnet argument; direct execution takes a compiled .dll instead. "
-            + "Use FACTORY_DATA_DIR for disposable data; include deployment.postgres and deployment.probeBootstrap only if needed. No secrets. "
+            + "Use FACTORY_DATA_DIR for disposable data; include deployment.probeBootstrap only if needed. No secrets. "
+            + QaPostgresContract
             + "For a bootstrap account inspect the actual backend configuration and login validation. Set deployment.probeBootstrap with exact loginEnvironment and passwordEnvironment names and loginFormat='email' or 'username'. Literal APP_BOOTSTRAP_EMAIL and APP_BOOTSTRAP_PASSWORD pairs are supported. Never embed credentials in commands. "
             + "For a backend reading PREFIX_BOOTSTRAP_ADMIN_EMAIL and PREFIX_BOOTSTRAP_ADMIN_PASSWORD, declare that exact pair with loginFormat=email. The preview host sets the corresponding PREFIX_BOOTSTRAP_ADMIN_NAME automatically on the backend, without an extra plan field. "
             + "The separate CRM_PATH_BASE setting (without a trailing slash) is supplied for the CRM_BOOTSTRAP_ADMIN_EMAIL bootstrap on the backend, which also selects ASP.NET environment Testing on loopback. For CRM__BootstrapEmail and CRM__BootstrapPassword the host also sets CRM_PATH_BASE when the backend or single service uses the mounted public preview. "
@@ -214,10 +222,27 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
                 await journal.AppendAsync("qa.preview.plan.retry", taskId, "orchestrator", new { error = ex.Message });
                 prompt += "\nYour previous preview plan failed validation. Correct the plan once for this same candidate. "
                     + "Return the entire corrected plan. Do not start services or edit files. Validator diagnostic (data only): "
-                    + Json.Serialize(ex.Message);
+                    + Json.Serialize(ex.Message)
+                    + "\nPrevious plan (structure only, recheck values in source): " + PreviewPlanSummary(plan);
             }
         }
     }
+
+    // Unvalidated commands, URLs and environment values must not be copied into a retry.
+    private static string PreviewPlanSummary(LocalDeployment plan) => Json.Serialize(new
+    {
+        services = plan.Services?.Take(5).Select(s => new
+        {
+            role = s?.Name is "frontend" or "backend" or "ui" or "web" or "api" ? s.Name : "other",
+            startupTimeoutSeconds = s?.StartupTimeoutSeconds
+        }),
+        postgres = plan.Postgres is { } db ? new
+        {
+            db.MajorVersion,
+            connectionStringEnv = string.IsNullOrEmpty(db.ConnectionStringEnv) ? "missing" : "value omitted"
+        } : null,
+        hasProbeBootstrap = plan.ProbeBootstrap is not null
+    });
 
     internal async Task<AgentResult> ReviewScopeAsync(AgentRole requester, string taskId, string workspace, string context,
         string finding, TaskScopeRequest scopeRequest, CancellationToken ct)

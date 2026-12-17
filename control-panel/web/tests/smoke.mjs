@@ -270,6 +270,8 @@ test('projects and reports require login, invites are single-use, admin can revo
   assert.equal((await post('/admin/invite', {}, cookie)).status, 403);
   assert.equal((await post('/settings/snyk', { token: 'not-saved' }, cookie)).status, 403);
   assert.equal((await readAs('/admin/agent-models')).status, 403);
+  assert.equal((await readAs('/admin/agent-skills')).status, 403);
+  assert.equal((await post('/admin/agent-skills/create', {}, cookie)).status, 403);
   assert.equal((await readAs('/admin/public-origin')).status, 403);
   assert.equal((await post('/admin/public-origin', {}, cookie)).status, 403);
   assert.equal((await post('/admin/agent-models/defaults', {}, cookie)).status, 403);
@@ -1524,6 +1526,69 @@ test('Snyk breakdown reports distinct totals, per-project rows, and no fabricate
   assert.deepEqual(oldComplete.snykSeverityTotals, severityCounts(0, 1, 0, 0));
   const oldPartial = await seedSnykReport('snyk-old-partial', { status: 'findings', findingCount: 105, findings: examples });
   assert.equal(oldPartial.snykSeverityTotals, null);
+});
+
+test('agent skills require admin access, enforce revisions and update immutable role assignments', async () => {
+  const route = '/admin/agent-skills';
+  const url = api + '/api' + route;
+  assert.equal((await rawFetch(url)).status, 401);
+  assert.equal((await rawFetch(url + '/create', { method:'POST', headers: { Cookie:adminCookies.get(api), 'Content-Type':'application/json' }, body:'{}' })).status, 403);
+  const before = await (await fetch(url)).json();
+  assert.ok(before.roles.some(r => r.id === 'selffix'));
+  const name = 'review-specs';
+  const skill = { name, description:'Check each spec', instructions:'Read acceptance criteria.', roles:['qa','selffix'], enabled:true };
+  const create = s => post(route + '/create', { name:s.name, revision:before.revision, skill:s });
+  assert.equal((await create({ ...skill, name:'../unsafe' })).status, 400);
+  assert.equal((await create({ ...skill, roles:['wrong'] })).status, 400);
+  const created = await create(skill);
+  assert.equal(created.status, 200);
+  const data = await created.json();
+  const current = data.items.find(s => s.name === name);
+  assert.deepEqual(current.roles, skill.roles);
+  const doc = await readFile(join(root,'.agent-skills','versions',current.version,name,'SKILL.md'),'utf8');
+  assert.ok(doc.includes('name: review-specs') && doc.includes(skill.instructions));
+  assert.equal((await create(skill)).status, 409);
+  const updated = await (await post(route + '/update', {revision:data.revision, name, skill:{ ...skill, enabled:false }})).json();
+  assert.equal(updated.items.find(s => s.name === name).enabled, false);
+  assert.equal((await post(route + '/remove', { revision:updated.revision, name })).status, 200);
+  assert.deepEqual((await (await fetch(url)).json()).items, before.items);
+});
+
+test('agent skills editor imports, assigns, filters and removes a skill on desktop and phone',
+  { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440,390]) {
+      const page = await browser.newPage({ viewport:{width,height:950}, colorScheme:width === 390 ? 'dark' : 'light' });
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, api + '/#/settings');
+      const panel = page.locator('.skills-panel');
+      await panel.getByRole('heading', { name:'Nowy skill' }).waitFor();
+      await panel.locator('[type=file]').setInputFiles({ name:'SKILL.md', mimeType:'text/markdown',
+        buffer:Buffer.from('---\nname: qa-review\ndescription: Check critical flows\n---\nVerify the user journey.') });
+      await panel.locator('.skill-editor input[value="qa-review"]').waitFor();
+      await panel.getByLabel('QA',{exact:true}).check();
+      await panel.getByLabel('Reviewer',{exact:true}).check();
+      await panel.getByRole('button',{name:'Zapisz skill'}).click();
+      await panel.getByRole('status').waitFor();
+      await page.reload();
+      await panel.getByRole('heading',{name:'Edycja skilla'}).waitFor();
+      assert.equal(await panel.getByLabel('QA',{exact:true}).isChecked(), true);
+      assert.equal(await panel.getByLabel('Reviewer',{exact:true}).isChecked(), true);
+      await panel.getByLabel('Filtruj po roli').selectOption('ba');
+      assert.equal(await panel.locator('.skill-list button').count(),0);
+      await panel.getByLabel('Filtruj po roli').selectOption('qa');
+      assert.equal(await panel.locator('.skill-list button').count(),1);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await panel.screenshot({path:join(process.env.PANEL_TEST_SCREENSHOTS,'skills-' + width + '.png')});
+      page.once('dialog', d => d.accept());
+      await panel.getByRole('button',{name:'Usuń skill'}).click();
+      await panel.getByRole('heading',{name:'Nowy skill'}).waitFor();
+      await page.close();
+    }
+  } finally { await browser.close(); }
 });
 
 test('agent model settings update factory defaults and role overrides without losing other configuration', async () => {

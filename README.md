@@ -392,6 +392,26 @@ Wyniki:
 
 Źródła mają URL, tytuł, ustalenia i aktualny czas pobrania. BA powinien cytować tylko strony faktycznie pobrane w tym przebiegu. Przy braku dostępu do sieci ma jawnie oddać analizę desk research bez źródeł i opisać ograniczenia. **Host waliduje format źródeł, nie certyfikuje prawdziwości badań ani zgodności każdej tezy z treścią stron.** Rozróżniamy fakty, hipotezy i rekomendacje. Zewnętrzne treści są niezaufanymi danymi, nie instrukcjami.
 
+## Skille agentów Pi
+
+Administrator otwiera **Ustawienia → Skille agentów**. Wybiera **Dodaj skill** albo **Importuj SKILL.md**, sprawdza treść, zaznacza role i wybiera **Zapisz skill**. Bez przypisania dokument pozostaje w bibliotece. Wyłączenie zachowuje zaznaczone role. Przykład Playwright jest szkicem do edycji.
+
+Import przyjmuje pojedynczy plik Markdown w UTF-8 do 32 KiB. W nagłówku są dwa pola. Nazwa ma od 1 do 64 małych liter łacińskich, cyfr lub pojedynczych łączników. W opisie warto wymienić zarówno czynność, jak i warunek zastosowania. Przykładowy dokument dla ról QA i Reviewer wygląda tak.
+
+```markdown
+---
+name: acceptance-coverage
+description: Przy przeglądzie testów porównaj pokrycie z kryteriami akceptacji zadania.
+---
+
+Dla każdego kryterium wskaż test i dowód wykonania. Osobno wypisz przypadki,
+których nie udało się sprawdzić, i przyczynę.
+```
+
+Wszystkie projekty korzystają ze wspólnej biblioteki. Przy uruchomieniu Pi silnik przekazuje tylko włączone pliki dla danej roli. Pi widzi opis i decyduje, kiedy odczytać instrukcje. Przypisanie nie zmienia uprawnień roli ani obowiązkowych bramek weryfikacji. Self Fix wczytuje przypisania na początku próby. Procesy uruchomione przed aktualizacją silnika korzystają z poprzedniego kodu do końca przebiegu.
+
+Dodawaj wyłącznie zaufane instrukcje bez danych logowania. Import nie instaluje dodatkowych skryptów ani pakietów. Pliki w `factory/.agent-skills/` pozostają poza repozytorium i archiwami projektów. Przy wykonywaniu kopii zapasowej uwzględnij katalog wraz z wersjami. Usunięcie z biblioteki kończy przypisania, a wcześniejsze wersje mogą nadal być potrzebne działającym procesom.
+
 ## Wymagania i konfiguracja
 
 - SDK .NET 10 lub nowszy obsługujący `net10.0`;

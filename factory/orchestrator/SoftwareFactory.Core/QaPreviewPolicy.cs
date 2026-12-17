@@ -68,6 +68,10 @@ internal static class QaPreviewPolicy
                 && !File.Exists(entry) && ViteLaunch.CanRestore(directory);
         }
         if (error == "Cannot prepare temporary QA preview: Invalid or duplicate service name/startup timeout.") return true;
+        const string planning = "Cannot prepare temporary QA preview: ";
+        if (error == planning + "Managed PostgreSQL requires majorVersion 15..18 and an ASP.NET Core ConnectionStrings__<name> environment key (no credentials)."
+            || error == planning + DeploymentValidator.PostgresVersionError || error == planning + DeploymentValidator.PostgresKeyError)
+            return true;
         if (!error.StartsWith("Cannot prepare temporary QA preview: Deployer blocked:", StringComparison.Ordinal)) return false;
         if (!RequiresPreview(project, workspace, task)) return true;
         return File.Exists(Path.Combine(workspace, "src", "frontend", "package.json"))

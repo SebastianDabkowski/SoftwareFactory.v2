@@ -1,3 +1,24 @@
+# Never pass a client-supplied admin marker to the socket.
+@agentSkills {
+    method GET POST
+    path /api/admin/agent-skills /api/admin/agent-skills/create /api/admin/agent-skills/update /api/admin/agent-skills/remove
+}
+handle @agentSkills {
+    route {
+        forward_auth 127.0.0.1:5097 {
+            uri /api/admin/agent-models
+            header_up Host 127.0.0.1:5097
+            header_up -Authorization
+            header_up -X-*
+        }
+        reverse_proxy unix//run/softwarefactory-activity.sock {
+            header_up -Cookie
+            header_up -Authorization
+            header_up X-Factory-Verified-Admin 1
+            header_down -Set-Cookie
+        }
+    }
+}
 # The main panel authenticates all read-only routes before the Unix socket.
 @agentActivity {
     method GET
@@ -14,6 +35,7 @@ handle @agentActivity {
         reverse_proxy unix//run/softwarefactory-activity.sock {
             header_up -Cookie
             header_up -Authorization
+            header_up -X-Factory-Verified-Admin
             header_down -Set-Cookie
         }
     }

@@ -51,6 +51,21 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             "--tools", tools,
             "--name", $"factory-{request.Role}-{request.TaskId}", "--append-system-prompt", request.Instructions
         };
+        if (!repair && store is not null)
+        {
+            var skillArgs = new List<string>();
+            try
+            {
+                var names = AgentSkills.AddArguments(store.Root, request.Role, skillArgs);
+                args.AddRange(skillArgs);
+                if (names.Count > 0)
+                    await journal.AppendAsync("agent.skills.available", request.TaskId, request.Role.ToString(), new { names });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException or ArgumentException)
+            {
+                await journal.AppendAsync("agent.skills.unavailable", request.TaskId, request.Role.ToString(), new { reason = "Invalid skill catalog or document." });
+            }
+        }
         if (useContext7)
         {
             var extension = FactoryStore.SafePath(store?.Root ?? throw new InvalidOperationException("Context7 requires a factory root."), "extensions/context7.mjs");
@@ -474,7 +489,10 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                     || !document.RootElement.EnumerateObject().Any(p => p.Name.Equals("status", StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidDataException("Fenced JSON is not an agent result.");
             }
-            return Json.Parse<AgentResult>(input);
+            var result = Json.Parse<AgentResult>(input);
+            if (result.Deployment?.Postgres is { } db && input.Contains(PostgresEnvAlias, StringComparison.OrdinalIgnoreCase))
+                result.Deployment.Postgres = ReadPostgresAlias(input, db);
+            return result;
         }
         try { return Parse(text); }
         catch (System.Text.Json.JsonException)
@@ -498,6 +516,26 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             }
             return Parse(repaired.ToString());
         }
+    }
+
+    // Accept the expanded spelling only at agent ingress. Persist the canonical field
+    // and leave version and key validation to the normal deployment validator.
+    private const string PostgresEnvAlias = "connectionStringEnvironment";
+
+    private static LocalPostgres ReadPostgresAlias(string input, LocalPostgres db)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(input);
+        var node = document.RootElement;
+        foreach (var name in new[] { "deployment", "postgres" })
+            node = node.EnumerateObject().Last(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
+        var keys = node.EnumerateObject().Where(p => p.Name.Equals(PostgresEnvAlias, StringComparison.OrdinalIgnoreCase)
+            || p.Name.Equals("connectionStringEnv", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (keys.Length > 1)
+            throw new InvalidDataException("Use only one deployment.postgres.connectionStringEnv field.");
+        return keys is [var key] && key.Name.Equals(PostgresEnvAlias, StringComparison.OrdinalIgnoreCase)
+            && key.Value.ValueKind == System.Text.Json.JsonValueKind.String
+            ? db with { ConnectionStringEnv = key.Value.GetString()! }
+            : db;
     }
 
     private static string ExtractFirstJsonObject(string text)

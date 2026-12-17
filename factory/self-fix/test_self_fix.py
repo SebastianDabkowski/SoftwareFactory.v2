@@ -19,6 +19,22 @@ deploy = runpy.run_path(str(SOURCE / "deploy-local.py"))
 
 
 class RepairTests(unittest.TestCase):
+    def test_self_fix_skills_are_approved_for_the_role_and_hash_checked(self):
+        flags = worker["self_fix_skill_flags"]
+        self.assertEqual(flags(self.root), [])
+        folder = self.root / ".agent-skills"
+        document = b"---\nname: verify\ndescription: Check evidence\n---\nRead evidence."
+        version = worker["hashlib"].sha256(document).hexdigest().upper()
+        path = folder / "versions" / version / "verify" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(document)
+        entry = dict(name="verify", roles=["selffix", "qa"], version=version, enabled=True)
+        (folder / "catalog.json").write_text(json.dumps([dict(entry, roles=["developer"], name="dev"),
+                                                        dict(entry, enabled=False, name="disabled"), entry]))
+        self.assertEqual(flags(self.root), ["--skill", str(path.resolve())])
+        path.write_text("changed")
+        self.assertEqual(flags(self.root), [])
+
     def run_monitor(self, repair, model):
         main = worker["main"]
         with patch.dict(main.__globals__, repair=repair, run=model), patch.dict(os.environ,
@@ -250,6 +266,67 @@ class RepairTests(unittest.TestCase):
             detail = worker["failure_detail"](failure.exception, "planning")
             self.assertIn("JSON", detail)
             self.assertNotIn("private", detail)
+
+    def test_only_one_complete_fenced_json_is_recovered(self):
+        ask = worker["ask_self_fix"]
+        reply = '```json\n{"summary":"ok"}\n```'
+        for text in (reply, "comment " + reply, reply + reply):
+            event = {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+            with patch.dict(ask.__globals__, run=Mock(return_value=json.dumps(event))):
+                if text == reply:
+                    self.assertEqual(ask(self.root, [], {}, "", {}), {"summary": "ok"})
+                else:
+                    with self.assertRaises(worker["ResponseSchemaError"]):
+                        ask(self.root, [], {}, "", {})
+
+    def test_git_rejection_switches_to_checked_exact_edits(self):
+        if not __import__("shutil").which("git"):
+            self.skipTest("Git required")
+        repo = self.root / "seed"
+        name = "factory/orchestrator/SoftwareFactory.Core/Preview.cs"
+        file = repo / name
+        file.parent.mkdir(parents=True)
+        original = b"first\nold\nlast"
+        file.write_bytes(original)
+        for args in (["init", "-b", "main"], ["add", name], ["commit", "-m", "seed"]):
+            subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "user.name=Test", "-c", "user.email=t@example.test", *args],
+                           cwd=repo, check=True, capture_output=True)
+        fn = worker["repair"]
+        self.decision.update(diagnosis="factory", owner="factory", plan="repair")
+        settings = dict(os.environ, SELF_FIX_REPO=str(repo), SELF_FIX_BRANCH="main",
+                        SELF_FIX_VERIFY=sys.executable, SELF_FIX_LOCAL="0")
+        with patch.object(os, "environ", settings), \
+             patch.dict(fn.__globals__, ask_self_fix=Mock(return_value={"patch": "broken", "summary": "test"})):
+            with self.assertRaises(subprocess.CalledProcessError):
+                fn(self.incident, self.root, self.cache / "candidate.json", self.phases.append, self.decision)
+        self.assertTrue(self.decision["useExactEdits"])
+        self.assertNotIn("verifying", self.phases)
+        ask = Mock(return_value={"edits": [{"path": name, "before": "old", "after": "new"},
+                                           {"path": name, "before": "last", "after": "end"}], "summary": "done"})
+        with patch.dict(fn.__globals__, ask_self_fix=ask):
+            diff, _, _ = worker["propose_repair"](self.root, repo, self.incident, {}, self.phases.append, self.decision)
+        self.assertIn("edits array", ask.call_args.args[-2])
+        self.assertEqual(original, file.read_bytes())
+        subprocess.run(["git", "apply", "--cached", "--check", "-"], cwd=repo, input=diff.encode(), check=True)
+        self.assertIn("+new", diff)
+        self.assertIn("+end", diff)
+        error = subprocess.CalledProcessError(128, ["git"], stderr="error: corrupt patch at line 42\nprivate")
+        detail = worker["failure_detail"](error, "repairing")
+        self.assertIn("42", detail)
+        self.assertNotIn("private", detail)
+
+    def test_exact_edits_reject_ambiguous_stale_overlapping_and_out_of_scope_changes(self):
+        path = "factory/orchestrator/SoftwareFactory.Tests/Preview.cs"
+        file = self.root / path
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"first line\nlast line\n")
+        edit = {"path": path, "before": "first line", "after": "new"}
+        for edits in ([dict(edit, before="line")], [dict(edit, before="missing")],
+                      [edit, dict(edit, before="first")], [dict(edit, path="factory/projects/project-a/a.cs")],
+                      [dict(edit, path=path.replace("Preview", "../SoftwareFactory.Tests/Preview"))]):
+            with self.assertRaises(worker["ResponseSchemaError"]):
+                worker["patch_from_edits"](self.root, edits)
+        self.assertEqual(file.read_bytes(), b"first line\nlast line\n")
 
     def test_provider_filter_never_requests_a_patch_or_handoff(self):
         self.incident = (*self.incident[:-1], "provider-filter")

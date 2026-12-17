@@ -58,6 +58,86 @@ public sealed class QaPreviewPlanningTests
         new(name, new("node", ["server.js"], TimeoutSeconds: 3600), $"http://127.0.0.1:{port}/api/health", timeout);
 
     [Theory]
+    [InlineData("""{"database":"orders","connectionStringEnvironment":"ConnectionStrings__Orders"}""", 17)]
+    [InlineData("""{"majorVersion":17,"connectionStringEnvironment":"ConnectionStrings__Orders"}""", 17)]
+    [InlineData("""{"connectionStringEnvironment":"ConnectionStrings__Orders","majorVersion":18}""", 18)]
+    [InlineData("""{"connectionStringEnv":"ConnectionStrings__Orders","majorVersion":15}""", 15)]
+    public void AgentPostgresSpellingIsNormalizedBeforePreviewValidation(string fields, int major)
+    {
+        var plan = PiAgentRunner.ParseResult("{\"deployment\":{\"postgres\":" + fields + "}}").Deployment!;
+        plan.Services.Add(Service("backend", 90));
+        DeploymentValidator.ValidatePreview(plan);
+        Assert.Equal(new LocalPostgres("ConnectionStrings__Orders", major), plan.Postgres);
+        Assert.DoesNotContain("connectionStringEnvironment", Json.Serialize(plan));
+    }
+
+    [Fact]
+    public void ConflictingPostgresFieldsAreNeverGuessed()
+    {
+        Assert.Throws<InvalidDataException>(() => PiAgentRunner.ParseResult("""
+            {"deployment":{"postgres":{"connectionStringEnv":"ConnectionStrings__One","connectionStringEnvironment":"ConnectionStrings__Two"}}}
+            """));
+    }
+
+    [Theory]
+    [InlineData("ConnectionStrings__Orders", 14, "majorVersion")]
+    [InlineData("ConnectionStrings__Orders", 19, "majorVersion")]
+    [InlineData("ConnectionStrings__Orders-1", 17, "connectionStringEnv")]
+    [InlineData("ConnectionStrings__Orders;Password=secret", 17, "connectionStringEnv")]
+    [InlineData("NODE_OPTIONS", 17, "connectionStringEnv")]
+    public void ExpandedFieldHasTheSameRestrictions(string key, int version, string field)
+    {
+        var plan = PiAgentRunner.ParseResult(Json.Serialize(new
+        {
+            deployment = new { postgres = new { connectionStringEnvironment = key, majorVersion = version } }
+        })).Deployment!;
+        plan.Services.Add(Service("backend", 90));
+        var error = Assert.Throws<InvalidDataException>(() => DeploymentValidator.ValidatePreview(plan));
+        Assert.Contains("deployment.postgres." + field, error.Message);
+        Assert.DoesNotContain("secret", error.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PostgresReplanIsBoundedAndDoesNotEchoUntrustedValues(bool correct)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var team = new AgentCoordinator(f.Store, new FactoryOptions(), f.Agents, journal);
+        var calls = 0;
+        f.Agents.OnRun = request =>
+        {
+            calls++;
+            foreach (var text in new[] { request.Prompt, request.Instructions })
+            {
+                Assert.Contains("\"connectionStringEnv\"", text);
+                Assert.Contains("15..18", text);
+                Assert.Contains("20..80", text);
+                Assert.Contains("[A-Za-z0-9_]+", text);
+            }
+            if (calls == 2)
+            {
+                Assert.Contains("deployment.postgres.connectionStringEnv", request.Prompt);
+                Assert.Contains("\"majorVersion\": 16", request.Prompt);
+                Assert.Contains("\"startupTimeoutSeconds\": 85", request.Prompt);
+                Assert.DoesNotContain("private-value", request.Prompt);
+            }
+            var valid = correct && calls == 2;
+            return Task.FromResult(new AgentResult { Summary = "Preview", Deployment = new()
+            {
+                Services = [valid ? Service("backend", 85) : new("backend", new("node", ["private-value"]), "http://127.0.0.1:5080/private-value", 85)],
+                Postgres = new(valid ? "ConnectionStrings__Orders" : "Host=private-value", 16)
+            } });
+        };
+        var planning = team.PlanQaPreviewAsync("task-106", f.Store.ProjectPath("proj1"), "proj1", default);
+        if (correct) Assert.Equal("ConnectionStrings__Orders", (await planning).Postgres!.ConnectionStringEnv);
+        else await Assert.ThrowsAsync<InvalidDataException>(() => planning);
+        Assert.Equal(2, calls);
+        Assert.Empty(f.Commands.Calls);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(301)]
     public void StrictValidatorIdentifiesWrongTimeout(int seconds)
@@ -103,13 +183,17 @@ public sealed class QaPreviewPlanningTests
         Assert.Empty(f.Commands.Calls);
     }
 
-    [Fact]
-    public void RecheckOfLegacyPlanningFailureRequiresSavedCandidateAndBaseline()
+    [Theory]
+    [InlineData("Invalid or duplicate service name/startup timeout.")]
+    [InlineData("Managed PostgreSQL requires majorVersion 15..18 and an ASP.NET Core ConnectionStrings__<name> environment key (no credentials).")]
+    [InlineData(DeploymentValidator.PostgresVersionError)]
+    [InlineData(DeploymentValidator.PostgresKeyError)]
+    public void RecheckOfLegacyPlanningFailureRequiresSavedCandidateAndBaseline(string error)
     {
         using var f = new Fixture();
         var task = f.Plan.Tasks[0];
         task.FailureKind = FailureKind.Infrastructure;
-        task.Error = "Cannot prepare temporary QA preview: Invalid or duplicate service name/startup timeout.";
+        task.Error = "Cannot prepare temporary QA preview: " + error;
         task.Execution.DeveloperSummary = "Candidate ready";
         task.ReworkWorkspace = "attempt-01";
         var root = Path.Combine(f.Store.WorkspacePath("proj1", task.Id), task.ReworkWorkspace);
@@ -117,6 +201,8 @@ public sealed class QaPreviewPlanningTests
         Assert.False(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
         File.WriteAllText(root + ".baseline.json", "{}");
         Assert.True(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
+        task.Error += " unrelated error";
+        Assert.False(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));
         FactoryStore.AtomicWrite(Path.Combine(root, "src/frontend/package.json"), "{}");
         task.Error = "Cannot prepare temporary QA preview: Deployer blocked: VITE_BASE_PATH and /api missing API_PROXY_TARGET";
         Assert.True(QaPreviewPolicy.CanRecheck(f.Store, "proj1", task));

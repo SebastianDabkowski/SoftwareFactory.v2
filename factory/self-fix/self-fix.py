@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Watch blocked sprints and submit verified factory-only repairs."""
 from datetime import datetime, timedelta, timezone
+import difflib
 import fcntl
 import hashlib
 import json
@@ -211,7 +212,13 @@ def failure_detail(error, phase):
             elif "Permission denied" in output or "Read-only file system" in output:
                 detail += " Brak dostępu do plików potrzebnych w tym kroku."
         elif phase == "repairing" and "patch" in output.lower():
-            detail += " Proponowana łatka nie pasuje do kodu fabryki."
+            corrupt = re.search(r"corrupt patch at line (\d{1,7})\b", output)
+            if corrupt:
+                detail += f" Niepoprawny format łatki w wierszu {corrupt[1]}."
+            elif "patch does not apply" in output:
+                detail += " Kontekst łatki nie odpowiada aktualnej wersji pliku."
+            else:
+                detail += " Git odrzucił proponowaną łatkę."
         return detail
     return type(error).__name__ + "."
 
@@ -298,7 +305,9 @@ def ask_self_fix(source, flags, env, prompt, evidence):
     final = next(event["message"] for event in reversed(messages)
                  if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant")
     try:
-        response = json.loads("".join(part["text"] for part in final["content"] if part["type"] == "text"))
+        text = "".join(part["text"] for part in final["content"] if part["type"] == "text").strip()
+        fence = re.fullmatch(r"```(?:json)?\s*\n(.*)\n\s*```", text, re.DOTALL | re.IGNORECASE)
+        response = json.loads(fence[1] if fence else text)
     except json.JSONDecodeError:
         raise ResponseSchemaError("Odpowiedź modelu nie jest poprawnym JSON. Zwróć sam obiekt bez Markdown.") from None
     if not isinstance(response, dict):
@@ -340,10 +349,73 @@ def repair_plan(answer):
     return owner, plan
 
 
+def patch_from_edits(source, edits):
+    """Build hunk offsets from the read-only snapshot. Git still checks the exact diff."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 24:
+        raise ResponseSchemaError("Wymagana jest lista od 1 do 24 zmian w polu edits.")
+    files = {}
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise ResponseSchemaError("Każda zmiana wymaga path, before i after.")
+        name = required_text(edit, "path")
+        before, after = required_text(edit, "before"), edit.get("after")
+        if not isinstance(after, str) or before == after:
+            raise ResponseSchemaError("Podaj nowy tekst w polu after.")
+        if (not (MODEL_PATH.fullmatch(name) or name in ROUTER_PATHS)
+                or any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ResponseSchemaError("Zmiana poza zakresem naprawy fabryki.")
+        if name not in files:
+            path = source / name
+            if len(files) >= 6 or path.resolve() != source.resolve() / name or not path.is_file():
+                raise ResponseSchemaError("Wybierz do sześciu istniejących plików źródłowych fabryki.")
+            files[name] = (path.read_bytes().decode("utf-8"), [])
+        original, replacements = files[name]
+        start = original.find(before)
+        end = start + len(before)
+        if (start < 0 or original.find(before, start + 1) >= 0
+                or any(start < right and end > left for left, right, _ in replacements)):
+            raise ResponseSchemaError("Fragment before musi wystąpić dokładnie raz i nie nakładać się na inne zmiany.")
+        replacements.append((start, end, after))
+    diff = []
+    for name, (original, replacements) in files.items():
+        changed = original
+        for start, end, after in sorted(replacements, reverse=True):
+            changed = changed[:start] + after + changed[end:]
+        for line in difflib.unified_diff(original.splitlines(True), changed.splitlines(True), "a/" + name, "b/" + name):
+            diff.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return "".join(diff)
+
+
+def self_fix_skill_flags(root):
+    """Keep automatic discovery disabled. Read only admin-selected, immutable files."""
+    directory = root.resolve() / ".agent-skills"
+    catalog = directory / "catalog.json"
+    flags = []
+    try:
+        if not catalog.exists():
+            return []
+        if catalog.resolve() != catalog:
+            raise ValueError()
+        for item in json.loads(catalog.read_text(encoding="utf-8")):
+            if item["enabled"] is not True or "selffix" not in item["roles"]:
+                continue
+            name, version = item["name"], item["version"]
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or not re.fullmatch(r"[A-F0-9]{64}", version):
+                raise ValueError()
+            path = directory / "versions" / version / name / "SKILL.md"
+            if path.resolve() != path or hashlib.sha256(path.read_bytes()).hexdigest().upper() != version:
+                raise ValueError()
+            flags.extend(["--skill", str(path)])
+        return flags
+    except (OSError, KeyError, TypeError, ValueError):
+        print("Self Fix: invalid skill catalog or document, skipping optional skills.", file=sys.stderr, flush=True)
+        return []
+
+
 def propose_repair(root, source, incident, env, report, decision=None):
     project, sprint, task, attempts, category = incident
     decision = {} if decision is None else decision
-    flags = model_flags(read_settings(root))
+    flags = model_flags(read_settings(root)) + self_fix_skill_flags(root)
     evidence = {"project": project, "sprint": sprint, "task": task, "attempt": attempts,
                 "category": category, **read_evidence(root, incident)}
     if ("MODULE_NOT_FOUND" in evidence["error"]
@@ -452,15 +524,23 @@ def propose_repair(root, source, incident, env, report, decision=None):
         evidence["repairRetry"] = (
             "Reuse the completed diagnosis and plan. Inspect just the source and tests needed to check the plan. "
             "Produce the smallest correct diff and a focused regression test. Avoid unrelated refactoring.")
+    exact = decision.get("useExactEdits", False)
+    form = ("Git rejected the previous diff. Read the actual files again. Instead of patch, return an edits array "
+            "of {path,before,after} strings. Use existing files only, paths relative to repository root, and unique, "
+            "non-overlapping exact snippets from the original files including indentation. No diff markers or line numbers. "
+            "Escape newlines and quotes as JSON. The host generates the diff. " if exact else
+            "Return a standard git unified diff in the patch string with exact context and correct hunk counts. ")
     result = ask_self_fix(source, repair_flags(flags, repair_timeouts), env,
-        "Step 3. Implement the factory plan as a standard git unified diff in the patch string and explain the "
-        "change briefly in Polish in the summary field. Include regression coverage. Modify only orchestrator C# "
+        "Step 3. Implement the factory plan. " + form +
+        "Explain the change briefly in Polish in the summary field. Include regression coverage. Modify only orchestrator C# "
         "sources/tests, factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
         "Do not change any application or its sprint workspace, fabricate evidence, hard-code a project name "
         "or bypass checks. Router repairs require manual approval. Do not modify DNS, reverse proxies, service "
         "settings or deployment hooks. The host verifies and deploys a validated factory patch. "
-        "If inspection invalidates the plan, return a Polish reason and omit the patch.",
+        "If inspection invalidates the plan, return a Polish reason and omit both patch and edits.",
         evidence)
+    if exact and "edits" in result:
+        return patch_from_edits(source, result["edits"]), required_text(result, "summary"), None
     if not result.get("patch"):
         return None, required_text(result, "reason"), None
     return required_text(result, "patch"), required_text(result, "summary"), None
@@ -620,7 +700,12 @@ def repair(incident, root, candidate_path, report, decision=None):
                 return "noChange"
         if len(patch) > 40000:
             raise ValueError("Repair exceeds 40 KB")
-        run(git + ["apply", "--cached", "--check", "-"], checkout, data=patch)
+        try:
+            run(git + ["apply", "--cached", "--check", "-"], checkout, data=patch)
+        except subprocess.CalledProcessError:
+            if not saved:
+                decision["useExactEdits"] = True
+            raise
         run(git + ["apply", "--cached", "-"], checkout, data=patch)
         changes = run(git + ["diff", "--cached", "--name-status", "-z", "--no-renames"], checkout).split("\0")[:-1]
         if not changes or len(changes) > 12 or len(changes) % 2:
@@ -700,7 +785,7 @@ def repair(incident, root, candidate_path, report, decision=None):
 
 def save_model_retry(path, decision, timeouts):
     # Never persist raw prompts, process output, credentials or generated patches.
-    fields = ("base", "diagnosis", "owner", "plan", "lastFailure")
+    fields = ("base", "diagnosis", "owner", "plan", "lastFailure", "useExactEdits")
     saved = {k: decision[k] for k in fields if k in decision}
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps({"decision": saved, "timeouts": timeouts}), encoding="utf-8")

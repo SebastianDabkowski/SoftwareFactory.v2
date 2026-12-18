@@ -2,6 +2,8 @@
 
 Software Factory coordinates AI agents that turn a project goal into a running application. Start with a description or import an existing codebase. The agents define requirements, plan sprints, implement changes, write tests, and review each other’s work. The orchestrator tracks progress, merges accepted changes, and verifies the application on Stage and Dev.
 
+[More info (in Polish)](https://softwarestudio.dev)
+
 [Quick start](#quick-start) · [Ubuntu installation](install.md) · [Control panel](control-panel/README.md) · [Architecture](#architecture) · [Agent roles](#agent-roles) · [Grafana](observability/README.md)
 
 ![Software Factory dashboard showing agent communication, token usage, costs, and project progress](docs/images/centrum-operacyjne.png)

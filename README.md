@@ -1,443 +1,148 @@
 # Software Factory v2
 
-**Software Factory to system, który koordynuje pracę agentów AI od opisu celu projektu po uruchomienie aplikacji na Dev i Stage.** Operator tworzy projekt w panelu lub z wiersza poleceń, opisuje oczekiwany rezultat i uruchamia pracę. Agenci opracowują wymagania, planują sprinty, piszą kod i testy oraz sprawdzają zmiany. Silnik nadzoruje wykonanie, zapisuje wyniki i scala zaakceptowany kod.
+Software Factory coordinates AI agents that turn a project goal into a running application. Start with a description or import an existing codebase. The agents define requirements, plan sprints, implement changes, write tests, and review each other’s work. The orchestrator tracks progress, merges accepted changes, and verifies the application on Stage and Dev.
 
-[Instalacja na Ubuntu](install.md) · [Panel sterowania](control-panel/README.md) · [Architektura](#architektura-fabryki) · [Zespół agentów](#zespół-agentów) · [Grafana](observability/README.md)
+[Quick start](#quick-start) · [Ubuntu installation](install.md) · [Control panel](control-panel/README.md) · [Architecture](#architecture) · [Agent roles](#agent-roles) · [Grafana](observability/README.md)
 
-## Centrum operacyjne
+![Software Factory dashboard showing agent communication, token usage, costs, and project progress](docs/images/centrum-operacyjne.png)
 
-![Panel Software Factory z mapą komunikacji agentów, zużyciem tokenów, kosztami i postępem projektu](docs/images/centrum-operacyjne.png)
+*In this local example, QA is checking a task from the Frontend Developer while the Developer works on another task.*
 
-*Przykładowe dane z lokalnego panelu. QA sprawdza zadanie przekazane przez Frontend Developera, a Developer pracuje nad innym zadaniem.*
+The sidebar and project table show **work completed**. In the example, 11 of 17 tasks are done and 11 of 12 bugs are resolved. Together they account for **22 of 29 Kanban items (75.9%)**. The Application column shows runtime status separately.
 
-W lewym menu i tabeli projektów widać **postęp prac**. Panel dzieli liczbę ukończonych zadań i rozwiązanych błędów przez łączną liczbę zadań i błędów na Kanbanie. W pokazanym przykładzie 11 z 17 zadań oraz 11 z 12 błędów daje **22/29 = 75,9%**. Stan uruchomienia aplikacji jest widoczny osobno w kolumnie „Aplikacja”.
+## Quick start
 
-## Rozwijanie istniejącego kodu z ZIP
+You need a .NET SDK that supports `net10.0`, Node.js, and Pi with a configured model and credentials. React projects also need npm. Use PowerShell on Windows or Bash on Unix. See [configuration](#configuration) for platform and model settings.
 
-1. Wybierz **Nowy projekt**, podaj nazwę i opisz, co ma się zmienić w aplikacji. Dołącz ZIP ze źródłami. Możesz użyć archiwum pobranego z fabryki lub przygotowanego we własnym repozytorium.
-2. Wybierz **Utwórz projekt**, aby zapisać kod i cel na później. Jeśli chcesz od razu rozpocząć analizę, zaznacz **Uruchom fabrykę od razu po utworzeniu projektu**, potwierdź zgodę na wykonanie kodu i użycie modeli, a następnie wybierz **Utwórz i uruchom**.
-3. Po starcie BA sprawdza istniejące funkcje, reguły i testy. Wynik z odniesieniami do plików znajdziesz w sekcji **Analiza zaimportowanego kodu**. Następnie BA opracowuje wymagania docelowe, a Architekt planuje zadania potrzebne do osiągnięcia celu.
-4. Agenci wprowadzają zmiany, wykonują testy i przegląd kodu. W panelu jakości można sprawdzić wyniki Snyk dla zależności i kodu źródłowego, jeśli skanowanie jest włączone. Fabryka weryfikuje uruchomienie na Stage i Dev. Błędy wykryte przez QA i podczas weryfikacji wydania trafiają na Kanban.
+> [!IMPORTANT]
+> Running `start` authorizes model usage, code execution, web research, and local services. The checked-in configuration enables `allowUnattendedStart` and sets `maxSprints` to `null`. A run can consume tokens across any number of sprints without prompting. Use `--max-sprints 1` to limit your first run to one sprint. Set `allowUnattendedStart` to `false` to require confirmation unless you pass `--allow-exec`.
 
-**Przygotowanie ZIP.** Limit wynosi 50 MiB przed rozpakowaniem, 200 MiB po rozpakowaniu, 32 MiB na plik i 10 000 wpisów. Import tworzy nowy projekt. Fabryka pomija m.in. własną historię, poprzedni cel, katalogi `.git`, `node_modules`, `bin`, `obj` oraz pliki `.env`. Archiwa zaszyfrowane i dowiązania są odrzucane.
+### Create a project
 
-**Przesyłaj wyłącznie zaufany kod.** Usuń hasła, klucze i dane klientów również z plików źródłowych. Filtr nazw nie wykrywa sekretów w treści. Po uruchomieniu fabryka może wykonywać skrypty projektu i przekazywać kod dostawcom modeli oraz do Snyk.
-
-## Architektura fabryki
-
-Do tego samego silnika prowadzą dwie drogi. W panelu operator wysyła polecenie do API, które uruchamia proces CLI. Z terminala można wywołać CLI bezpośrednio. W obu przypadkach silnik korzysta z tych samych plików projektu.
-
-```mermaid
-flowchart TD
-    Panel["Panel · React i TypeScript"] --> API["API panelu · ASP.NET Core"]
-    API --> CLI["Factory CLI"]
-    Terminal["Terminal operatora"] --> CLI
-    CLI --> Engine["Orkiestrator · C# / .NET 10"]
-    Engine <--> State[("Stan projektu i historia")]
-    Engine <--> Team["AgentCoordinator"]
-    Team <--> Pi["Procesy Pi RPC i modele AI"]
-    Engine --> Work["Katalogi prób i podgląd QA"]
-    Work --> Gate{"Testy, QA i przegląd"}
-    Gate -->|Poprawki| Engine
-    Gate -->|Akceptacja| Merge["Integracja zmian"]
-    Merge -->|Pozostałe zadania| Engine
-    Merge -->|Zakres ukończony| Release["Regresja i weryfikacja planu usług"]
-    Release -->|Po akceptacji| Runtime["Stage i Dev"]
-    State -.->|Blokada sprintu| Fix["Monitor Self Fix"]
-    Fix -.->|Decyzja o naprawie| Engine
-    State -.-> Collector["Kolektor obserwowalności"]
-    Collector --> PG[("PostgreSQL")] --> Grafana["Grafana"]
-```
-
-**[Interaktywny przewodnik po architekturze](docs/architektura.html)** zawiera mapę komponentów, opis dziesięciu ról i przykładowe przebiegi zadania. Po sklonowaniu repozytorium otwórz plik w przeglądarce. Działa offline i pozwala zapisać dokumentację jako PDF.
-
-### Jak agenci współpracują
-
-1. **Decyzje i plan.** Analityk biznesowy (BA) określa wymagania i kryteria akceptacji. Architekt konsultuje z nim decyzje biznesowe, a następnie dzieli pracę na zadania, określa zależności i przydziela pliki.
-2. **Praca równoległa.** Developer i Frontend Developer korzystają ze wspólnej puli do pięciu miejsc na projekt. Każda próba ma osobny katalog. Po przekazaniu zadania do QA zwalnia się miejsce dla dewelopera, ale pliki pozostają zarezerwowane do końca weryfikacji i integracji.
-3. **Kontrola jakości.** QA sprawdza kryteria i zapisuje wyniki scenariuszy, w tym testów Playwright. W projekcie działa jedno stanowisko QA. Reviewer niezależnie ocenia zmiany. Code Quality interpretuje wyniki narzędzi analitycznych, jeśli analiza jest włączona.
-4. **Wydanie i nadzór.** Deployer przygotowuje plan usług i skrypty. Po weryfikacji host uruchamia środowiska i sprawdza ich gotowość przez HTTP. Log Analyst analizuje wybrane zdarzenia z działających usług. Automatyczny przebieg nie publikuje na produkcji.
-5. **Obsługa blokad.** Self Fix analizuje awarie fabryki i proponuje poprawki do weryfikacji. Jeśli zmiany wymaga kod tworzonej aplikacji, przekazuje sprawę do Architekta i BA.
-
-**Długie plany projektu.** Gdy model osiągnie limit długości odpowiedzi podczas tworzenia pierwszego planu, silnik od razu poprosi Architekta o zarys z zależnościami i poleceniami testów końcowych. Następnie Architekt opisze po trzy zadania. Jeśli odpowiedź znów okaże się za długa, silnik zmniejszy partię do dwóch zadań, a potem do jednego. Każda część korzysta z tej samej decyzji BA.
-
-Sprawdzone partie trafiają do `.factory/planning-parts.json`. Przy wznowieniu BA potwierdza zgodność zarysu z wymaganiami. Zmiana celu lub kontekstu planowania unieważnia zapis. Jeśli nawet jedno zadanie przekroczy limit, ukończone partie pozostaną dostępne do wznowienia. Pierwszy sprint może ruszyć dopiero po walidacji całego planu.
-
-### Gdzie szukać w kodzie
-
-| Obszar | Punkt wejścia |
-|---|---|
-| Panel i kolejka poleceń | [Interfejs React](control-panel/web/src/main.tsx) · [CommandQueue](control-panel/Api/CommandQueue.cs) |
-| Uruchomienie i sprinty | [Factory CLI](factory/orchestrator/SoftwareFactory.Cli/Program.cs) · [FactorySprints](factory/orchestrator/SoftwareFactory.Core/FactorySprints.cs) |
-| Role i komunikacja | [Instrukcje agentów](factory/agents/) · [AgentCoordinator](factory/orchestrator/SoftwareFactory.Core/AgentCoordinator.cs) · [PiAgentRunner](factory/orchestrator/SoftwareFactory.Core/PiAgentRunner.cs) |
-| Równoległość i integracja | [ProjectTaskPipeline](factory/orchestrator/SoftwareFactory.Core/ProjectTaskPipeline.cs) · [WorkspaceManager](factory/orchestrator/SoftwareFactory.Core/WorkspaceManager.cs) |
-| Naprawy i obserwowalność | [Self Fix](factory/self-fix/README.md) · [Kolektor i Grafana](observability/README.md) |
-
-Silnik przechowuje cel w `factory/projects/<projekt>/goal.md`, bieżący stan w `.factory/state.json` i zdarzenia w `.factory/history/events.jsonl` w katalogu projektu. Kopie robocze trafiają do `factory/workspaces/<projekt>/`. Osobna baza PostgreSQL przechowuje metadane dla Grafany.
-
-Preferowany zestaw technologii tworzonych aplikacji to **ASP.NET Core, React, TypeScript i Vite**. Poprzednia wersja w `../SoftwareFactory` pozostaje niezależna.
-
-## Najprostszy sposób: create → goal.md → start
-
-Otwórz PowerShell:
-
-```powershell
-cd C:\RepoSD\SD.SoftwareFactory\SoftwareFactory.v2
-
-.\create moj-projekt
-notepad .\factory\projects\moj-projekt\goal.md
-# Zastąp cały szablon swoim celem i zapisz plik.
-
-.\start moj-projekt
-```
-
-`start` obejmuje zgodę na zużycie tokenów, wykonywanie kodu, research sieciowy i lokalne uruchomienie. W tej fabryce `factory/factory.json` ustawia `allowUnattendedStart: true`, więc `start` nie pyta o zgodę. Ustaw `false`, by przywrócić pytanie (jednorazowe `--allow-exec` nadal je pomija). Nie trzeba osobno uruchamiać `plan` i `run`. Fabryka pracuje automatycznie w ograniczonych sprintach: porcje MVP, a następnie potrzebne poprawki QA/Reviewera.
-
-Przykładowa zawartość `goal.md`:
-
-```markdown
-Zbuduj małą aplikację do zarządzania zadaniami dla jednej osoby.
-Backend C# / ASP.NET Core .NET 10, frontend React i TypeScript.
-Funkcje: lista, dodawanie, oznaczanie jako wykonane i usuwanie.
-Dane w pamięci backendu, bez bazy danych i logowania. Tylko lokalne użycie.
-Waliduj pusty tytuł i pokazuj czytelne błędy oraz stan ładowania.
-Dodaj rzeczywiste testy backendu i frontendu oraz instrukcję uruchomienia.
-Priorytetem jest działające, proste MVP bez zbędnych bibliotek.
-```
-
-Na Linux/macOS:
-
-```sh
-./factory.sh create moj-projekt
-# Edytuj factory/projects/moj-projekt/goal.md
-./factory.sh start moj-projekt
-```
-
-Możesz też używać wspólnego launchera:
-
-```powershell
-.\factory create moj-projekt
-.\factory start moj-projekt
-.\factory status moj-projekt
-.\factory history moj-projekt --agent ba --tail 10
-```
-
-Launchery nie wymagają dodania niczego do PATH. W PowerShell używaj np. `.\start`, a nie gołego `start`, który jest aliasem systemowym. Skróty wyznaczają wersję źródeł przez `factory/cli-bootstrap.mjs` (Node), budują CLI tylko przy zmianie źródeł do osobnego `.artifacts/factory-cli/<hash>/`, a potem uruchamiają gotowy DLL przez dotnet. Nie kompilują każdej komendy do wspólnego `bin/Debug`. Projekt można pominąć w komendzie `start`, gdy bieżący katalog znajduje się wewnątrz danego projektu (wywołaj launcher ścieżką lub użyj CLI).
-
-## Co wykonuje start
-
-```text
-aktualny goal.md
-       ↓
-BA: research podobnych aplikacji i kontekst biznesowy
-       ↓
-Architect: architektura, kontrakty, zadania i zależności
-       ↓
-Developerzy w osobnych workspace’ach (niezależne zadania równolegle)
-       ↓
-host build/test → QA → host build/test → Reviewer
-       ↓
-integracja plików → końcowa weryfikacja całego projektu
-       ↓
-Code Quality Engine: Roslyn + dowody testów + Snyk → raport CodeQuality
-       ↓
-Wdrożeniowiec: skrypty uruchomienia i testowania + instrukcja
-       ↓
-host: build/test + skończone próby wrapperów start/stop → Reviewer → integracja → ponowne próby
-       ↓
-osobny supervisor aplikacji → sprawdza HTTP → pokazuje adresy/logi → LogAnalyst zgłasza uzasadnione bugi
-```
-
-Domyślnie po przygotowaniu aplikacji `start` uruchamia **osobny proces supervisora**. Na Windows dostaje on własne okno konsoli; na Linux działa w osobnej sesji `setsid`, z logiem w pliku. Terminal fabryki wraca do PowerShell/shell **dopiero po potwierdzeniu HTTP READY wszystkich usług** i można wpisywać kolejne komendy. Sam handshake `starting` nie kończy już komendy `start`/`launch` sukcesem. CLI czeka w granicach zadeklarowanych limitów startu usług; przy awarii zwraca niezerowy kod i ścieżkę do `console.log`, zamiast raportować sukces uruchomienia. Gotowa aplikacja nadal działa w osobnym procesie. HTTP READY jest obserwacją gotowości endpointów, nie gwarancją braku późniejszych awarii.
-
-**Ctrl+C w oknie aplikacji albo `factory stop <projekt>` zatrzymuje jej własne usługi.** `start --foreground` zachowuje dawny tryb: ta sama konsola czeka do Ctrl+C. Nie jest to usługa systemowa, wdrożenie produkcyjne ani restart po restarcie komputera. Dla aplikacji uruchomionej STARĄ wersją fabryki użyj najpierw Ctrl+C w jej starym terminalu; nowego supervisora/agenta nie można dołączyć wstecznie do tamtej sesji.
-
-Po udanym przygotowaniu powstaną:
-
-```text
-scripts/start.ps1       # samodzielny lokalny start w PowerShell
-scripts/test.ps1        # build i testy w PowerShell
-scripts/start.sh        # lokalny start w Bash
-scripts/test.sh         # build i testy w Bash
-scripts/verify-launch.mjs # skończone próby rzeczywistych wrapperów na bieżącym OS
-docs/run.md            # wymagania, adresy, komendy i ograniczenia
-```
-
-Wdrożeniowiec dopasowuje je do faktycznie wygenerowanej aplikacji. Host uruchamia bezpośrednie komendy usług z planu wdrożenia, a nie odłącza skryptów w tle. Waliduje loopback, odrzuca zajęte porty, czeka na rzeczywiste odpowiedzi HTTP 2xx, zapisuje PID-y i logi. Samo HTTP 2xx oznacza gotowość endpointu, nie pełną poprawność aplikacji.
-
-Dla ASP.NET Core z PostgreSQL Wdrożeniowiec może zadeklarować `deployment.postgres` z nazwą `connectionStringEnv` (`ConnectionStrings__…`) i wersją `majorVersion` (15–18). Fabryka uruchamia własny kontener na wolnym porcie `127.0.0.1`; aplikacja dostaje dynamiczny connection string, nie potrzeba stałego portu ani hasła w planie. Wymagany jest Docker w trybie kontenerów Linux.
-
-- **Aplikacja nadzorowana przez fabrykę** dostaje osobny, nazwany wolumen Docker na projekt. `factory stop` zatrzymuje i usuwa kontener, ale nie wolumen. Następne uruchomienie montuje ten sam wolumen. Nazwa wolumenu i identyfikator kontenera są w zdarzeniu `app.postgres.ready`, bez hasła. Prywatne metadane pod `FACTORY_ROOT/.secrets/postgres/` są potrzebne przy wznowieniu; na Windows są chronione DPAPI bieżącego użytkownika, na Unix uprawnieniami właściciela. Nie kasuj ich ani wolumenów `sf-pg-data-*`. Zniknięcie istniejącego wolumenu lub zmiana głównej wersji PostgreSQL blokuje start zamiast tworzyć pustą bazę. Trwały wolumen nie zastępuje kopii zapasowej.
-- **Bezpośrednie próby usług i diagnostyka startu** dostają nowe, jednorazowe bazy. Ich kontenery i anonimowe wolumeny są sprzątane. Testy wrapperów tworzą własne izolowane dane i nie powinny łączyć się z bazą aplikacji.
-- **SQLite i dane plikowe**: aplikacja korzystająca z `FACTORY_DATA_DIR` dostaje trwały katalog `<projekt>/.factory/data` w nadzorowanym uruchomieniu, poza migawkami kodu. Bezpośrednia próba dostaje osobny katalog tymczasowy. Istniejące aplikacje, które ignorują tę zmienną lub używają zewnętrznej bazy, nie są automatycznie przepinane.
-
-**Przejście ze starszej wersji:** już działająca sesja uruchomiona przed tą zmianą może nadal używać anonimowego wolumenu (`--rm`). Jej stop może usunąć dane. Jeśli dane są potrzebne, przed zatrzymaniem potwierdź, który kontener i baza należą do projektu, wstrzymaj zapisy i wykonaj logiczny eksport `pg_dump` do prywatnego katalogu poza kontenerem. Sprawdź, że kopia jest czytelna (`pg_restore --list` dla formatu custom) i zaplanuj odtworzenie w osobnej, pustej bazie. Aktualizacja nie kopiuje ani nie usuwa danych starej sesji.
-
-### Context7: dokumentacja dla agentów
-
-`context7Enabled: true` w `factory/factory.json` udostępnia agentom narzędzia `context7_resolve` i `context7_docs`. Rozszerzenie fabryki wywołuje tylko dwie operacje odczytu na oficjalnym `https://mcp.context7.com/mcp`; pozostałe serwery MCP i automatyczne rozszerzenia Pi są nadal wyłączone. Agenci analizy logów i jakości kodu nie dostają tych narzędzi. Context7 obejmuje publiczną dokumentację, którą ma w indeksie, nie dowolną prywatną stronę. Gdy brakuje wyniku, agent powinien sprawdzić oficjalną dokumentację dostawcy albo zaznaczyć brak źródła.
-
-Opcjonalny `CONTEXT7_API_KEY` ustaw w prywatnym środowisku terminala **przed** startem fabryki lub panelu (nie w `factory.json` i nie w źródłach aplikacji). Bez klucza fabryka próbuje dostępu anonimowego, który może mieć limity. Klucz jest używany tylko w nagłówku żądania Context7. Zapytania trafiają do usługi zewnętrznej: wolno podawać publiczne nazwy bibliotek, wersje i krótkie pytania techniczne, bez sekretów, kodu prywatnego, logów i danych klientów. Ustaw `context7Enabled: false`, jeśli nie chcesz takich zapytań.
-
-Gdy projekt wymaga poczty lub płatności, agenci sprawdzają wersję SDK i oficjalne API. Domyślne uruchomienie i weryfikacja używają lokalnych atrap albo trybu testowego dostawcy — bez wysyłki do prawdziwych odbiorców, obciążeń i kluczy produkcyjnych. Wybór dostawcy i włączenie trybu live to osobna decyzja operatora.
-
-## Raport z testów aplikacji
-
-W szczegółach projektu rozwiń **Raport z testów aplikacji**. Domyślnie zobaczysz ostatnią pełną weryfikację końcową z wynikami testów, również gdy niektóre testy zawiodły. Późniejsze testy pojedynczych zadań, sesje QA i przerwane weryfikacje można wybrać w **Historii przebiegów**. Panel udostępnia do 30 przebiegów, w tym ostatni pełny i ostatni dostępny z wynikami E2E.
-
-- Procent zaliczeń to liczba zaliczonych testów podzielona przez liczbę wykonanych. Pominięte nie wchodzą do mianownika. Zaliczenie po ponowieniu liczy się raz. Rozwiń scenariusz, żeby zobaczyć daty porażek i przebieg prób.
-- QA pisze scenariusze Playwright w `tests/browser` dla kryteriów sprawdzalnych w przeglądarce. Adnotacja `requirement` zawiera identyfikator zadania i numer kryterium liczony od 1, np. `task-101#2`. Adnotacja `description` opisuje po polsku działanie i oczekiwany efekt. [Instrukcja QA](factory/agents/qa.md) zawiera wzór. Dla pozostałych kryteriów QA dobiera testy jednostkowe lub integracyjne.
-- Przy aktywnym rejestrowaniu host sprawdza dowody z nowych plików `*.spec.*` i `*.test.*` w `tests/browser`. Jeśli brakuje zaliczonego testu, opisu lub poprawnego powiązania, QA dostaje jedną dodatkową próbę na tej samej kopii projektu przed oceną zadania. Kryterium z wykonanym, ale niezaliczonym testem ma pokrycie E2E. Jego wynik wciąż jest oznaczony jako błąd.
-- Dane pochodzą z uruchomień Playwright Test przez QA lub hosta i z podsumowań obsługiwanych narzędzi. Fabryka nie zastępuje ustawionego przez operatora `PW_TEST_REPORTER`. W takiej konfiguracji oraz w starszych projektach szczegóły scenariuszy mogą być niedostępne. Same sumy testów nie pozwalają odtworzyć nazw i opisów.
-
-Historia znajduje się w `.factory/history/test-runs.jsonl` w katalogu projektu. Plik `.factory/history/last-full-test-run.json` przechowuje ostatni pełny wynik. W historii scenariusz rozpoznawany jest po pliku, projekcie Playwright i tytule testu. Zachowuj je przy kolejnych poprawkach.
-
-## Code Quality Engine
-
-Gdy `codeQuality.enabled=true` w `factory/factory.json`, host analizuje zintegrowany kod po zaakceptowanym sprincie. Po końcowej weryfikacji dochodzi skan Snyk, **zanim** wystartuje Wdrożeniowiec. Jeśli końcowy test się nie powiedzie, raport zachowuje dostępny wynik testu i Roslyn, ale Snyk i przygotowanie wdrożenia nie są uruchamiane. Agent **CodeQuality** może dodać rekomendacje na podstawie pomiarów (`agentEnabled`; można wyłączyć np. w CI). Nie wykonuje poleceń, nie edytuje projektu i nie podejmuje decyzji bramki.
-
-- **Roslyn/MSBuild:** projekty `.csproj` w katalogu głównym oraz pod `src/` i `tests/`; analizowana konfiguracja to domyślna konfiguracja projektu (zwykle Debug). Raport zawiera błędy i ostrzeżenia kompilatora, referencje projektowe i zależności do innych analizowanych klas ustalone przez model semantyczny. Pakiety powinny być odtworzone przez zwykłą weryfikację (`dotnet restore`/`dotnet test`). Brak pełnego załadowania projektu oznacza `partial`, nie „brak błędów”.
-- **Metryki:** złożoność startuje od 1 i rośnie m.in. za rozgałęzienia, pętle, przypadki `switch`, `catch`, `&&`, `||` i `??`. Wiersze zawierające tokeny (w tym osobne klamry) liczą się do LOC, ale puste wiersze i same komentarze nie. Parametry liczymy z deklaracji; głębokość dotyczy konstrukcji sterujących, nie każdych klamer. Metryki raportujemy dla metod, konstruktorów, operatorów i funkcji lokalnych z ciałem oraz dla deklaracji klas (każda część `partial` osobno), bez plików wygenerowanych. Domyślne progi rekomendacji: 10 złożoności, 60 linii metody, 400 klasy, 5 parametrów i 4 poziomy zagnieżdżenia.
-- **Testy:** używa zapisanych kodów wyjścia hosta; jeśli wyjście ma rozpoznane podsumowanie (.NET/VSTest, Vitest, Playwright), podaje także liczby przypadków. Brak rozpoznanego podsumowania nie oznacza, że testy przeszły. `factory quality` nie ponawia testów; w raporcie widać datę zapisanej próby.
-- **Snyk:** zainstaluj [Snyk CLI](https://github.com/snyk/cli) (samodzielny binarny plik lub `npm install -g snyk`). W panelu operatora wybierz **Ustawienia → Snyk**, aby zapisać jeden token dla całej fabryki. Pierwszeństwo ma `SNYK_TOKEN` w środowisku procesu, potem token fabryki, a przy ich braku CLI może użyć sesji `snyk auth`. Nie wpisuj tokena do `factory.json`. Host uruchamia `snyk test --all-projects` (skan zależności, nie `snyk code test` i nie `snyk monitor`). Skan łączy się z usługą Snyk i przekazuje dane o zależnościach. Jeśli tego nie chcesz, ustaw `snykMode: "disabled"`. `report` zapisuje wyniki lub brak skanu bez blokady; `required` blokuje, jeżeli nie ma poprawnego, czystego wyniku.
-
-Przekroczenia progów metryk są rekomendacjami. `failOnCompilerErrors: true` blokuje przejście do wdrożenia po wykryciu błędów w kompletnej analizie C#. `requireCompleteRoslyn: true` dodatkowo blokuje przy statusie `partial`. Nie zastępuje to weryfikacji hosta, QA ani Reviewera. Fabryka przygotowuje uruchomienie lokalne — nie wdraża automatycznie na produkcję.
-
-Raport projektu: `factory/projects/<projekt>/docs/quality/code-quality.md` i `code-quality.json`. Karty zaakceptowanych zadań odsyłają do `docs/tasks/<id>.quality.md`, z ustaleniami dla aktualnych plików zadania. Panel pokazuje wskaźniki, metryki, wyniki testów, status Snyk i podsumowanie agenta z najnowszego raportu. W trybie operatora można kliknąć **Odśwież analizę jakości** (wymaga wolnej blokady projektu); operacja nie powtarza testów ani nie uruchamia aplikacji. Odpowiednik CLI:
-
-```powershell
-.\factory.cmd quality twiter2 --allow-exec
-```
-
-### Brak błędnego koła „Deployer blocked — potrzebne dowody hosta”
-
-Wdrożeniowiec **przygotowuje** skończony harness `scripts/verify-launch.mjs` i zwraca `status=needsVerification`, `messages=[]` oraz `deployment.launchVerification` z komendą `node scripts/verify-launch.mjs`. Nie musi sam uruchamiać trwałych serwerów ani czekać na uruchomienie aplikacji po review. Host wykonuje harness **przed Reviewerem**, zapisuje rzeczywiste wyniki w historii i przekazuje je razem z otwartymi bugami do oceny. Niezależnie uruchamia własną skończoną próbę **dokładnych deklaracji `services`**: te same executable, arguments, workingDirectory i healthUrl, których używa supervisor. Po gotowości każdej usługi host przez 90 sekund zapisuje PID-y, żywotność procesów oraz odpowiedzi HTTP 2xx. Jeśli frontend pośredniczy w dostępie do API, w deklaracji frontendu podaj `proxyHealthUrl` na tym samym originie (np. `http://127.0.0.1:5173/api/health`), pozostawiając `healthUrl` jako wejście do UI. Host zapisuje również informacje o stderr, moment żądania zatrzymania i obserwowane wyjścia procesów. To dodatkowa bramka, nie zamiennik testów Ctrl+C wrapperów. Po integracji host ponawia obie próby. Przy kolejnym `start` sprawdza także wcześniej zaakceptowany plan usług; wykryty błąd trafia do Wdrożeniowca jako bug i sprint naprawczy, bez przebudowy ukończonych zadań źródłowych. Każda komenda harnessu ma limit do 900 sekund; brak harnessu, brak dowodów lub niezerowy wynik nie oznacza akceptacji.
-
-Jeśli `scripts/verify-launch.mjs` wypisze na stdout pojedynczą linię `LAUNCH_RESULT` zawierającą obiekt JSON (do 16 Ki znaków razem z prefiksem), host przekaże go Reviewerowi osobno od skróconego logu. Zapis jest dowodem z bieżącego przebiegu, nie zastępuje akceptacji Reviewera.
-
-Próby mają sprawdzać faktyczne wrappery: obcy cwd ze spacjami, HTTP UI/API/proxy i loopback, Ctrl+C podczas startu i pracy, awarię każdej usługi, sprzątanie procesów i portów, zajęty port bez zabicia właściciela oraz fail-fast po wymuszonym błędzie natywnym. Harness ma własne deadline’y i cleanup w `finally`; host dodatkowo ogranicza życie procesów przez Windows Job Object lub grupę `setsid` na Linux. Wykryte pozostawione procesy w nadzorowanym zakresie powodują błąd 125 w próbach uruchomienia, a awaryjny kill hosta **nie jest** dowodem poprawnej obsługi Ctrl+C. To mechanizm sprzątania, nie sandbox; skrypty nadal są zaufanym kodem. Ścisłe próby są obecnie obsługiwane na Windows i Linux (wymagany `setsid`); inne systemy wymagają dodatkowej obsługi. Brak prób runtime drugiego OS ma być jawnie opisany, nie zamieniany w fikcyjny PASS.
-
-Ścieżki w argumentach usług są liczone względem `command.workingDirectory`. Dla Vite typowy poprawny wpis to `workingDirectory: "src/frontend"` i argumenty `node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort`. Samo wywołanie zagnieżdżonego pliku `vite.js` z katalogu projektu nie ustawia katalogu aplikacji: serwer może wypisać „ready”, ale zwracać 404 i nie wczytać konfiguracji proxy. Testy wrapperów i deklaracje usług muszą odnosić się do tej samej aplikacji.
-
-`Deployer blocked` nie jest zgodą na uruchomienie. Zwykłe blokady infrastruktury lub niejednoznaczne wyniki nadal wymagają `start --retry-failed` po diagnozie. Fabryka zachowuje poprawnie ograniczony checkpoint skryptów; przy wznowieniu nadal sprawdza własność plików i konflikty SHA.
-
-Jeśli Wdrożeniowiec odtworzy regresję Playwright w istniejącym teście `tests/` wskazanym w otwartym tickecie z weryfikacji hosta, może zwrócić `sourceRegression:{bugId,testPath}` wraz z `blocked`. Host porównuje wskazanie z zachowanym wynikiem wrappera i zakresem zaakceptowanego planu. Zgodny wynik tworzy zadanie źródłowe w sprincie naprawczym (także dla jednoznacznego starszego zapisu blokady przy zwykłym `start`). Wdrożeniowiec nie zmienia aplikacji ani testu. Oryginalny ticket i checkpoint skryptów pozostają zachowane, a ticket zamyka się dopiero po poprawce z QA i review oraz ponownym przejściu pełnych bramek wdrożenia. Nie skracamy testów, nie zwiększamy timeoutów w celu ukrycia regresji i nie uruchamiamy aplikacji mimo nieudanej weryfikacji.
-
-## Automatyczne sprinty MVP i naprawcze
-
-1. BA i Architect przygotowują kontekst oraz uporządkowany backlog MVP. Nie powtarzamy pełnego researchu BA ani architektury przy każdej poprawce; Architect wraca do krótkiej analizy zakresu sprintu i feedbacku.
-2. Przed sprintem Architect analizuje aktualny backlog, otwarte bugi i nowy feedback. Dobiera **spójny efekt widoczny dla użytkownika**, np. API + ekran katalogu + testy, a nie po prostu pierwsze N zadań. Domyślny limit nowych konfiguracji to **6 zadań** (istniejące ustawienie `maxTasksPerSprint` pozostaje bez zmian). To sufit bezpieczeństwa, nie liczba do wypełnienia. Host weryfikuje limit i domknięcie zależności. Jeśli poprawna propozycja Architekta pomija wszystkie gotowe poprawki, host wybiera jedną z nich zamiast zatrzymywać przebieg i zapisuje korektę wyboru w historii. Nie zmienia to reguł `--retry-failed` ani walidacji feedbacku. Gdy fundamentów nie da się zmieścić razem z widoczną funkcją, raport ma uczciwie wskazywać ten brak i kolejny demonstracyjny efekt. Po zaakceptowaniu porcji następny sprint rusza bez zatrzymywania.
-3. Odrzucenie QA lub Reviewera tworzy **ticket typu bug** z konkretnymi uwagami. Developer poprawia dotychczasowy kod, zachowując testy. Limit wynosi domyślnie **3 próby zadania w sprincie**.
-4. Jeśli po tych próbach nadal są błędy jakościowe, sprint kończy się `NeedsRework`. Host sam tworzy kolejny sprint naprawczy (`Correction`), nadaje bugom priorytet i kontynuuje bez ręcznego `--retry-failed`. Nie powtarza zaakceptowanych funkcji. Gdy Developer zwróci `blocked`, host również ponawia zadanie w ramach tego samego `maxAttempts`, przekazując powód blokady i zachowując zmiany zgodne z `ownedPaths`. Jeśli blokada dotyczy pliku poza `ownedPaths`, Developer, QA lub Reviewer może zwrócić `scopeRequest` z uzasadnieniem. Host może nadać dostęp do 3 dokładnie wskazanych plików z zaakceptowanego snapshotu projektu w `src/`, `tests/` lub `docs/`, także do istniejącej konfiguracji Playwright lub entrypointu testów. Nie nadaje dostępu do katalogów, ukrytych ścieżek, metadanych fabryki ani plików poza projektem. Plik nie musi mieć wcześniejszego właściciela. Otwarty bug nie jest warunkiem dla nowej funkcji lub testu; jeśli wniosek wskazuje `bugId`, identyfikator musi należeć do otwartego buga tego zadania. Architekt musi zatwierdzić konieczność zmiany w trybie tylko do odczytu. Utrata istniejącego pokrycia testami nie jest dopuszczalna. Jeśli inny właściciel nie rozpoczął jeszcze pracy i nie jest przydzielony w bieżącej grupie równoległej, host może dodać zależność, aby poczekał na poprawkę. Host nie zmienia zależności już rozpoczętych zadań i nie narusza checkpointów. Zgoda działa dopiero od kolejnej próby i jest zapisywana w historii. Jeśli zgoda przyszła w ostatniej próbie, zadanie trafia do następnego sprintu naprawczego. Testy, QA, Reviewer i integracja pozostają obowiązkowe. Nierozwiązane `Developer blocked` lub odrzucony wniosek o zakres nadal zatrzymuje sprint jako `Blocked` po wyczerpaniu prób. Powód jest widoczny w stanie zadania i historii; kolejne świadome `--retry-failed` zaczyna weryfikację blokady przed uruchomieniem równoległych zadań.
-5. Gdy wszystkie zadania przejdą, host wykonuje końcową regresję. Jej błąd tworzy bug i osobne zadanie `repair-0001` w zakresie wcześniej zaplanowanych źródeł; następny sprint przeprowadza je przez Developer → testy → QA → Reviewer → integrację. Dotychczasowa zaakceptowana aplikacja pozostaje bazą.
-6. Odrzucone skrypty Wdrożeniowca i nieudane testy skryptów także tworzą bug oraz następny sprint. Naprawia je Wdrożeniowiec; ukończone zadania kodowe nie są ponownie implementowane.
-7. Po pomyślnych bramkach i przygotowaniu wdrożenia CLI uruchamia i nadzoruje aplikację lokalnie.
-
-**Automatyczna realizacja do wdrożenia.** Domyślnie `start` wykonuje kolejne sprinty aż do ukończenia zadań i weryfikacji, a następnie uruchamia Stage i Dev. Przy `maxSprints: null` kolejne poprawki mogą zużywać tokeny bez limitu liczby sprintów. Nadal działają ręczne zatrzymanie i blokady bezpieczeństwa. Opcjonalnie `--max-sprints N` ogranicza pojedynczy przebieg do 1–20 sprintów.
-
-```powershell
-.\start web-shop1
-.\factory sprints web-shop1
-.\factory sprints web-shop1 --id sprint-0002
-.\factory bugs web-shop1
-
-# Jednorazowe nadpisanie limitów sprintu:
-.\start web-shop1 --tasks-per-sprint 6
-```
-
-Stan i wyniki każdej iteracji: `.factory/state.json`, `docs/sprints/sprint-0001.md` i `.json`, a czytelne podsumowanie — **`docs/summary-sprint1.md`**, potem `summary-sprint2.md` itd. Sprint przechowuje cel, scenariusz demonstracji, zakres, feedback, bugi, zamrożony wynik zadań, dowody testów, wersję i stan uruchomienia. Historia JSONL ma `sprintId`; `status` pokazuje ostatni sprint i wersję.
-
-Po ukończeniu wszystkich zadań i akceptacji wdrożenia `start` zapisuje **`factory/projects/<projekt>/docs/raport-koncowy.html`**. Otwórz go bezpośrednio w przeglądarce. Zawiera liczbę zadań, sprintów i błędów (rozwiązanych i nierozwiązanych), historię weryfikacji w liczbach oraz polecenia, ścieżki skryptów i lokalne adresy po uruchomieniu. Liczba wykonań przypadków pochodzi z rozpoznanych podsumowań VSTest, Vitest i Playwright; osobno podajemy liczbę poleceń hosta. Powtórzone wykonania liczą się osobno, a inny format lub brak historii nie jest interpretowany jako zero testów. Dla już zakończonego projektu użyj `factory.cmd report <projekt>` (Linux/macOS: `./factory.sh report <projekt>`), aby wygenerować lub odświeżyć raport bez agentów i bez uruchamiania aplikacji.
-
-### Raport po każdym sprincie: co zrobiono, wersja, URL
-
-Raport Markdown powstaje również po nieudanym/przerwanym sprincie. Zawiera tytuły i opisy zadań, raport Developera, uwagi QA/Reviewera, zmienione pliki, rzeczywiste komendy/exit code, blokady, pozostały backlog oraz instrukcję zobaczenia efektu. Zadanie odrzucone nie jest przedstawiane jako dostarczona funkcja.
-
-Wersja `0.1.1`, `0.1.2` itd. identyfikuje **zaakceptowane źródła** na podstawie SHA-256 (`src/`, `tests/`, `scripts/`, bez artefaktów runtime/build). Zmienia się tylko, gdy zmienią się te źródła — nie przy samym kolejnym sprincie czy dopisaniu feedbacku. Nie zmieniamy automatycznie wersji w csproj/package.json; metadane są w `docs/application-version.json`. To identyfikator źródeł, nie archiwum binarne ani możliwość rollbacku wdrożenia.
-
-**Nie wymyślamy wdrożeń:** raport rozróżnia URL skonfigurowany, faktycznie potwierdzony przez host HTTP readiness, uruchomienie zakończone błędem oraz zatrzymaną aplikację. Po końcowym uruchomieniu CLI uzupełnia raport odpowiedniego sprintu o wersję, URL i czas; po Ctrl+C zapisuje `Stopped`. Pokazuje też, gdy URL dotyczy poprzedniej wersji. Nie każdy sprint oznacza wdrożenie: skrypty i nadzorowane uruchomienie nadal następują po ukończeniu bramek całej aplikacji. Wcześniejszy sprint bez wdrożenia ma to jawnie zaznaczone, bez fikcyjnego działającego adresu. Plan demonstracji nie jest dowodem testu przeglądarkowego. Zapis runtime to obserwacja z podanym czasem. Osobny supervisor kontynuuje monitoring po zakończeniu komendy start; `status` pokazuje także jego PID/session i sprawdza tożsamość żywego procesu, ale nie jest niezależnym HTTP health-checkiem.
-
-Dla wcześniejszych sprintów wygeneruj raporty bez modelu:
-
-```powershell
-.\factory sprints web-shop1 --sync
-```
-
-Wstecznie odtwarzamy tylko zapisane dane. Nie przypisujemy staremu sprintowi aktualnej wersji/URL ani nie deklarujemy brakujących dowodów testów. Nie wykonuj `--sync`, gdy inny proces trzyma blokadę projektu.
-
-### Automatyczna naprawa zgłoszeń LogAnalyst
-
-Panel z ustawionym CLI i `FACTORY_AUTO_RUNTIME_REPAIR=1` sam uruchamia sprint naprawczy, gdy LogAnalyst zgłosi błąd z dowodami z bieżącej sesji Dev zakończonego projektu. Ustawienie obejmuje wszystkie projekty i pozwala uruchamiać płatnych agentów. Zwykłe ostrzeżenia w logach nie wystarczą.
-
-Panel rezerwuje operację dla projektu, prosi o zatrzymanie wskazanej sesji Dev i czeka na zwolnienie blokady. Fabryka ponownie otwiera powiązane zadanie, przekazuje dowody Developerowi, przeprowadza QA i przegląd, a po akceptacji publikuje nową wersję. Poprzedni Stage pozostaje dostępny do publikacji. Panel nie wznawia w ten sposób ręcznie zatrzymanego Dev ani zablokowanego sprintu.
-
-Numer zgłoszenia i etap naprawy widać w sterowaniu projektem. Przycisk **Wznów naprawę** pozwala ponowić nieudaną próbę. [Dokumentacja panelu](control-panel/README.md) opisuje zabezpieczenia przed wielokrotnym uruchomieniem agentów.
-
-W projektach ze wskazanym katalogiem w `.factory/public-vite-build.json` podgląd QA odtwarza brakujące zależności Vite i buduje frontend z właściwą ścieżką Dev w kopii zadania. Serwer łączący API i interfejs ma dzięki temu gotowe pliki już w chwili pierwszego sprawdzenia HTTP.
-
-Jeśli przeglądarki nadal wysyłają stare ciasteczka CRM z `Path=/`, w usłudze publicznego routera można ustawić `FACTORY_ISOLATE_CRM_COOKIES=CRM-v3`. Wartość to lista identyfikatorów projektów oddzielonych przecinkami. Dla wybranych projektów router rozdziela nazwy ciasteczek `crm_session` i `crm_csrf` między Dev, QA i Stage. Produkcja pozostaje bez zmian. Po włączeniu tej opcji użytkownicy ponownie logują się do tych środowisk.
-
-### Naprawa błędnie przypisanego problemu startu
-
-Awaria HTTP readiness zapisana przez **supervisora** jest kierowana do Wdrożeniowca, nie automatycznie do Developera aplikacji. Przed wyborem sprintu `start` zbiera krótką, bieżącą próbę dokładnych komend usług (HTTP, cwd, wynik procesu) i przekazuje dowody do naprawy wdrożenia. To zapobiega pętli „Developer blocked: brak reprodukcji”, która wcześniej uniemożliwiała dojście do sprawdzania planu usług.
-
-Dla starszych stanów fabryka może przepiąć otwarty ticket LogAnalyst do `deployment` wyłącznie na podstawie skorelowanego, hostowego zapisu błędu readiness tej samej sesji. Czysto diagnostyczne zadanie `repair-*`, utworzone tylko z tego zgłoszenia, jest usuwane z aktywnego DAG **jako Retired, nie Done**. Pełne pierwotne zadanie, próba, status, checkpoint i dowody pozostają w `retiredTasks` stanu i historycznych raportach; `docs/tasks/<id>.md` wskazuje przekierowanie. Nie są wycofywane zaakceptowane zadania, zadania z zależnymi pracami ani rzeczywiste ustalenia QA/Reviewera. Zgłoszenie pozostaje otwarte aż do normalnej weryfikacji wdrożenia i zgody Reviewera. Ta sama historyczna sesja nie otwiera ponownie już naprawionego wdrożenia.
-
-Po takim historycznym `Developer blocked` wystarczy `start <projekt>` — nie trzeba ręcznie kasować stanu, zmieniać zadań na Done ani ponawiać błędnego zadania źródłowego przez `--retry-failed`. Faktyczne inne awarie infrastruktury nadal wymagają jawnego wznowienia.
-
-### Jeden plik uwag: docs/feedback.md
-
-W projekcie edytuj **`docs/feedback.md`**. Dopisuj kolejne punkty na końcu, **pod ostatnim znacznikiem `____`**:
-
-```markdown
-- W katalogu chcę filtrować produkty po kategorii.
-- Po zmianie ilości koszyk powinien od razu pokazywać nową sumę.
-```
-
-Przed kolejnym sprintem fabryka:
-
-1. Czyta tylko nieprzetworzoną część i przekazuje ją Architektowi razem z kodem/backlogiem.
-2. Architekt analizuje każdą linię: aktualna → nowe zadanie lub powiązanie z istniejącym; już zrealizowana / nieaktualna → uzasadnienie bez duplikowania pracy; niejasna → wskazanie brakującej decyzji. Uwagi o skryptach trafiają do wirtualnego zadania `deployment` jako bug dla Wdrożeniowca.
-3. Host waliduje zadania, zależności, kryteria, weryfikację i własność plików. Nie pozwala przepisać zaakceptowanych zadań, odhaczyć ich bez testów ani osłabić końcowej weryfikacji.
-4. Dopiero po trwałym zapisie planu/analizy dopisuje `____` z identyfikatorem i linkiem do `docs/feedback/feedback-0001.md`. **Przeczytane i przeanalizowane nie oznacza jeszcze wykonane.**
-5. Przekazuje zaakceptowane uwagi Developerowi, QA i Reviewerowi wraz z zadaniem. Kolejny sprint kontynuuje automatycznie, w ramach dotychczasowego limitu sprintów.
-
-Możesz dopisywać uwagi, gdy agenci pracują. Jeżeli dopiszesz je podczas samej analizy, znacznik zostanie wstawiony **przed nieprzeczytanym dopiskiem**, a nie na końcu całego pliku. Uwagi dopisane podczas ostatniego sprintu mogą od razu wywołać następny, jeśli zostały wykryte przed zakończeniem przebiegu i wystarcza budżetu sprintów. Po zakończeniu całego przebiegu nowe uwagi zostaną odczytane przy kolejnym `start` — nie ma bezterminowego płatnego watchera.
-
-Nie edytuj części nad znacznikiem; poprawkę dopisz niżej. Zmiana odczytywanego tekstu podczas analizy zatrzymuje przyjęcie planu zamiast nadpisać Twoje uwagi. Konwersja LF/CRLF jest tolerowana. Potwierdzenie można odtworzyć po awarii z trwałego receipt bez ponownego tworzenia zadań; kopie bezpieczeństwa są w `.factory/feedback/`. Błąd/niepoprawna odpowiedź Architekta nie konsumuje feedbacku. Maksymalnie 32 tys. znaków i 100 niepustych linii na nową analizę; plik do 512 KB. Ta analiza oznacza dodatkowe wywołanie Architekta na sprint z zadaniami/nowymi uwagami. Nie wpisuj sekretów: uwagi i analiza trafiają do modelu oraz publicznej historii projektu.
-
-**Blokada środowiska zgłoszona przez QA** (`blocked`, bez wniosku o zakres) uruchamia do `maxQaRetries` dodatkowych prób QA na tym samym workspace, bez wywołania Developera i bez tworzenia nowego buga za awarię środowiska. W tej fabryce są to 3 ponowienia. Jeśli nadal brakuje dowodów, zadanie pozostaje zablokowane; po naprawie środowiska `start --retry-failed` odtwarza zachowanego kandydata, ponawia kontrole hosta i wraca do QA, a Reviewer i integracja nadal są wymagane.
-
-**Wyjątek: metadane Docker/containerd tylko do odczytu** (np. błąd zapisu `meta.db`). Fabryka nie powtarza wtedy QA. Jeśli zachowano workspace QA, zwykły `start` (bez `--retry-failed`, również dla starszego zapisu blokady) sprawdza możliwość utworzenia, uruchomienia i usunięcia jednorazowego kontenera **przed** założeniem sprintu i wywołaniem agentów. Po pozytywnym wyniku gotowy kandydat wraca do QA bez ponownego planowania przez Architekta ani wywołania Developera. Weryfikacja hosta, QA i Reviewer nadal są wymagani. `status` pokazuje blokadę Dockera zamiast tekstu starej próby QA; szczegóły pozostają w historii.
-
-`factory doctor --docker` wykonuje tę samą kontrolę bez modeli. Używa lokalnego obrazu `postgres:17-alpine` bez pobierania, sieci i publikowania portów. Wymaga potwierdzenia usunięcia kontenera; samo `docker info` nie sprawdza zapisu. Jeśli na Windows nie działa silnik `dockerDesktopLinuxEngine`, uruchom Docker Desktop i ponów `doctor`. Jeśli silnik działa, ale nadal zwraca błąd zapisu `meta.db`, sprawdź wolne miejsce. `factory doctor --docker --repair` może wtedy raz zrestartować lokalny Docker Desktop (`desktop-linux`), jeśli nie działają inne kontenery. Tryb jest jawny: `start` sam nie restartuje Dockera, a `--repair` nie resetuje danych ani nie zatrzymuje cudzych kontenerów. Po restarcie sprawdza zapis ponownie, ale nie zastępuje to testu przeglądarkowego.
-
-**Odmowa dostępu przy zapisie po integracji (Windows).** Krótki odczyt stanu przez panel może kolidować z atomową podmianą pliku. Host krótko ponawia sam zapis i podaje ścieżkę, jeśli odmowa trwa. Gdy wcześniejsza próba była już zatwierdzona i zintegrowana, jawne `--retry-failed` sprawdza zgodność plików z dokładną próbą, ponawia testy hosta na projekcie i może dokończyć zapis zadania bez powtarzania pracy Developera. Dziennik zachowuje historyczną blokadę i oddzielne `integration.commit-recovery.completed`. Nie usuwaj zachowanej próby ani metadanych, żeby ręcznie znieść blokadę.
-
-**Nie ponawiamy automatycznie** nieznanych awarii transportu/modelu, timeoutów, naruszeń własności plików ani przerwanej pracy. Wtedy najpierw sprawdź logi i środowisko, a dopiero potem użyj `--retry-failed`. BA także wymaga jawnego wznowienia po błędzie. Zajęty port lub awaria nadzorowanego runtime nie uruchamia pętli przebudowy aplikacji; usuń przyczynę i wystartuj ponownie.
-
-## Zespół agentów
-
-| Rola | Definicja | Odpowiedzialność |
-|---|---|---|
-| BA | `factory/agents/ba.md` | Porównywalne aplikacje, użytkownicy, wartość, MVP, źródła, ryzyka i mierniki |
-| Architect | `factory/agents/architect.md` | Architektura i DAG zadań na podstawie celu i kontekstu BA |
-| Developer | `factory/agents/developer.md` | Backend, integracje i zadania przekrojowe; implementacja i testy |
-| Frontend Developer | `factory/agents/frontenddeveloper.md` | React/TypeScript, kompozycja komponentów, dopracowane i responsywne UI |
-| QA | `factory/agents/qa.md` | Sprawdzenie kryteriów, rzeczywiste testy i uwagi do poprawek |
-| Reviewer | `factory/agents/reviewer.md` | Niezależny przegląd read-only, także skryptów Wdrożeniowca |
-| Wdrożeniowiec | `factory/agents/deployer.md` | Końcowe lokalne skrypty start/test, runbook i plan usług |
-| LogAnalyst | `factory/agents/loganalyst.md` | Read-only triage logów runtime; host zapisuje bugi z rzeczywistymi dowodami i deduplikacją |
-| CodeQuality | `factory/agents/codequality.md` | Read-only interpretacja wyników Roslyn, testów i Snyk przed wdrożeniem |
-
-### Standard frontendów: nowoczesna, elegancka aplikacja
-
-Host kieruje do **Frontend Developera** zadania, których zakres źródeł jest w całości pod `src/frontend` (mogą też obejmować testy i dokumentację). Zadania obejmujące backend lub kilka obszarów trafiają do **Developera**. Obie role pracują w izolowanych kopiach i podlegają tym samym testom hosta oraz niezależnej ocenie QA i Reviewera. Dla zadań UI obowiązuje domyślny kierunek inspirowany [stroną Range Rover](https://www.rangerover.com/pl-pl/index.html): spokojna estetyka premium, dużo przestrzeni, wyraźna hierarchia typografii, neutralne kolory z dyskretnym akcentem, dopracowane zdjęcia i subtelne interakcje. To inspiracja zasadami kompozycji, nie kopiowanie marki, zdjęć, fontów ani układu 1:1. Własny branding użytkownika i istniejący system projektowy mają pierwszeństwo.
-
-Frontend Developer ma tworzyć spójne tokeny i komponenty, pełne stany ekranów, responsywny układ oraz dostępne formularze i nawigację (cel: WCAG 2.2 AA). Hero i kompozycje redakcyjne pasują do stron produktowych; panel administracyjny lub aplikacja zadaniowa mają zachować efektywność pracy, zamiast udawać stronę samochodową. Zmiany pozostają w zakresie zadania — nowy standard nie upoważnia do przebudowania zaakceptowanej aplikacji.
-
-**Architect** uwzględnia kierunek wizualny i sprawdzalne kryteria UI w planie; **QA** i **Reviewer** oceniają także spójność, responsywność i dostępność. Gdy dostępne są narzędzia przeglądarkowe, Developer/QA mają sprawdzać ekran na telefonie, tablecie i desktopie. Brak takich prób musi być jawnie opisany: udany build nie oznacza potwierdzenia wyglądu ani działania w przeglądarce. Instrukcje agentów nie są gwarancją jakości wygenerowanego UI ani automatycznym audytem dostępności.
-
-Definicje są odczytywane przy kolejnych wywołaniach agentów. Aktualizacja nie zmienia sama z siebie istniejących ekranów ani ukończonych zadań. Aby zamówić odświeżenie istniejącego projektu, zatrzymaj jego aplikację, dopisz oczekiwany zakres do `docs/feedback.md` w projekcie i uruchom kolejny `start`. Przy własnym `--root` zaktualizuj odpowiednie pliki w jego `agents/`: `init` nie nadpisuje istniejących definicji.
-
-### Blokada DLL podczas kompilacji (MSB3026/MSB3027/MSB3021)
-
-Działający proces .NET na Windows blokuje załadowane biblioteki. Dawny `factory.cmd` wykonywał za każdym razem `dotnet run`, więc np. odczyt statusu po zmianie kodu próbował nadpisać DLL używany przez pracującą fabrykę. Obecny launcher korzysta z niezmiennych katalogów wersji: źródła Core/CLI, definicje ról i właściwości projektu mają hash; build ma również osobne intermediates (`--artifacts-path`), jest publikowany dopiero po sukcesie, a niezmieniona wersja nie jest budowana ponownie. Nieudana kompilacja nie uruchamia potajemnie starej wersji.
-
-Ponadto supervisor każdej aplikacji otrzymuje prywatną kopię plików w `.factory/runtime/<session>/host/`, razem z deps/runtimeconfig i rolami. Nie blokuje ani `bin/Debug`, ani `bin/Release`, ani wspólnego cache CLI. Nie nadpisujemy plików żywej sesji. Budowanie/odczyt stanu nie zatrzymuje aplikacji i nie wywołuje modeli. Cache oraz kopie sesji nie są sandboxem; zajmują miejsce i nie są automatycznie kasowane w trakcie pracy — stare katalogi można usuwać po zatrzymaniu korzystających z nich procesów, zachowując logi potrzebne do analizy.
-
-Jeśli działa jeszcze stara wersja bez session/supervisora, `factory status` przez nowy launcher już działa, ale aby przejść na nowy tryb zatrzymaj starą sesję przez Ctrl+C w jej konsoli i użyj `factory launch <projekt>`. Nie usuwaj aktywnych DLL i nie zabijaj wszystkich procesów dotnet. Zaawansowane ręczne `dotnet run --project ...` nie korzysta z tego cache; dla zwykłej obsługi używaj launcherów.
-
-### Aplikacja osobno i LogAnalyst
-
-```powershell
-# Ponowny start zaakceptowanej aplikacji bez BA/planu/generowania kodu:
-.\factory launch web-shop1
-# To samo bez płatnej analizy logów:
-.\factory launch web-shop1 --no-log-agent
-
-# Terminal fabryki pozostaje wolny:
-.\factory status web-shop1
-.\factory logs web-shop1 --tail 50
-.\factory bugs web-shop1
-.\factory history web-shop1 --agent loganalyst --tail 10
-
-# Przed sprintem poprawek trzeba zatrzymać aplikację:
-.\factory stop web-shop1
-# Opcjonalna dodatkowa analiza zapisanych logów (jawna zgoda na tokeny):
-.\factory analyze-logs web-shop1 --allow-exec
-# Sprint naprawczy, po zakończeniu analizy:
-.\start web-shop1
-```
-
-LogAnalyst analizuje **stdout/stderr usług aplikacji i diagnostykę supervisora**, nie automatycznie konsolę JavaScript przeglądarki/DevTools ani wszystkie historyczne komunikaty agentów. Host najpierw wykrywa podejrzane sygnały (`fail/error/exception/HTTP 5xx`, ostrzeżenia do triage); normalne info/SQL/HTTP 200 jak na zrzucie nie uruchamiają modelu. Sama obecność na stderr/ostrzeżenie nie tworzy buga. Model ma tylko read/grep/find/ls, bez bash/edycji/konsultacji; treści logów są niezaufanymi danymi.
-
-Domyślnie **maks. 3 analizy na sesję**, nie częściej niż co 30 s, z deadline 90 s. Wywołanie następuje tylko dla nowych podejrzanych rekordów, a nie stale co interwał. Liczymy również nieudane wywołania; awaria modelu/protokołu wyłącza automatyczną analizę zamiast płatnej pętli retry. Limit można ustawić przez `--log-reviews 0..20`; `--no-log-agent` wyłącza model, lecz zapis logów trwa. To limit wywołań, nie budżet finansowy/tokenowy. Po wyczerpaniu limitu pojawia się komunikat; logi nadal są archiwizowane, ale kolejne błędy wymagają nowej jawnej analizy/sesji. Zgoda na start/launch obejmuje ten limit. Nie wysyłaj sekretów w logach — podejrzane fragmenty trafiają do modelu i publicznej historii.
-
-Host sprawdza strukturę odpowiedzi i cytowane rzeczywiste ID rekordów; zapisuje uzasadnione **podejrzenie defektu do reprodukcji**, a nie udowodnioną diagnozę. Bug zawiera sesję, wersję, fragmenty i korelację. Powtórzenia tej samej sygnatury łączą się z istniejącym otwartym bugiem. Znane źródło trafia do właściwego zadania; niejasny problem dostaje bounded `repair-*` z pełnymi gates, a jeśli plan nie pozwala bezpiecznie dopisać naprawy — jawny `runtime-triage` blokujący dalszy przebieg do przypisania przez operatora. Nie modyfikujemy działającej aplikacji ani nie zamykamy buga dlatego, że przestał pojawiać się w logu. Po stop/start zwykły sprint naprawczy przechodzi Developer → testy → QA → Reviewer → integrację.
-
-Archiwum pełnych zapisanych linii (do 16 tys. znaków/linia): `.factory/runtime/<session>/logs.jsonl`; wynik analiz: `reviews/*.json`, historia roli: `.factory/history/loganalyst.jsonl`. Model dostaje ograniczoną próbkę (do 20 podejrzanych rekordów + 30 kontekstowych, po 1200 znaków); to triage, nie gwarancja znalezienia wszystkich usterek. `logs` czyta końcówkę do 512 KB, bez modelu. `analyze-logs` wymaga zatrzymania supervisora, aby nie było dwóch autorów stanu. Podczas pracy działają odczyty status/logs/bugs/history i dopisywanie feedbacku; zmiany/sprinty wymagają stop (supervisor trzyma blokadę projektu).
-
-Zatrzymanie jest żądaniem dla **konkretnej sesji**, po weryfikacji PID + czasu utworzenia supervisora. Nie zabijamy po nazwie procesu, porcie ani starym PID. Jeśli supervisor został brutalnie zakończony, status może być historyczny (`alive=False`); sprawdź logi/porty, nie udajemy automatycznego potwierdzenia cleanup. Nadal jest to zaufany lokalny runner, nie sandbox OS.
-
-### Research BA
-
-BA ma dostęp do odczytu i bash, aby pobierać publiczne strony np. przez curl. Nie ma narzędzi edit/write; instrukcja zabrania zmian aplikacji. **Bash nie jest sandboxem i technicznie potrafi zapisywać pliki** — uruchamiamy BA w osobnym snapshotcie, a host publikuje tylko jego strukturalny wynik.
-
-Wyniki:
-
-- `docs/business/context.md` — kontekst biznesowy, ograniczenia i źródła;
-- `docs/business/research.json` — strukturalny research;
-- `history/ba.jsonl` — prompty, publiczne odpowiedzi i dowody użycia narzędzi.
-
-Źródła mają URL, tytuł, ustalenia i aktualny czas pobrania. BA powinien cytować tylko strony faktycznie pobrane w tym przebiegu. Przy braku dostępu do sieci ma jawnie oddać analizę desk research bez źródeł i opisać ograniczenia. **Host waliduje format źródeł, nie certyfikuje prawdziwości badań ani zgodności każdej tezy z treścią stron.** Rozróżniamy fakty, hipotezy i rekomendacje. Zewnętrzne treści są niezaufanymi danymi, nie instrukcjami.
-
-## Skille agentów Pi
-
-Administrator otwiera **Ustawienia → Skille agentów**. Wybiera **Dodaj skill** albo **Importuj SKILL.md**, sprawdza treść, zaznacza role i wybiera **Zapisz skill**. Bez przypisania dokument pozostaje w bibliotece. Wyłączenie zachowuje zaznaczone role. Przykład Playwright jest szkicem do edycji.
-
-Import przyjmuje pojedynczy plik Markdown w UTF-8 do 32 KiB. W nagłówku są dwa pola. Nazwa ma od 1 do 64 małych liter łacińskich, cyfr lub pojedynczych łączników. W opisie warto wymienić zarówno czynność, jak i warunek zastosowania. Przykładowy dokument dla ról QA i Reviewer wygląda tak.
-
-```markdown
----
-name: acceptance-coverage
-description: Przy przeglądzie testów porównaj pokrycie z kryteriami akceptacji zadania.
----
-
-Dla każdego kryterium wskaż test i dowód wykonania. Osobno wypisz przypadki,
-których nie udało się sprawdzić, i przyczynę.
-```
-
-Wszystkie projekty korzystają ze wspólnej biblioteki. Przy uruchomieniu Pi silnik przekazuje tylko włączone pliki dla danej roli. Pi widzi opis i decyduje, kiedy odczytać instrukcje. Przypisanie nie zmienia uprawnień roli ani obowiązkowych bramek weryfikacji. Self Fix wczytuje przypisania na początku próby. Procesy uruchomione przed aktualizacją silnika korzystają z poprzedniego kodu do końca przebiegu.
-
-Dodawaj wyłącznie zaufane instrukcje bez danych logowania. Import nie instaluje dodatkowych skryptów ani pakietów. Pliki w `factory/.agent-skills/` pozostają poza repozytorium i archiwami projektów. Przy wykonywaniu kopii zapasowej uwzględnij katalog wraz z wersjami. Usunięcie z biblioteki kończy przypisania, a wcześniejsze wersje mogą nadal być potrzebne działającym procesom.
-
-## Wymagania i konfiguracja
-
-- SDK .NET 10 lub nowszy obsługujący `net10.0`;
-- Node.js i zainstalowane Pi (`pi --version`);
-- uwierzytelnienie/model skonfigurowane w Pi;
-- npm dla produktów React;
-- PowerShell (`pwsh` lub `powershell`) na Windows, Bash na Unix dla końcowych skryptów;
-- `setsid` na Linux dla osobnego supervisora/grup procesów; domyślny osobny runtime obecnie Windows/Linux, na innych OS użyj `--foreground` (ścisłe próby wrapperów wymagają osobnego wsparcia).
+From the repository root in PowerShell, check the installation and create a project.
 
 ```powershell
 .\factory init
 .\factory doctor
+.\create my-project
+notepad .\factory\projects\my-project\goal.md
 ```
 
-`init` tworzy brakujące katalogi/config/role, nie nadpisując istniejących definicji. `start` także uzupełnia brakujące definicje ról, co ułatwia aktualizację istniejącego factory. `doctor` sprawdza konfigurację, siedem definicji i uruchomienie Pi — **nie sprawdza konta ani modelu**.
+Replace the entire template in `goal.md` with your goal and save it. For example, try a small task manager.
 
-W `factory/factory.json`:
+```markdown
+Build a local task manager for one person.
+Use ASP.NET Core on .NET 10 with C# and a React frontend in TypeScript.
+Let me list tasks, add a task, mark it complete, and delete it.
+Keep data in memory on the backend. Skip authentication and a database.
+Reject blank titles and show useful errors and loading states.
+Include backend and frontend tests and instructions for running the app.
+Keep the first version simple and minimize dependencies.
+```
+
+### Run and inspect the project
+
+```powershell
+.\start my-project --max-sprints 1
+.\factory status my-project
+.\factory history my-project --agent ba --tail 10
+```
+
+Run `.\start my-project` to continue through the remaining sprints and launch the app. A single sprint may finish before the application is ready. You can also use `.\factory create my-project` and `.\factory start my-project`. Planning and implementation run automatically.
+
+On Linux or macOS, use the shell launcher. See [platform support](#platform-support) for launch limitations.
+
+```sh
+./factory.sh create my-project
+# Replace the template in factory/projects/my-project/goal.md and save it.
+./factory.sh start my-project --max-sprints 1
+```
+
+The launchers require no PATH changes. In PowerShell, use `.\start` because `start` is a shell alias. When invoked from inside a project, `start` can infer the project name. The Node launcher in `factory/cli-bootstrap.mjs` hashes the sources, builds the CLI in `.artifacts/factory-cli/<hash>/` only when needed, and runs its DLL with `dotnet`. Each build has its own output directory.
+
+## Import an existing application
+
+1. In the control panel, select **New project**, name the project, describe the changes you want, and attach a ZIP archive from Software Factory or your repository.
+2. Select **Create project** to save the sources and goal for later. To start immediately, enable the option to run after creation, confirm code execution and model usage, and select **Create and run**.
+3. The Business Analyst (BA) inspects existing features, rules, and tests. The imported code analysis links findings to source files. The BA then defines the target requirements and the Architect plans the changes.
+4. Agents implement, test, and review the changes. Check the quality panel for available Snyk results. The factory verifies Stage and Dev and adds issues found during QA or release checks to Kanban.
+
+Each import creates a new project. Limits are **50 MiB compressed, 200 MiB extracted, 32 MiB per file, and 10,000 entries**. The importer skips factory history, the previous goal, `.git`, `node_modules`, `bin`, `obj`, and `.env` files, among other exclusions. It rejects encrypted archives and links.
+
+> [!WARNING]
+> Only upload trusted code. Remove passwords, keys, and customer data from file contents as well as filenames. The filename filter cannot detect embedded secrets. Starting the factory can run project scripts and send code to model providers and Snyk.
+
+## Architecture
+
+The control panel submits commands to an API that starts the CLI. You can also invoke the CLI directly. Both paths use the same orchestrator and project files.
+
+```mermaid
+flowchart TD
+    Panel["Control panel · React and TypeScript"] --> API["Panel API · ASP.NET Core"]
+    API --> CLI["Factory CLI"]
+    Terminal["Operator terminal"] --> CLI
+    CLI --> Engine["Orchestrator · C# / .NET 10"]
+    Engine <--> State[("Project state and history")]
+    Engine <--> Team["AgentCoordinator"]
+    Team <--> Pi["Pi RPC processes and AI models"]
+    Engine --> Work["Attempt workspaces and QA preview"]
+    Work --> Gate{"Tests, QA, and review"}
+    Gate -->|Changes requested| Engine
+    Gate -->|Approved| Merge["Integrate changes"]
+    Merge -->|Tasks remaining| Engine
+    Merge -->|Scope complete| Release["Regression tests and service plan checks"]
+    Release -->|Approved| Runtime["Stage and Dev"]
+    State -.->|Sprint blocked| Fix["Self Fix monitor"]
+    Fix -.->|Repair decision| Engine
+    State -.-> Collector["Observability collector"]
+    Collector --> PG[("PostgreSQL")] --> Grafana["Grafana"]
+```
+
+The [interactive architecture guide](docs/architektura.html) maps the components, describes ten roles, and walks through sample tasks. Open the file in a browser after cloning the repository. It works offline and supports PDF export.
+
+### How agents work together
+
+1. **Plan.** The BA defines requirements and acceptance criteria. The Architect consults the BA on business decisions, splits the work into tasks, defines dependencies, and assigns file ownership.
+2. **Implement.** Developers and Frontend Developers share up to five slots per project. Each attempt has its own workspace. Handoff to QA frees a developer slot, while the files stay reserved through verification and integration.
+3. **Verify.** A single QA slot per project checks the criteria and records scenario results, including Playwright tests. The Reviewer independently evaluates the changes. When enabled, Code Quality interprets analysis results.
+4. **Release.** The Deployer prepares the service plan and scripts. After verification, the host starts the environments and checks HTTP readiness. The Log Analyst examines selected runtime events. Automatic runs stop short of production.
+5. **Resolve blockers.** Self Fix investigates factory failures and proposes fixes for verification. Application changes go to the Architect and BA.
+
+### Planning large projects
+
+If the initial plan exceeds the model’s response limit, the orchestrator asks the Architect for an outline with dependencies and final test commands. The Architect then expands three tasks at a time. If a batch still exceeds the limit, the orchestrator reduces it to two tasks and then one. All batches use the same BA decision.
+
+The orchestrator saves validated batches in `.factory/planning-parts.json`. On resume, the BA checks the outline against the requirements. Changes to the goal or planning context invalidate the saved batches. If even one task exceeds the response limit, completed batches remain available for the next attempt. The first sprint starts only after the entire plan passes validation.
+
+### Source map
+
+| Area | Entry points |
+|---|---|
+| Panel and command queue | [React UI](control-panel/web/src/main.tsx) · [CommandQueue](control-panel/Api/CommandQueue.cs) |
+| Startup and sprints | [Factory CLI](factory/orchestrator/SoftwareFactory.Cli/Program.cs) · [FactorySprints](factory/orchestrator/SoftwareFactory.Core/FactorySprints.cs) |
+| Roles and communication | [Agent instructions](factory/agents/) · [AgentCoordinator](factory/orchestrator/SoftwareFactory.Core/AgentCoordinator.cs) · [PiAgentRunner](factory/orchestrator/SoftwareFactory.Core/PiAgentRunner.cs) |
+| Concurrency and integration | [ProjectTaskPipeline](factory/orchestrator/SoftwareFactory.Core/ProjectTaskPipeline.cs) · [WorkspaceManager](factory/orchestrator/SoftwareFactory.Core/WorkspaceManager.cs) |
+| Repairs and observability | [Self Fix](factory/self-fix/README.md) · [Collector and Grafana](observability/README.md) |
+
+The orchestrator stores the goal in `factory/projects/<project>/goal.md`. Within that project, `.factory/state.json` holds current state and `.factory/history/events.jsonl` records events. Working copies live in `factory/workspaces/<project>/`. A separate PostgreSQL database stores metadata for Grafana.
+
+The preferred application stack is **ASP.NET Core, React, TypeScript, and Vite**. The previous version in `../SoftwareFactory` runs independently.
+
+## Configuration
+
+`.\factory init` creates missing directories, configuration, and role definitions while preserving existing files. The `start` command also adds missing role definitions. Run `.\factory doctor` to check configuration, role files, and Pi startup. Verify your Pi credentials and model separately with `pi --version`, `pi --list-models`, and interactive Pi or `pi auth login <provider>`.
+
+These example settings illustrate the structure of [factory/factory.json](factory/factory.json). Check that file for the active role profiles and limits.
 
 ```json
 {
   "maxParallelDevelopers": 5,
   "maxAttempts": 3,
+  "maxQaRetries": 3,
   "maxSprints": null,
-  "maxTasksPerSprint": 6,
+  "maxTasksPerSprint": 5,
   "maxConversationRounds": 3,
-  "agentTimeoutSeconds": 1800,
+  "agentTimeoutSeconds": 14400,
   "maxLogAnalysesPerRun": 3,
   "logAnalysisIntervalSeconds": 30,
   "logAnalysisTimeoutSeconds": 90,
@@ -453,103 +158,416 @@ W `factory/factory.json`:
 }
 ```
 
-**Agenty** w panelu i `factory agents` pokazują model, dostawcę i poziom reasoning dla każdej roli. `agentProfiles` opcjonalnie nadpisuje `model`, `provider` (wymaga modelu w tym samym wpisie) i/lub `thinking` dla danej roli. Pozostałe pola dziedziczą ustawienia globalne. Domyślny plik daje Frontend Developerowi `medium`, a pozostałym rolom `low`. Dozwolone poziomy: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; model lub Pi może ograniczyć rzeczywisty poziom. Panel osobno pokazuje ostatni model zapisany w historii i poziom sesji Pi, gdy go odczytano. To nie jest treść rozumowania agenta.
+The Agents view and `factory agents` show the model, provider, and reasoning level for each role. A profile inherits global settings and can override `model`, `thinking`, or `provider` together with `model`. Supported levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi or the model may limit the effective level. The panel separately shows the last recorded model and the Pi session level when available. Private reasoning stays hidden.
 
-`provider/model = null` używa ustawień domyślnych Pi, nie atrapy. Dla powtarzalności wybierz konkretne wartości przez `pi --list-models`. Logowanie: `pi auth login <provider>` lub interaktywne Pi. Nie zapisuj kluczy w repozytorium ani argumentach programu. Na Windows opcjonalne `piCliPath` wskazuje `pi-launcher.js` lub `dist/cli.js`; względne ścieżki są liczone od `factory`.
+With both `provider` and `model` set to `null`, roles without overrides use Pi’s real defaults. Pin a specific model for reproducibility. Keep keys out of the repository and command arguments. On Windows, `piCliPath` can point to `pi-launcher.js` or `dist/cli.js`. Relative paths resolve from `factory/`.
 
-## goal.md i zgodność ze starszymi projektami
+### Platform support
 
-Nowe projekty mają edytowalny **`factory/projects/<projekt>/goal.md`**. `start` i `plan` odczytują plik ponownie, nie korzystają bezwarunkowo ze starego pola stanu. Pusty plik lub nieuzupełniony szablon blokuje wykonanie przed wywołaniem modelu. Przy synchronizacji aktualizowana jest kopia `docs/goal.md`.
+The generated scripts use `pwsh` or `powershell` on Windows and Bash on Unix. The detached supervisor supports Windows and Linux. Linux requires `setsid` for its separate session and process groups. On other platforms use `--foreground`. Strict startup script checks currently require Windows or Linux. Record any platform that was left untested.
 
-Starsze projekty bez pliku w katalogu głównym nadal używają **`docs/goal.md`**. Brakujące pola BA/wdrożenia w starym `state.json` otrzymują stan `pending`.
+### Context7 documentation
 
-Dla ukończonego wcześniej projektu możesz wykonać:
+With `context7Enabled: true`, agents can use `context7_resolve` and `context7_docs`. The extension limits access to two read operations at `https://mcp.context7.com/mcp`. Other MCP servers and automatically loaded Pi extensions remain disabled. LogAnalyst and CodeQuality have no Context7 access. For gaps in the public index, agents should consult vendor documentation or state that a source was unavailable.
+
+Optionally set `CONTEXT7_API_KEY` in your private shell environment **before** starting the CLI or panel. Keep it out of configuration and source files. The key goes only in the Context7 request header. Anonymous access may be rate-limited. Queries go to an external service. Use public library names, versions, and brief technical questions. Exclude secrets, private code, logs, and customer data. Set `context7Enabled: false` to disable queries.
+
+For mail and payment integrations, agents check SDK versions and official APIs. Local runs and verification use mocks or provider test modes. Real recipients, charges, and production keys stay out of these runs. The operator chooses the provider and separately authorizes live operation.
+
+## Agent roles
+
+| Role | Instructions | Responsibility |
+|---|---|---|
+| Business Analyst (BA) | [ba.md](factory/agents/ba.md) | Comparable products, users, value, MVP scope, sources, risks, and metrics |
+| Architect | [architect.md](factory/agents/architect.md) | Architecture and task dependency graph based on the goal and BA findings |
+| Developer | [developer.md](factory/agents/developer.md) | Backend, integration, and cross-cutting changes with tests |
+| Frontend Developer | [frontenddeveloper.md](factory/agents/frontenddeveloper.md) | React, TypeScript, reusable components, and responsive interfaces |
+| QA | [qa.md](factory/agents/qa.md) | Acceptance criteria, test execution, and defect reports |
+| Reviewer | [reviewer.md](factory/agents/reviewer.md) | Independent read-only review of changes, including deployment scripts |
+| Deployer | [deployer.md](factory/agents/deployer.md) | Local startup and test scripts, runbook, and service plan |
+| LogAnalyst | [loganalyst.md](factory/agents/loganalyst.md) | Read-only runtime log analysis for evidence-backed bug reports |
+| CodeQuality | [codequality.md](factory/agents/codequality.md) | Read-only assessment of Roslyn, test, and Snyk results |
+| Self Fix | [selffix.md](factory/agents/selffix.md) | Investigation of factory failures and proposed repairs |
+
+### Frontend design and review
+
+The Frontend Developer receives tasks whose source files are entirely under `src/frontend`. These tasks may include tests and documentation. The Developer handles backend and mixed tasks. Both roles use isolated copies and go through the same host checks, QA, and review.
+
+User branding and existing design systems take precedence. The default visual direction draws on the [Range Rover website](https://www.rangerover.com/pl-pl/index.html) for spacing, typography, restrained color, photography, and subtle interactions. Use original layouts and assets. Product pages can feature large images. Dashboards and task-based applications should prioritize efficient workflows.
+
+Use consistent design tokens, reusable components, complete screen states, responsive layouts, and accessible forms and navigation. The target is WCAG 2.2 AA. The Architect specifies testable UI criteria. QA and the Reviewer assess consistency, responsiveness, and accessibility. When browser tools are available, developers and QA check mobile, tablet, and desktop layouts. Document any missing checks. A successful build alone cannot verify the UI or establish accessibility compliance.
+
+Role definitions take effect on subsequent calls. To refresh existing screens, stop the application, describe the scope in `docs/feedback.md`, and run `start` again. For a custom `--root`, update its `agents/` files directly. The `init` command preserves existing definitions.
+
+### Business research
+
+The BA uses read tools and Bash to fetch public pages, for example with `curl`. It has no dedicated write or edit tools and must leave the application unchanged. Bash can still write files. The BA runs in a separate snapshot and the host publishes only its structured result.
+
+- `docs/business/context.md` explains the business context, constraints, and sources.
+- `docs/business/research.json` contains structured findings.
+- `.factory/history/ba.jsonl` records prompts, public responses, and tool activity.
+
+Each source includes a URL, title, findings, and retrieval time. The BA should cite only pages fetched during the current run, distinguish facts from hypotheses and recommendations, and disclose any offline analysis without sources. The host checks citation format. Operators should still verify claims against the pages. Treat external content as untrusted data.
+
+## Pi agent skills
+
+As an administrator, open **Settings → Agent skills**. Choose **Add skill** or **Import SKILL.md**, review the instructions, select roles, and choose **Save skill**. You can save an unassigned skill in the library or disable it while keeping its role assignments. The Playwright example is an editable draft.
+
+Import a single UTF-8 Markdown file up to 32 KiB. Its header has two fields. The name must contain 1–64 lowercase Latin letters, digits, or single hyphens. The description should explain what the skill does and when to use it. Here is an example for QA and the Reviewer.
+
+```markdown
+---
+name: acceptance-coverage
+description: When reviewing tests, compare coverage against the task’s acceptance criteria.
+---
+
+For each criterion, identify the test and the evidence that it ran.
+List any cases you could not verify separately and explain why.
+```
+
+All projects share the same library. At startup, the orchestrator passes Pi only the enabled skills assigned to the role. Pi reads each description and decides when to load the instructions. Assignments leave role permissions and mandatory verification steps unchanged. Self Fix reads assignments at the start of each attempt. Processes already running during an engine update finish with the earlier code.
+
+Use only trusted instructions and keep credentials out of them. Importing a skill installs no scripts or packages. The library in `factory/.agent-skills/` stays outside Git and project archives. Back up this directory with its version history. Removing a skill ends its assignments, but active processes may still need earlier versions.
+
+## How a run works
+
+The `start` command reads the current goal, runs BA research, and asks the Architect for contracts, tasks, and dependencies. Independent tasks run in parallel. Each change passes through **host build and tests → QA → host build and tests → Reviewer → integration**.
+
+After integration, the host verifies the entire project. The Code Quality Engine combines Roslyn, recorded test results, and applicable Snyk scans. The Deployer prepares scripts and instructions. The host tests the scripts and service plan before review and again after integration. The supervisor then starts the services, checks HTTP readiness, and reports addresses and log locations. LogAnalyst can flag potential defects.
+
+### Goals and older projects
+
+Both `start` and `plan` reread `factory/projects/<project>/goal.md`. A blank file or unchanged template stops execution before any model call. Synchronization updates `docs/goal.md`. Older projects without a root goal file continue to use that copy. Missing BA and deployment fields in older state files default to `pending`.
+
+Changing the goal before the first implementation attempt resets the plan and BA context on synchronization. After work begins, restore the original goal or create a new project. Use feedback for incremental changes.
+
+For a previously completed project, stop any manually launched frontend or backend to free the ports, then run `.\start my-project`. The BA fills in missing context. Accepted tasks and completed architecture remain intact. The Deployer prepares any missing scripts and the host launches the application.
+
+### MVP and correction sprints
+
+1. The BA and Architect prepare the initial context and ordered MVP backlog. Later sprints reuse that work. The Architect reviews the backlog, open bugs, and new feedback to select a coherent result, such as a catalog API, screen, and tests.
+2. The host checks dependencies and the task cap. New configurations default to six tasks per sprint. The checked-in configuration sets five. If the proposed scope omits every ready fix, the host selects one and records the adjustment. When only foundations fit, the report identifies the next demonstrable feature.
+3. QA or Reviewer rejection opens a bug with specific feedback. The Developer keeps the previous code and tests. The default limit is **three attempts per task per sprint**.
+4. Unresolved quality issues produce `NeedsRework`. The host starts a `Correction` sprint, prioritizes bugs, and keeps accepted work. A Developer response of `blocked` also uses the attempt budget. Persistent blockers or denied scope requests can stop the sprint as `Blocked`.
+5. After all tasks pass, the host runs final regression tests. A failure opens a bug and a scoped task such as `repair-0001`. The next sprint takes it through implementation, tests, QA, review, and integration.
+6. Rejected deployment scripts or failed script checks go back to the Deployer in a new sprint. When all checks pass, the CLI starts Stage and Dev.
+
+By default, the next sprint starts automatically. With `maxSprints: null`, corrections can continue consuming tokens until completion, manual intervention, or a safety stop. Limit a single run to 1–20 sprints with `--max-sprints N`.
 
 ```powershell
-.\start demo-zadania
+.\start web-shop1
+.\factory sprints web-shop1
+.\factory sprints web-shop1 --id sprint-0002
+.\factory bugs web-shop1
+
+# Override the task limit for one run.
+.\start web-shop1 --tasks-per-sprint 6
 ```
 
-BA uzupełni kontekst, istniejące zaakceptowane zadania nie będą implementowane ponownie, a Wdrożeniowiec przygotuje skrypty i host uruchomi aplikację. Stara, ukończona architektura nie jest automatycznie przepisywana po dodaniu BA. **Najpierw zatrzymaj ręcznie uruchomiony backend/frontend**, aby nie zajmował portów.
+### Requests for additional files
 
-Jeżeli zmienisz cel przed pierwszą próbą implementacji, plan i kontekst BA zostaną zresetowane przy synchronizacji. Zmiana celu po rozpoczęciu wykonania jest blokowana — przywróć cel lub utwórz nowy projekt. Nie podmieniamy bez ostrzeżenia celu pod istniejącą implementacją.
+If a fix requires access beyond `ownedPaths`, the Developer, QA, or Reviewer can submit a justified `scopeRequest`. The Architect assesses it in a read-only consultation. The host can grant up to three specific files from the accepted snapshot under `src/`, `tests/`, or `docs/`, including an existing Playwright configuration or test entry point.
 
-## Historia, wznawianie i komendy zaawansowane
+Directories, hidden paths, factory metadata, and files outside the project are excluded. Prior ownership and an open bug are optional. Any supplied `bugId` must identify an open bug for that task. Existing test coverage must be preserved.
 
-```powershell
-.\factory status moj-projekt
-.\factory history moj-projekt --tail 20
-.\factory history moj-projekt --agent ba --tail 10
-.\factory history moj-projekt --agent deployer --tail 10
-.\factory history moj-projekt --messages --tail 20
-.\factory history moj-projekt --tokens --agent developer --tail 20
+If another owner has yet to start and is outside the current parallel group, the host can make that task wait for the fix. Started tasks and checkpoints retain their dependencies. Grants appear in history and take effect on the next attempt, or in the next correction sprint if the last attempt was used. All verification steps still apply. After a persistent block, `--retry-failed` checks the blocker before scheduling parallel work.
 
-# Po analizie błędu i poprawieniu środowiska:
-.\start moj-projekt --retry-failed
+### Submit feedback
 
-# Automatyzacja bez interaktywnego pytania — jawna zgoda:
-.\start moj-projekt --allow-exec --parallel 5
+Append requests to the project’s **`docs/feedback.md`** below the last `____` marker.
+
+```markdown
+- Let me filter catalog items by category.
+- Update the cart total immediately when I change a quantity.
 ```
 
-Normalny ponowny `start` nie powtarza ukończonego researchu, zaakceptowanej implementacji ani poprawnych skryptów. Powtarza końcową weryfikację i uruchamia nową sesję aplikacji. Znane odrzucenia jakościowe przechodzą do automatycznych sprintów, także ze starego zapisu projektu. Błędy BA, nieznane awarie i przerwane `running` wymagają `--retry-failed`. Własna awaria uruchomienia, np. zajęty port, nie powoduje ponownego generowania kodu; po usunięciu przyczyny wystarczy `start`.
+Before each sprint, the Architect receives the unread portion together with the code and backlog. Each line becomes a new task, a link to existing work, an explanation of why the request is already covered or obsolete, or a request for a missing decision. Script issues become bugs on the virtual `deployment` task.
 
-Komendy bez launcherów:
+The host validates tasks, dependencies, acceptance criteria, verification commands, and ownership. It protects accepted tasks and final checks. After saving the plan and analysis, it adds a marker with an ID and a link such as `docs/feedback/feedback-0001.md`. **A marker confirms analysis only.** Accepted feedback travels with the task to the Developer, QA, and Reviewer.
 
-```powershell
-$cli = "factory/orchestrator/SoftwareFactory.Cli"
-dotnet run --project $cli -- create moj-projekt
-dotnet run --project $cli -- start moj-projekt
-```
+You can append requests while agents work. During analysis, the marker goes before any new unread text. Feedback detected before the run ends can trigger another sprint within the remaining budget. Later additions wait for the next `start`.
 
-Dla kompatybilności pozostają:
+- Append corrections below the marker. Editing text under analysis prevents plan acceptance. LF and CRLF conversions are tolerated.
+- A saved receipt lets the host restore a missing acknowledgment after a crash without duplicating tasks. Backups live in `.factory/feedback/`. Invalid Architect responses leave the feedback unread.
+- Each analysis accepts up to 32,000 characters and 100 nonblank lines. The file limit is 512 KB. Sprints with tasks or new feedback incur an additional Architect call.
+- Keep secrets out of feedback. The model and public project history receive the text and analysis.
 
-```sh
-# Cel od razu zamiast edycji pliku:
-dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- create --project proj1 --goal "Mój cel"
-# albo --goal-file ./cel.md
+### Bug tickets
 
-# Zaawansowane etapy starego przepływu:
-dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- plan proj1
-dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- run proj1 --allow-exec
-```
-
-**`plan` uruchamia tylko Architecta, a `run` tylko pojedynczy przebieg implementacji bez automatycznych sprintów. Pełny proces BA + sprinty + wdrożenie + aplikacja to `start`.** Ręczny import przejrzanego planu: `plan proj1 --file docs/examples/todo-plan.json`. Przykład jest specyfikacją, nie gotową aplikacją. Import można zmienić tylko przed pierwszą próbą zadania.
-
-Wszystkie komendy obsługują `--root <factory>`. Można podawać nazwę projektu pozycyjnie lub przez `--project`. Nieinteraktywny `start` wymaga zgody przez `--allow-exec` albo przez `allowUnattendedStart: true` w zaufanym `factory.json`.
-
-## Tickety bug po odrzuceniu przez QA / Reviewera
-
-Odrzucenie `approved=false` tworzy trwały ticket **type=bug**, powiązany z zadaniem. Zawiera pełny opis QA (pliki, defekty i brakujące dowody testowe), autora, numer próby i daty. Reviewer także tworzy bug, w tym przy odrzuceniu skryptów. Host zgłasza własne bugi po niezerowym wyniku komendy weryfikacyjnej — nie przypisuje fikcyjnego raportu QA. Tickety mają powiązania ze sprintami. Identyczny niezamknięty raport nie tworzy duplikatów.
+An `approved=false` decision creates a persistent `type=bug` ticket linked to the task and sprint. It records the report, files, missing test evidence, author, attempt, and dates. This includes Reviewer rejections of scripts. The host files its own tickets for failed verification commands and deduplicates identical open reports.
 
 ```powershell
 .\factory bugs web-shop1
 .\factory bugs web-shop1 --id bug-0001
-# Import wcześniejszego odrzucenia QA/Reviewera — bez modelu:
+# Import earlier QA and Reviewer rejections without a model call.
 .\factory bugs web-shop1 --sync
-# Po przejrzeniu ticketów — znane odrzucenie QA nie wymaga flagi retry:
+# Resume after reviewing the tickets.
 .\start web-shop1
 ```
 
-Tickety zapisują się w `.factory/state.json` oraz `docs/tasks/bugs/bug-0001.md` i `.json`. Cykl: **Open → InProgress → Resolved**. Developer otrzymuje wszystkie otwarte tickety tego zadania. Błąd jest rozwiązywany dopiero po ponownych testach, akceptacji QA i Reviewera oraz udanej integracji. Nieudana próba przywraca ticket do Open; wyczerpanie limitu nie zamyka błędów ani nie odblokowuje zależnych zadań.
+Tickets live in `.factory/state.json` and `docs/tasks/bugs/bug-0001.md` with a corresponding JSON file. The lifecycle is **Open → InProgress → Resolved**. The Developer receives every open ticket for the task. Resolution requires fresh tests, QA and Reviewer approval, and successful integration. A failed attempt reopens the ticket. Exhausting the attempt budget leaves dependent work blocked.
 
-Tickety zadania są backlogiem poprawek oryginalnego zadania, a nie nowymi funkcjami. Limit `maxAttempts` obowiązuje osobno w każdym sprincie; liczbę sprintów można opcjonalnie ograniczyć przez `maxSprints`. Wyjątkiem wymagającym nowego zadania jest regresja końcowa po zaakceptowaniu wszystkich zadań — host dopisuje dedykowane `repair-*` z pełną weryfikacją. Wznowienie jakościowego odrzucenia zachowuje poprzedni kod, testy i uwagi, także dla starszego zapisu z jednoznacznym workspace’em danej próby. Konflikt plików lub niedozwolona zmiana blokuje odtworzenie zamiast nadpisywać zaakceptowany projekt. Nie przywracamy zewnętrznych efektów komend, baz danych ani node_modules.
+Fixes normally stay with the original task. A final regression after all tasks pass gets its own `repair-*` task. On a quality retry, the host restores the previous code, tests, and comments in a fresh workspace after ownership and conflict checks. This also works for older records with an identifiable attempt workspace. Conflicts or unauthorized changes stop restoration. Databases, `node_modules`, and external command effects are outside recovery.
 
-## Pliki i mechanika wykonania
+## Reports
+
+### Sprint summaries and application versions
+
+Each sprint writes state to `.factory/state.json` and reports to `docs/sprints/sprint-0001.md` and `.json`. Start with **`docs/summary-sprint1.md`**, then `summary-sprint2.md`, and so on. History records include `sprintId`. The `status` command shows the latest sprint and version.
+
+Even failed or interrupted sprints receive a Markdown summary. It includes the goal, demo steps, scope, feedback, bugs, task results, Developer report, QA and Reviewer comments, changed files, commands and exit codes, blockers, remaining work, and instructions for seeing the result. Rejected work stays out of the delivered feature list.
+
+Versions such as `0.1.1` identify accepted sources by a SHA-256 fingerprint of `src/`, `tests/`, and `scripts/`, excluding build and runtime artifacts. Only source changes advance the version. The host stores it in `docs/application-version.json` and leaves project and package versions alone. This identifier provides neither a binary archive nor deployment rollback.
+
+Reports distinguish configured addresses, HTTP-confirmed URLs, failed launches, and stopped applications. The CLI records the version, URL, and observation time after launch and `Stopped` after Ctrl+C. Reports flag URLs from previous versions and sprints without deployment. A demo plan describes what to try. Browser test results provide separate evidence.
+
+To regenerate old reports from recorded data without a model call, run the following command while the project lock is free.
+
+```powershell
+.\factory sprints web-shop1 --sync
+```
+
+Missing historical test results, versions, and URLs stay unknown.
+
+### Final report
+
+After all tasks and deployment checks pass, `start` writes **`factory/projects/<project>/docs/raport-koncowy.html`**. Open it locally for task, sprint, and bug counts, verification history, commands, script paths, and local addresses. Test counts come from recognized VSTest, Vitest, and Playwright summaries. Repeated executions count separately. Host commands have their own count. Missing or unsupported results stay unknown.
+
+Refresh a completed project’s report with `.\factory.cmd report my-project` or `./factory.sh report my-project`. This runs without agents or application startup.
+
+### Application test report
+
+Expand the application test report in project details. It opens the latest complete final verification with test results, even if some failed. Run history includes task checks, QA sessions, and interrupted verifications. The panel retains up to 30 entries in the view, including the latest complete run and the latest available E2E results.
+
+- **Pass rate** divides passed tests by executed tests. Skipped tests are excluded. A test that passes on retry counts once. Expand a scenario for failed attempt dates and retry history.
+- **Traceability.** QA writes Playwright scenarios in `tests/browser` for browser-verifiable criteria. The `requirement` annotation combines the task ID and one-based criterion number, such as `task-101#2`. The `description` annotation describes the action and expected result in Polish. See the [QA instructions](factory/agents/qa.md). Other criteria use unit or integration tests.
+- **Evidence.** When recording is enabled, the host checks new `*.spec.*` and `*.test.*` files in `tests/browser`. A missing passing result, description, or valid link gives QA one additional attempt on the same copy. An executed failing test counts toward E2E coverage and still shows a failure.
+- **Sources.** The panel uses Playwright Test runs by QA or the host and supported tool summaries. An operator’s `PW_TEST_REPORTER` takes precedence. Custom reporters and older projects may lack scenario details. Totals alone cannot recover names or descriptions.
+
+See `.factory/history/test-runs.jsonl` and `.factory/history/last-full-test-run.json`. Keep the file, Playwright project, and test title stable so the history can match scenarios across changes.
+
+## Code Quality Engine
+
+With `codeQuality.enabled=true`, the host analyzes integrated code after each accepted sprint. Final verification adds Snyk scans before the Deployer runs. If final tests fail, the report keeps available test and Roslyn results and skips Snyk and deployment preparation. The optional CodeQuality agent (`agentEnabled`) recommends improvements based on measurements. It cannot run commands, edit files, or decide whether deployment proceeds.
+
+| Check | What the report measures |
+|---|---|
+| Roslyn and MSBuild | Compiler diagnostics, project references, and semantic dependencies between analyzed classes in `.csproj` projects at the root and under `src/` and `tests/`. Analysis uses the project default configuration, usually Debug. Restore packages during normal verification. An incomplete load yields `partial`. |
+| Complexity and size | Complexity starts at one and increases with branches, loops, switch cases, catches, and logical or null-coalescing operators. Lines with tokens count, including braces. Blank lines and comment-only lines are excluded. Nesting tracks control structures. Parameter counts come from declarations. |
+| Tests | Recorded host exit codes and recognized .NET/VSTest, Vitest, or Playwright counts. Check the recorded timestamp. Missing summaries cannot establish a pass. |
+| Snyk | Dependency scans and, for imported projects or C# sources under `src/`, source analysis. The report lists each result separately. |
+
+Metrics cover methods, constructors, operators, and local functions with bodies, plus each class declaration, including separate partial declarations. Generated files are excluded. Default advisory thresholds are complexity 10, 60 lines per method, 400 lines per class, five parameters, and four nesting levels.
+
+`failOnCompilerErrors: true` blocks deployment on compiler errors in a complete C# analysis. `requireCompleteRoslyn: true` also blocks partial results. Host verification, QA, and review remain mandatory.
+
+### Snyk setup
+
+Install the [Snyk CLI](https://github.com/snyk/cli) as a standalone executable or with `npm install -g snyk`. Use **Settings → Snyk** in the operator panel to store a factory-wide token. The process environment variable `SNYK_TOKEN` takes priority, followed by the factory token and then an available `snyk auth` session. Keep tokens out of `factory.json`.
+
+The host runs `snyk test --all-projects` and, where applicable, `snyk code test`. These can send dependency information and source code to Snyk. Set `snykMode` to `"disabled"` to skip both. The `"report"` mode records results or missing scans without blocking. The `"required"` mode requires a clean dependency result. Review source findings separately.
+
+### Refresh the report
+
+Project reports are in `docs/quality/code-quality.md` and `docs/quality/code-quality.json`. Accepted task cards link to `docs/tasks/<id>.quality.md` for findings in the task’s current files. The panel shows metrics, test results, Snyk status, and the latest agent summary.
+
+When the project lock is free, refresh quality analysis in operator mode or use the command below. It reuses recorded tests and leaves the application stopped.
+
+```powershell
+.\factory.cmd quality web-shop1 --allow-exec
+```
+
+## Deployment verification
+
+The Deployer writes a time-limited test harness in `scripts/verify-launch.mjs` and returns `status=needsVerification`, `messages=[]`, and a `deployment.launchVerification` command of `node scripts/verify-launch.mjs`. The host runs the harness **before review**, records the results, and passes them to the Reviewer with open bugs. Each harness command has a maximum of 900 seconds. Missing tests, missing evidence, or a nonzero result prevent acceptance.
+
+The host independently tests the exact `services` declarations used by the supervisor, including the executable, arguments, working directory, and `healthUrl`. After readiness it observes process IDs, liveness, and HTTP 2xx responses for 90 seconds. It also records stderr, stop requests, and observed process exits. Both the script tests and direct service checks run again after integration.
+
+For a frontend that proxies API requests, keep `healthUrl` pointed at the UI and add a same-origin `proxyHealthUrl` such as `http://127.0.0.1:5173/api/health`. Command arguments resolve relative to `command.workingDirectory`. For Vite, use `workingDirectory: "src/frontend"` with `node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort`. Starting a nested Vite script from the project root can produce a ready message while serving 404s or missing the proxy configuration.
+
+### Startup script tests
+
+Test the actual wrappers from an unrelated working directory containing spaces. Cover UI, API, proxy, and loopback access, Ctrl+C during startup and operation, individual service failures, process and port cleanup, an occupied port whose owner must survive, and immediate failure after a forced native command error.
+
+The harness enforces deadlines and cleans up in `finally`. Windows Job Objects or Linux `setsid` process groups provide additional cleanup. Leftover supervised processes cause exit code 125 in launch tests. A forced host cleanup cannot demonstrate graceful Ctrl+C handling. The scripts still run as trusted code.
+
+The harness may write one `LAUNCH_RESULT` line to stdout with a JSON object, up to 16 Ki characters including the prefix. The Reviewer receives it separately from the truncated log and still makes the approval decision.
+
+### Failed launch checks
+
+A later `start` checks any previously accepted service plan. Failures create a Deployer bug and correction sprint while completed source tasks stay accepted. A `Deployer blocked` response prevents launch. Diagnose infrastructure issues or ambiguous evidence before using `start --retry-failed`. The host keeps valid script checkpoints and checks ownership and SHA conflicts on resume.
+
+If the Deployer reproduces a Playwright regression in an existing `tests/` file named in an open host ticket, it can return `blocked` with `sourceRegression:{bugId,testPath}`. The host compares the result with saved wrapper evidence and the accepted plan. A match creates a source repair task, including for unambiguous older records on a normal `start`.
+
+The Deployer preserves the application and test. The original ticket and script checkpoint remain until the fix passes QA, review, and all deployment checks. Keep tests intact and avoid increasing timeouts to hide regressions.
+
+## Running the application
+
+After successful preparation, the Deployer provides these files for the generated application.
+
+| File | Purpose |
+|---|---|
+| `scripts/start.ps1` and `scripts/start.sh` | Standalone local startup in PowerShell or Bash |
+| `scripts/test.ps1` and `scripts/test.sh` | Build and test the application |
+| `scripts/verify-launch.mjs` | Time-limited tests of the actual wrappers on the current OS |
+| `docs/run.md` | Requirements, addresses, commands, and limitations |
+
+The host runs the declared service commands directly, validates loopback addresses, rejects occupied ports, and saves process IDs and logs. By default, the supervisor runs in its own console on Windows or a separate `setsid` session with file logging on Linux.
+
+**Detached `start` and `launch` return success only after every service reports HTTP readiness.** The initial `starting` handshake is insufficient. The CLI waits within each declared startup limit. Failure returns a nonzero code and the path to `console.log`. HTTP 2xx confirms endpoint readiness at that moment. Later failures appear in status and logs.
+
+Stop services with Ctrl+C in the application console or `factory stop <project>`. Use `start --foreground` to keep the current terminal occupied until Ctrl+C. The supervisor provides local monitoring only. It does not install a system service or restart after reboot. Stop legacy sessions in their original terminal before switching to the new supervisor.
+
+```powershell
+# Relaunch an accepted application without planning or generating code.
+.\factory launch web-shop1
+# Alternatively, launch without paid log analysis.
+.\factory launch web-shop1 --no-log-agent
+
+# Inspect the running application from the factory terminal.
+.\factory status web-shop1
+.\factory logs web-shop1 --tail 50
+.\factory bugs web-shop1
+.\factory history web-shop1 --agent loganalyst --tail 10
+
+# Stop the application before changing the project.
+.\factory stop web-shop1
+# Optional paid analysis of saved logs.
+.\factory analyze-logs web-shop1 --allow-exec
+# Start a correction sprint after analysis finishes.
+.\start web-shop1
+```
+
+The supervisor holds the project lock. You can read status, logs, bugs, and history or append feedback while it runs. Stop it before running another sprint or analyzing saved logs. A stop request targets the specific session after the host verifies the supervisor PID and creation time. If the supervisor died abruptly, `alive=False` may reflect historical state. Check logs and ports for leftover services. Never rely on a stale PID alone.
+
+### Persistent data and isolated tests
+
+For ASP.NET Core with PostgreSQL, the Deployer can declare `deployment.postgres` with `connectionStringEnv` (`ConnectionStrings__…`) and `majorVersion` (15–18). Docker must support Linux containers. The factory starts a container on an available `127.0.0.1` port and supplies the connection string dynamically. The plan needs no fixed port or password.
+
+- **Supervised applications** use a named Docker volume per project. `factory stop` removes the container and preserves the volume for the next launch. The `app.postgres.ready` event records the volume name and container ID without the password. Keep both `sf-pg-data-*` volumes and `FACTORY_ROOT/.secrets/postgres/` metadata. Windows uses current-user DPAPI and Unix uses owner permissions. A missing existing volume or major version change blocks startup. Maintain independent backups.
+- **Direct service tests and startup diagnostics** use disposable databases. The host removes their containers and anonymous volumes. Wrapper tests must use their own isolated data.
+- **SQLite and file storage** can use `FACTORY_DATA_DIR`. Supervised runs receive `<project>/.factory/data` outside code snapshots. Direct checks get temporary directories. Apps that ignore the variable or use external databases keep their existing storage.
+
+> [!WARNING]
+> Older sessions may still use anonymous volumes with `--rm`. Stopping one can delete its data. Before stopping, identify the project container and database, pause writes, and export with `pg_dump` to a private directory outside the container. Check the backup with `pg_restore --list` for custom format and plan a restore into a separate empty database. Upgrading leaves old session data in place without migrating it.
+
+### Runtime log analysis
+
+LogAnalyst reads service stdout, stderr, and supervisor diagnostics. Browser DevTools and historical agent messages are outside automatic collection. The host selects new suspicious events such as failures, exceptions, HTTP 5xx responses, and warnings for triage. Normal informational, SQL, and HTTP 200 entries do not trigger analysis. A warning or stderr output alone cannot open a bug.
+
+The agent treats logs as untrusted data and has only `read`, `grep`, `find`, and `ls`. It receives up to 20 suspicious records and 30 context records, each limited to 1,200 characters. Keep secrets out of logs because excerpts go to the model and public history.
+
+The default is **three calls per session**, at least 30 seconds apart, with a 90-second deadline. Failed calls count. Model or protocol failure disables automatic analysis. Set `--log-reviews 0..20` or disable model calls with `--no-log-agent`. Launch consent covers these calls. The limit controls call count only. Log collection continues after the limit, but further analysis requires an explicit request or a new session.
+
+The host checks the response structure and cited record IDs. A ticket records a suspected defect for reproduction, including the session, version, excerpts, and correlation data. Matching signatures join an existing open bug. Known issues go to their source task. Unclear issues get a scoped `repair-*` task with full checks, or a blocking `runtime-triage` item if an operator must assign the work. Silence in later logs leaves the ticket open. Changes go through a correction sprint after shutdown.
+
+| Location | Contents |
+|---|---|
+| `.factory/runtime/<session>/logs.jsonl` | Recorded lines up to 16,000 characters each. The `logs` command reads up to the last 512 KB without a model call. |
+| `.factory/runtime/<session>/reviews/*.json` | Analysis results |
+| `.factory/history/loganalyst.jsonl` | Role history |
+
+### Automatic runtime repairs
+
+With the CLI configured and `FACTORY_AUTO_RUNTIME_REPAIR=1`, the panel can start **paid correction sprints across all projects**. A completed project needs a LogAnalyst bug backed by current Dev session evidence. Routine warnings are insufficient.
+
+The panel reserves the project operation, requests shutdown of that Dev session, and waits for the lock. The factory reopens the related task, sends evidence to the Developer, runs QA and review, and publishes the approved version. The previous Stage remains available until publication. Manually stopped Dev sessions and blocked sprints stay stopped.
+
+Project controls show the ticket and repair stage. Use the resume repair action to retry a failed attempt. See the [control panel documentation](control-panel/README.md) for safeguards against duplicate agent runs.
+
+- For projects configured in `.factory/public-vite-build.json`, QA preview restores missing Vite dependencies and builds the frontend with its Dev path in the task copy before the first HTTP check.
+- If browsers keep sending old CRM cookies with `Path=/`, set `FACTORY_ISOLATE_CRM_COOKIES=CRM-v3` on the public router service. Use a comma-separated list of project IDs. The router separates `crm_session` and `crm_csrf` names across Dev, QA, and Stage for those projects. Users must sign in again there. Production stays unchanged.
+
+## History and recovery
+
+```powershell
+.\factory status my-project
+.\factory history my-project --tail 20
+.\factory history my-project --agent ba --tail 10
+.\factory history my-project --agent deployer --tail 10
+.\factory history my-project --messages --tail 20
+.\factory history my-project --tokens --agent developer --tail 20
+
+# Diagnose the failure and fix the environment before retrying.
+.\start my-project --retry-failed
+
+# Explicit consent for an unattended run with five developer slots.
+.\start my-project --allow-exec --parallel 5
+```
+
+A normal `start` reuses completed research, accepted implementations, and valid scripts. It repeats final verification and starts a fresh application session. Known quality rejections enter automatic correction sprints, including those from older state files.
+
+**Investigate before using `--retry-failed`.** BA failures, unknown transport or model errors, timeouts, ownership violations, and interrupted `running` work require explicit recovery. For runtime problems such as an occupied port, fix the cause and run `start` again. The factory avoids regenerating code solely because a service failed to start.
+
+### QA environment failures
+
+A QA response of `blocked` without a scope request allows up to `maxQaRetries` additional QA attempts on the same workspace. The checked-in limit is three. This avoids calling the Developer or opening a new application bug for an environment failure. If evidence remains insufficient, repair the environment and use `start --retry-failed`. The host restores the candidate, reruns checks, and returns it to QA. Review and integration are still required.
+
+Read-only Docker or containerd metadata, such as a write failure on `meta.db`, stops automatic QA retries. If the QA workspace survives, a normal `start` checks that it can create, run, and remove a disposable container before creating a sprint or calling agents. This also handles older blocks. Success returns the candidate to QA without replanning or calling the Developer. The current Docker block appears in `status` and the earlier attempt remains in history.
+
+Run `factory doctor --docker` for the same check without a model. It uses a local `postgres:17-alpine` image without pulling, networking, or publishing ports. The check requires confirmed container removal because `docker info` alone cannot verify writes.
+
+On Windows, start Docker Desktop if `dockerDesktopLinuxEngine` is unavailable. For persistent `meta.db` errors, check disk space. Explicitly running `factory doctor --docker --repair` can restart local Docker Desktop (`desktop-linux`) once when no other containers are running, then repeat the write check. This leaves data and unrelated containers intact. The `start` command never restarts Docker automatically. Browser tests are still required.
+
+### Startup issues assigned to the wrong task
+
+Supervisor HTTP readiness failures go to the Deployer. Before selecting a sprint, `start` briefly probes the declared service commands and records HTTP results, working directories, and process outcomes.
+
+For older states, the host reassigns an open LogAnalyst ticket to `deployment` only with a matching host readiness failure from the same session. A purely diagnostic `repair-*` task created solely for that ticket leaves the active dependency graph as `Retired`. Its task, attempt, status, checkpoint, and evidence stay in `retiredTasks` and historical reports. The task page in `docs/tasks/<id>.md` records the redirect.
+
+Accepted tasks, tasks with dependents, and actual QA or Reviewer findings stay intact. The ticket stays open through deployment checks and approval. The same historical session cannot reopen the repaired deployment. For this legacy `Developer blocked` case, run `start <project>`. Preserve state and task statuses. Other infrastructure failures may still require an explicit retry.
+
+### Windows file locks
+
+**DLL build errors (`MSB3026`, `MSB3027`, `MSB3021`).** Windows locks libraries loaded by a running .NET process. The launcher hashes Core and CLI sources, role definitions, and project properties. Each version has independent intermediate files via `--artifacts-path`. Only successful builds are published. A failed build never silently falls back to an older version.
+
+Each supervisor gets private files under `.factory/runtime/<session>/host/`, including dependencies, runtime configuration, and roles. This keeps `bin/Debug`, `bin/Release`, and the shared CLI cache free. Building or reading status leaves services running and uses no model calls. Old copies consume disk space. Remove them only after their processes stop and preserve logs needed for diagnosis.
+
+For legacy sessions, press Ctrl+C in the old console, then use `factory launch <project>`. Avoid deleting active DLLs or killing all `dotnet` processes. Direct `dotnet run --project ...` bypasses the launcher cache.
+
+**Access denied after integration.** A panel read can briefly interfere with atomic state replacement. The host retries the write and reports the path if access remains denied. For an approved and integrated attempt, `--retry-failed` checks the exact files and reruns host tests. It can finish recording the task without another Developer call. History retains the original block and a separate `integration.commit-recovery.completed` event. Keep the saved attempt and metadata.
+
+### Advanced CLI commands
+
+You can run the CLI directly from the repository root.
+
+```powershell
+$cli = "factory/orchestrator/SoftwareFactory.Cli"
+dotnet run --project $cli -- create my-project
+dotnet run --project $cli -- start my-project
+```
+
+To supply a goal immediately or review the plan before execution, use the individual commands.
+
+```sh
+dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- create --project proj1 --goal "Build a task manager"
+# Alternatively, supply --goal-file ./goal.md
+
+dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- plan proj1
+dotnet run --project factory/orchestrator/SoftwareFactory.Cli -- run proj1 --allow-exec
+```
+
+The `plan` command runs the Architect only. The `run` command performs a single implementation pass. Use `start` for the complete BA, sprint, deployment, and launch workflow. Import a reviewed plan with `plan proj1 --file docs/examples/todo-plan.json`. The [example plan](docs/examples/todo-plan.json) is a specification. You can replace an imported plan only before the first task attempt.
+
+All commands support `--root <factory>`. Supply a project name positionally or with `--project`. Noninteractive `start` requires `--allow-exec` or `allowUnattendedStart: true` in a trusted configuration.
+
+## Project files and execution
 
 ```text
 factory/
 ├── factory.json
-├── agents/{ba,architect,developer,frontenddeveloper,qa,reviewer,deployer,loganalyst,codequality}.md
-├── projects/<projekt>/
+├── agents/
+├── projects/<project>/
 │   ├── goal.md
 │   ├── src/
 │   ├── tests/
-│   ├── scripts/{start,test}.{ps1,sh}       # po etapie Wdrożeniowca
+│   ├── scripts/{start,test}.{ps1,sh}
 │   ├── docs/business/{context.md,research.json}
 │   ├── docs/architecture.md
 │   ├── docs/tasks/
 │   ├── docs/sprints/{sprint-0001.md,sprint-0001.json}
 │   ├── docs/summary-sprint1.md
-│   ├── docs/feedback.md                    # Twoje uwagi, dopisuj na końcu
+│   ├── docs/feedback.md
 │   ├── docs/feedback/{feedback-0001.md,feedback-0001.json}
 │   ├── docs/application-version.json
 │   ├── docs/run.md
@@ -558,75 +576,94 @@ factory/
 │       ├── deployment.json
 │       ├── project.lock
 │       ├── runtime/<session>/{logs.jsonl,console.log,ack.json,stop.request}
-│       ├── runtime/<session>/host/          # prywatne pliki supervisora, bez blokowania build output
+│       ├── runtime/<session>/host/
 │       ├── runtime/<session>/reviews/<id>.json
-│       └── history/{events,ba,architect,developer,qa,reviewer,deployer,loganalyst}.jsonl
-├── workspaces/<projekt>/<zadanie-lub-etap>/attempt-<numer>-<id>/
+│       └── history/
+├── workspaces/<project>/<task-or-phase>/attempt-<number>-<id>/
 └── orchestrator/{SoftwareFactory.Core,SoftwareFactory.Cli,SoftwareFactory.Tests}/
 ```
 
-Źródłem prawdy jest `.factory/state.json`. Widoki Markdown/JSON są publikowane przez hosta. Zmiany kodu i metadanych starego `SoftwareFactory` nie są potrzebne.
+The host publishes Markdown and JSON views from the authoritative `.factory/state.json`. The previous Software Factory version needs no code or metadata changes.
 
-- Walidowany DAG: bez cykli, nieznanych zależności, duplikatów, pustych kryteriów i braku komend.
-- W jednym projekcie może pracować jednocześnie do **5 deweloperów**. `maxParallelDevelopers` określa wspólny limit dla ról Developer i Frontend Developer. Parametr `--parallel 1` przywraca pracę po kolei, a `--parallel 2` do `--parallel 5` ustala limit na jedno uruchomienie. Starsze ustawienia 6–16 w pliku konfiguracji są ograniczane do 5.
-- Host wybiera niezależne zadania z bieżącego sprintu. Czeka na przyjęcie wszystkich zależności oraz zwolnienie zadeklarowanych plików i katalogów. Gdy deweloper przekazuje pracę do testów, wolne miejsce może zająć kolejne zadanie. QA sprawdza jednego kandydata naraz, a inne zadania mogą być w implementacji lub recenzji. Przy limicie większym niż 1 host dopuszcza do dwóch dodatkowych zadań na etapach po implementacji.
-- Każda próba ma własną kopię źródeł. Scalanie z projektem odbywa się po kolei. Jeśli dwa zadania zmienią ten sam plik poza deklarowanym zakresem w trybie pełnego dostępu, host chroni już przyjętą wersję. W ramach `maxAttempts` wraca do dewelopera z jej aktualną treścią, odtwarza pozostałe bezkonfliktowe zmiany i powtarza weryfikację, QA i recenzję. Automatyczne ponowienie dotyczy tylko rozpoznanych zmian z tego samego przebiegu.
-- Każda próba ma świeży snapshot. Zadania implementacyjne zapisują tylko swoje `ownedPaths` w src/tests/docs; `docs/business`, `docs/sprints`, `docs/summary-sprint*`, `docs/feedback/` i `docs/application-version.json` są metadanymi hosta, a `docs/feedback.md` plikiem użytkownika. Nie są publikowane ze zmian Developera. Wdrożeniowiec zapisuje tylko scripts i docs/run.md.
-- SHA-256 wykrywa zmianę integrowanych plików od snapshotu. Undo cofa manifest przy nieudanej integracji i pozwala odzyskać go po awarii.
-- `bin`, `obj`, `node_modules`, `dist`, `build`, `.git`, `.factory`, `.pi`, `coverage`, `.next`, `App_Data`, `.artifacts`, `test-results`, `playwright-report`, `docs/tasks`, `docs/sprints` są pomijane w snapshotach. Nie umieszczaj tam trwałych źródeł.
-- Uwaga QA/review lub niezerowy exit code komendy zadania powoduje poprawki (`maxAttempts` na sprint). Nieznane błędy transportu/systemu/timeouty oraz błędy BA wymagają jawnego ponowienia.
-- Po odrzuceniu jakościowym powstaje nowy workspace: host przywraca poprzedni odrzucony kod i testy QA po kontroli własności i konfliktów z zaakceptowaną bazą. Developer dostaje skumulowane uwagi oraz otwarte tickety bug. Nie tracimy wcześniejszych testów przez odtwarzanie całego zadania od zera. Timeouty/nieznane efekty uboczne nie są automatycznie ponawiane.
+### Concurrency and file ownership
 
-Agent może konsultować się przez JSON `status=needsInput`, `messages:[{to,body}]`. Host wymaga angielskiego w komunikacji między agentami (odpowiedzi, konsultacje zakresu i przekazania techniczne); nie tłumaczy danych właściciela ani nie zmienia języka zamówionych treści. Host zapisuje sent/delivered, uruchamia konsultację tylko do odczytu i zwraca skorelowaną odpowiedź. To komunikacja między turami, nie bezpośredni czat. Limit: 8 wiadomości na turę i `maxConversationRounds` tur; konsultacje nie delegują dalej.
+- The host validates the task graph and rejects cycles, unknown dependencies, duplicates, empty criteria, and missing commands.
+- `maxParallelDevelopers` limits the shared pool to five. Use `--parallel 1` for sequential work or `--parallel 2` through `--parallel 5` for a single run. Legacy limits of 6–16 are capped at five.
+- Tasks wait for accepted dependencies and available files and directories. Implementation slots reopen at test handoff. QA checks one candidate at a time while other tasks can proceed through development or review. With parallelism above one, up to two extra tasks can be in post-implementation stages.
+- Each attempt starts from a fresh snapshot. Integration is sequential. In full-access mode, if two tasks change the same undeclared file, the host protects the accepted version. For recognized conflicts within the same run and attempt budget, it restores nonconflicting changes, supplies the current file to the Developer, and repeats tests, QA, and review.
+- Implementation tasks normally write only their `ownedPaths` under `src/`, `tests/`, and `docs/`. The host reserves `docs/business`, `docs/sprints`, `docs/summary-sprint*`, `docs/feedback/`, and `docs/application-version.json`. The user owns `docs/feedback.md`. The Deployer writes only `scripts/` and `docs/run.md`.
+- SHA-256 checks detect changes since the snapshot. The undo manifest supports recovery after a failed or interrupted integration.
 
-W `factory/projects/<projekt>/.factory/history/` obok historii ogólnej są dwa osobne pliki JSONL:
+Snapshots exclude `bin`, `obj`, `node_modules`, `dist`, `build`, `.git`, `.factory`, `.pi`, `coverage`, `.next`, `App_Data`, `.artifacts`, `test-results`, `playwright-report`, `docs/tasks`, and `docs/sprints`. Keep permanent sources elsewhere.
 
-- `agent-messages.jsonl` (`history --messages`): czas, sprint, zadanie, nadawca, odbiorca, treść, cel i `replyTo`; jeden rekord na wiadomość, również dla konsultacji zakresu i przekazań do QA/Reviewera. `--agent` filtruje oba kierunki.
-- `token-usage.jsonl` (`history --tokens`): czas, sprint, zadanie, agent, cel wywołania, model/provider (gdy dostępne), `invocationId`, liczniki wejścia/wyjścia/cache, `totalTokens`, a w nowych rekordach również `costUsd` i `costFromProvider` z Pi. Zapis obejmuje odpowiedzi modelu oraz dostępne dane o użyciu narzędzi, podsumowaniach kontekstu i podgrzewaniu cache, bez treści promptów. `reported: false` dotyczy braku liczników tokenów; `null` oznacza brak danej wartości, nie zero. `reasoningTokens` jest częścią `outputTokens`; nie sumuj jej drugi raz. Panel pokazuje koszt i tokeny per projekt i zadanie, korzystając także z kwot w starszych zdarzeniach Pi. Nie jest to faktura dostawcy, a odczyt historii nie wykonuje dodatkowych wywołań modelu.
+### Agent communication and usage history
 
-Osobne pliki powstają przy nowych zdarzeniach; dotychczasowa historia pozostaje bez zmian. Nie umieszczaj sekretów w wiadomościach.
+Agents request consultations through `status=needsInput` and `messages:[{to,body}]`. Agent replies, scope consultations, and technical handoffs use English. The host preserves user data and the requested language of deliverables. It records sent and delivered events, runs a read-only consultation, and returns the correlated reply between turns. Each turn allows eight messages, up to `maxConversationRounds` rounds. Consulted agents cannot delegate further.
 
-Historia JSONL zawiera id/runId/sprintId/time/taskId/role/kind/data, publiczne prompty i odpowiedzi, narzędzia, komendy i statusy. Prywatne bloki thinking/signatures są usuwane; Pi pracuje z `--no-session`. Przy działającej aplikacji dochodzą app.stdout/app.stderr, PID-y i wyniki health-checków. `status` pokazuje zapisany stan, nie jest niezależnym health-checkiem.
+Project history under `.factory/history/` includes the general event log, role logs, and two additional JSONL files created as new events arrive. Existing records remain unchanged.
 
-## Bezpieczeństwo i granice
-
-**To zaufany lokalny runner, nie sandbox OS.** Wymagane jest dedykowane konto/VM/kontener bez sekretów produkcyjnych i bez uprawnień administratora. Bash, MSBuild i skrypty npm mogą wykonywać dowolny kod i operacje sieciowe. Wyłączenie automatycznie odkrywanych rozszerzeń, zwykłych serwerów MCP i kontekstu Pi nie jest izolacją systemową.
-
-`start` jest świadomą zgodą na cały lokalny proces, w tym komendy wygenerowane później przez agentów. Jeżeli chcesz przejrzeć plan przed wykonaniem, użyj zaawansowanego `plan` i `run` zamiast automatycznego `start`. Żaden tryb sam nie realizuje push/PR/produkcji, ale nie mamy OS-owego mechanizmu uniemożliwiającego złośliwemu kodowi sieć.
-
-Historia może zawierać kod i dane wrażliwe z stdout/stderr/promptów; to nie uniwersalny filtr sekretów. Zabezpiecz katalogi i retencję. Source citations i exit code 0 nie gwarantują prawdziwości researchu ani kompletności testów.
-
-Host odrzuca symlinki/junctions i traversal w swoich operacjach. Nie edytuj projektu kanonicznego podczas run/start. Undo nie cofa instalacji, baz danych, zewnętrznych efektów poleceń ani dowolnych zapisów skryptów poza manifestem. Nie uruchamiaj kilku projektów na tych samych portach. Kontrolowane Ctrl+C czyści procesy; brutalne zabicie factory/systemu może zostawić usługi — nie zabijamy ich potem tylko na podstawie starego PID, aby nie uszkodzić obcych procesów.
-
-Kody wyjścia: 0 sukces, 1 błąd komendy/konfiguracji, 2 implementacja blocked lub oczekujący cleanup stop, 130 anulowanie/Ctrl+C. Po zwykłym zatrzymaniu aplikacji stan implementacji pozostaje completed, runtime przechodzi na stopped. Sukces oddzielnego launch/start wymaga potwierdzenia HTTP READY wszystkich usług przez supervisor, a nie tylko odbioru handshake `starting`. Awaria startu zwraca kod 1; późniejsze błędy już działającej aplikacji pozostają widoczne w status/logs.
-
-## Oceny agentów
-
-W panelu wybierz **Oceny agentów** (`#/evals`). Każde zalogowane konto ma dostęp do wyników wszystkich projektów. Widok odświeża się co 15 sekund. Wybierz rolę i okres 7, 30 lub 90 dni. Dla ocen online możesz wybrać projekt. W widokach **Online** i **Testy z modelem** możesz też wybrać model, żeby zobaczyć jego wyniki i trend. Na wykresie wskaż dzień lub użyj strzałek. Rozwiń wynik, żeby sprawdzić ocenione kryteria.
-
-| Widok | Skąd pochodzą wyniki |
+| File | How to read it |
 |---|---|
-| Online | Nowe wywołania w orkiestratorze i wyniki weryfikacji zmian. Tryb obserwacji nie wywołuje dodatkowego modelu i nie blokuje sprintu. |
-| Testy offline | Scenariusze regresji z przygotowanymi odpowiedziami. Sprawdzają współpracę koordynatora i mechanizmu oceniania bez zużywania tokenów. |
-| Testy z modelem | Te same zadania i kryteria dla prawdziwych modeli skonfigurowanych w Factory. Wymagają osobnego uruchomienia z jawną zgodą na koszt. |
+| `agent-messages.jsonl` | `history --messages` shows time, sprint, task, sender, recipient, body, purpose, and `replyTo`. Each message, including scope consultations and QA or review handoffs, has one record. The `--agent` filter matches both directions. |
+| `token-usage.jsonl` | `history --tokens` shows time, sprint, task, role, purpose, available model and provider, `invocationId`, input, output, cache, and `totalTokens`. Newer records include Pi’s `costUsd` and `costFromProvider`. |
 
-W katalogu `SoftwareFactory.v2` wykonaj `.\factory eval` (Linux `./factory.sh eval`). Pełne `dotnet test SoftwareFactory.v2.slnx` także zapisuje wyniki scenariuszy offline przy standardowej kompilacji w repozytorium. Do uruchomienia tylko tych scenariuszy w xUnit służy filtr `--filter FullyQualifiedName~ReplayUsesCoordinatorAndPublishesOnlySyntheticResults`.
+Usage records cover model responses and available tool, context summary, and cache warm-up data without prompt bodies. `reported: false` means token counters were unavailable. A `null` value means unknown. The `outputTokens` total already includes `reasoningTokens`. Panel estimates by project and task may also use older Pi event amounts. Check provider billing for actual charges. Reading history uses no model calls.
 
-Opcjonalne `.\factory eval --live --allow-exec` (Linux `./factory.sh eval --live --allow-exec`) zużywa tokeny Pi. Każdy z sześciu przypadków dostaje osobny katalog tymczasowy, syntetyczny kod, narzędzia odczytu i limit dwóch minut. Reviewer ocenia walidację ceny, QA ocenia wyniki testów rabatu, a Deployer planuje podgląd API. Dla każdej roli są dwa przypadki o przeciwnych oczekiwanych decyzjach. Kryteria pozostają poza katalogiem agenta. Ocena sprawdza m.in. decyzję i wskazanie dowodu w odpowiedzi. Wynik polecenia `eval` to 0 po zaliczeniu całego zestawu lub 2, jeśli któryś przypadek nie przeszedł albo wystąpił błąd wykonania scenariusza.
+Event records include `id`, `runId`, `sprintId`, `time`, `taskId`, `role`, `kind`, and `data`. They can contain public prompts and replies, tools, commands, statuses, service output, PIDs, and health check results. Private thinking blocks and signatures are removed. Pi runs with `--no-session`. The `status` command checks supervisor identity and displays recorded state without making an independent HTTP health request.
 
-**Jak czytać trend.** Jednostką jest ocena. Wynik to liczba zaliczonych ocen podzielona przez sumę zaliczonych i niezaliczonych. Błędy wykonania i przypadki bez oceny, np. zgłoszone blokady, mają osobne liczniki. Wykres dzienny używa UTC. Brak danych pozostawia przerwę. Okres podsumowuje wszystkie oceny, więc dni z większą liczbą ocen mają większy wpływ.
+## Safety and limitations
 
-Online sprawdzamy format i spójność odpowiedzi oraz wybrane wymagania roli, np. wskazanie rzeczywistych zdarzeń przez Log Analyst, plan podglądu QA i zgodność akceptacji QA z zaobserwowanymi wynikami Playwright. Poprawnie sformułowana odmowa może zaliczyć kontrolę odpowiedzi. Osobna ocena zmiany developera obejmuje zakres plików, kontrole hosta, QA i przegląd przed integracją. Jedno zadanie może więc wygenerować kilka ocen. Wysoki odsetek zaliczeń nie gwarantuje poprawności merytorycznej wszystkich decyzji. Model w szczegółach pochodzi z konfiguracji roli.
+**Run trusted code in a dedicated non-administrator account, VM, or container without production secrets.** The factory provides no OS sandbox. Bash, MSBuild, and npm scripts can execute arbitrary code and access the network. Disabling automatic extensions, standard MCP servers, and Pi context still leaves those capabilities available.
 
-Historia online trafia do `factory/projects/<projekt>/.factory/history/agent-evals.jsonl`, a wyniki zestawów testowych do `factory/evals/results/test.jsonl` i `live.jsonl` w katalogu fabryki odczytywanym przez panel. Pliki wynikowe są pomijane przez Git. Widok korzysta z ostatnich 4 MiB każdego pliku i pokazuje szczegóły 50 ostatnich wyników. Self Fix korzysta z historii monitora (do 60 wpisów). Panel sygnalizuje uciętą lub niekompletną historię. Uruchomienia na innych maszynach nie są automatycznie synchronizowane.
+- `start` authorizes the full local workflow, including commands generated later. Use `plan` and `run` separately to review scope first. The factory has no automatic push, pull request, or production deployment step. Untrusted scripts can still access external systems.
+- Protect project directories, logs, and retention settings. Prompts and process output can contain code or sensitive data. Citation checks and successful exit codes alone cannot establish research accuracy or test completeness.
+- The host rejects symbolic links, junctions, and path traversal in its own operations. Avoid editing canonical project files during execution except for the documented feedback workflow. Undo covers the integration manifest only. Installations, database changes, external effects, and unrelated script writes remain outside it.
+- Give concurrent projects separate ports. A controlled Ctrl+C cleans up processes. Abrupt termination of the factory or system can leave services behind. The host avoids terminating processes based solely on old PIDs.
 
-## Weryfikacja i rozwój
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. Detached startup requires HTTP readiness for every service. |
+| `1` | Command, configuration, or launch failure |
+| `2` | Implementation blocked or stop cleanup pending |
+| `130` | Cancellation or Ctrl+C |
+
+After a normal stop, implementation remains `completed` and runtime changes to `stopped`.
+
+## Agent evaluations
+
+Open **Agent evaluations** (`#/evals`) in the control panel. All signed-in users can see results across all projects. The view refreshes every 15 seconds. Select a role and a 7-, 30-, or 90-day period. Online results can be filtered by project. Both online and live model results can be filtered by model. Hover over a day or use the arrow keys to explore the chart. Expand a result to see the criteria checked.
+
+| View | What it measures |
+|---|---|
+| Online | New orchestrator calls and change verification results. Observation adds no model calls and never blocks a sprint. |
+| Offline tests | Regression scenarios with recorded responses that exercise the coordinator and evaluator without using tokens. |
+| Live model tests | The same tasks and criteria run against configured models. Each live run requires explicit approval for model costs. |
+
+### Run the evaluation suite
+
+From the repository root, run `.\factory eval` on Windows or `./factory.sh eval` on Linux. A standard in-repository run of `dotnet test SoftwareFactory.v2.slnx` also records offline results. To run just those xUnit scenarios, add `--filter FullyQualifiedName~ReplayUsesCoordinatorAndPublishesOnlySyntheticResults`.
+
+**Live evaluations consume Pi tokens.** Run `.\factory eval --live --allow-exec` on Windows or `./factory.sh eval --live --allow-exec` on Linux. Each of six cases gets a separate temporary directory, synthetic code, read-only tools, and a two-minute limit. The Reviewer checks price validation, QA assesses discount test results, and the Deployer plans an API preview. Each role gets two cases with opposite expected decisions.
+
+The scoring criteria stay outside the agent’s directory. Checks include the decision and the evidence cited in the response. The `eval` command returns `0` when the entire suite passes and `2` if any case fails or encounters an execution error.
+
+### Interpret the results
+
+The pass rate is **passed evaluations divided by all passed and failed evaluations**. Execution errors and unscored cases, such as reported blockers, have separate counters. The daily chart uses UTC and leaves gaps for missing data. The period total counts individual evaluations, so days with more evaluations carry more weight.
+
+Online checks cover response format, consistency, and selected role requirements. Examples include references to actual log events, the QA preview plan, and agreement between QA approval and observed Playwright results. A well-formed rejection can pass a response check. A separate evaluation of a developer change covers file scope, host checks, QA, and review before integration. One task can generate several evaluations. A high pass rate cannot guarantee every decision was correct. Result details show the model configured for the role.
+
+Online history lives in `factory/projects/<project>/.factory/history/agent-evals.jsonl`. Offline and live runs write to `factory/evals/results/test.jsonl` and `factory/evals/results/live.jsonl` under the factory installation read by the panel. Git ignores these results. The panel reads the last 4 MiB of each file, shows details for the latest 50 results, and flags incomplete or truncated history. Self Fix uses up to 60 monitor history entries. Runs on other machines require separate synchronization.
+
+## Build and test Software Factory
 
 ```sh
 dotnet build SoftwareFactory.v2.slnx --configuration Release
 dotnet test SoftwareFactory.v2.slnx --configuration Release
 ```
 
-Testy obejmują deterministycznych agentów, rzeczywiste procesy Node z atrapą Pi RPC, prawdziwe dotnet build/run i lokalny serwer HTTP do sprawdzenia gotowości, zajętego portu oraz sprzątania procesów. Nie używają płatnego modelu ani nie potwierdzają jakości researchu/generacji rzeczywistego AI. Pełny płatny przebieg nowych ról nie został uruchomiony w ramach implementacji.
+The tests use deterministic agents, real Node processes with a simulated Pi RPC endpoint, real .NET builds and runs, and a local HTTP server. They cover readiness, occupied ports, and process cleanup without a paid model. Evaluating real model research and generated code requires a separate live run.
 
-Dalszy backlog: [docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md). Najważniejsze kolejne kroki: sandbox runner, kontrolowany E2E z modelem i budżetem, scheduler bez barier partii, Git worktree i dashboard React. Produkt factory pozostaje programem konsolowym.
+See the [implementation plan](docs/IMPLEMENTATION-PLAN.md) for the development backlog.

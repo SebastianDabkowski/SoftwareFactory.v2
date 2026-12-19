@@ -13,9 +13,9 @@ internal static class ObserverChecks
         {
             var path = Path.Combine(dir.FullName, "events.jsonl");
             var at = DateTimeOffset.UtcNow.AddMinutes(-1);
-            string Row(string kind, int seconds, string invocationId, object data) => JsonSerializer.Serialize(new
+            string Row(string kind, int seconds, string invocationId, object data, string agent = "Qa") => JsonSerializer.Serialize(new
             {
-                at = at.AddSeconds(seconds), kind, agent = "Qa", invocationId, runId = "r1", sprintId = "sprint-0001", taskId = "t1", data
+                at = at.AddSeconds(seconds), kind, agent, invocationId, runId = "r1", sprintId = "sprint-0001", taskId = "t1", data
             });
             var first = Row("agent.prompt", 0, "a", new { purpose = "qa", prompt = "SENSITIVE" });
             var second = Row("agent.prompt", 1, "b", new { purpose = "qa" });
@@ -41,6 +41,13 @@ internal static class ObserverChecks
             var reset = new Batch();
             await reader.ReadAsync(path, reset, default);
             Check(reset.Steps.Single() is { Result: "error", DurationMs: null }, "rotation");
+            await File.AppendAllTextAsync(path, Row("agent.prompt", 8, "d", new { purpose = "design-system" }, "DesignSystem") + "\n" +
+                Row("agent.response", 10, "d", new { status = "complete" }, "DesignSystem") + "\n" +
+                Row("token.usage", 10, "d", new { accountingVersion = 1, totalTokens = 15 }, "DesignSystem") + "\n");
+            var design = new Batch();
+            await reader.ReadAsync(path, design, default);
+            Check(design.Steps.Single() is { Agent: "designsystem", DurationMs: 2000 }
+                && design.Usage.Single() is { Agent: "designsystem", Tokens: 15 }, "design system timeline and usage");
             var log = Path.Combine(dir.FullName, "edge.log");
             const string trace = "1234567890abcdef1234567890abcdef";
             string Http(string uri, int status, string id = trace) => JsonSerializer.Serialize(new

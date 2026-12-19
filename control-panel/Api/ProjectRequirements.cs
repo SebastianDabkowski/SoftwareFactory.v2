@@ -13,12 +13,15 @@ internal static class ProjectRequirements
     {
         var analysis = ReadSections(state.Business.Research?.Context, includeIntro: false);
         var goal = ReadSections(state.Goal, includeIntro: true);
-        return Keys.Select(key =>
+        var areas = Keys.Select(key =>
         {
             var paragraphs = analysis[key];
             var owner = goal[key].Except(paragraphs, StringComparer.OrdinalIgnoreCase);
             return new Area(key, Join(paragraphs), Join(owner));
-        }).ToArray();
+        }).ToList();
+        if (!string.IsNullOrWhiteSpace(state.Design.Description))
+            areas.Add(new Area("designSystem", state.Design.Description, null));
+        return [.. areas];
     }
 
     private static string? Join(IEnumerable<string> paragraphs) =>

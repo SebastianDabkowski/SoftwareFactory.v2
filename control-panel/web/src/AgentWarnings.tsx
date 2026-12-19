@@ -17,10 +17,12 @@ export type ProjectWarning = {
 
 const roles: Record<string, string> = {
   ba: 'Analityk biznesowy', architect: 'Architekt', frontenddeveloper: 'Frontend Developer',
+  designsystem: 'Design System',
   developer: 'Developer', qa: 'QA', reviewer: 'Reviewer', deployer: 'Deployer', codequality: 'Code Quality',
   loganalyst: 'Analityk logów', selffix: 'Self Fix',
 };
 const stages: Record<string, string> = {
+  'design-system': 'Projektowanie interfejsu',
   'sprint-planning': 'Planowanie sprintu', planning: 'Planowanie projektu', deployment: 'Wdrożenie',
 };
 const clock = new Intl.DateTimeFormat('pl-PL', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Europe/Warsaw' });

@@ -4,6 +4,7 @@ using SoftwareFactory.Core;
 internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<CommandQueue> log, string? selfFixDirectory = null,
     bool autoRuntimeRepair = false)
 {
+    public bool ControlsEnabled => cliDll is not null;
     public bool AutoRuntimeRepair => cliDll is not null && autoRuntimeRepair;
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Job> _jobs = [];
@@ -13,6 +14,20 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
     public IReadOnlyList<Job> Recent()
     {
         lock (_gate) return _jobs.Values.OrderByDescending(j => j.StartedAt).ToArray();
+    }
+
+    // Reserve the same name as Submit (including create/import and automatic repairs).
+    // Only the final checks and directory moves happen here. File cleanup can be slow.
+    public bool TryDetach(string project, Action detach)
+    {
+        lock (_gate)
+        {
+            var jobs = _jobs.Values.Where(job => job.Project.Equals(project, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (jobs.Any(job => job.Status == "running")) return false;
+            detach();
+            foreach (var job in jobs.Where(job => job.Project == project)) _jobs.Remove(job.Id);
+            return true;
+        }
     }
 
     public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null,
@@ -25,6 +40,8 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             if (running.Length >= MaxParallel || running.Any(j => string.Equals(j.Project, project, StringComparison.OrdinalIgnoreCase)))
                 return null;
             if (automaticRepair && (action != "runtime-repair" || !AutoRuntimeRepair)) return null;
+            // A request may have passed its initial validation just before a deletion.
+            if (action is not ("create" or "createAndStart") && !File.Exists(store.StatePath(project))) return null;
             var executable = ResolveCli(selfFixRevision);
             // Publish under the same reservation as ordinary create/start commands.
             // The CLI must never see a partially extracted tree or re-create the project.
@@ -35,6 +52,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
                 { ImportedFiles = import?.Summary.FileCount, SkippedFiles = import?.Summary.SkippedCount };
             if (import != null)
             {
+                using var guard = store.HoldProjectPath(project, exclusive: true);
                 var destination = FactoryStore.SafePath(store.Root, $"projects/{project}");
                 Directory.Move(import.ProjectPath, destination);
             }
@@ -100,8 +118,18 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         finally
         {
             repair?.Dispose();
+            var status = code == 0 ? "succeeded" : "failed";
+            if (code == 2 && job.Action is "start" or "retry" or "createAndStart")
+            {
+                try
+                {
+                    if (store.Load(job.Project).Design.WaitingForAnswer) status = "awaitingDesign";
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+                { log.LogWarning(e, "Could not read the design question after job {JobId}", job.Id); }
+            }
             lock (_gate)
-                _jobs[job.Id] = _jobs[job.Id] with { Status = code == 0 ? "succeeded" : "failed", ExitCode = code, FinishedAt = DateTimeOffset.UtcNow };
+                _jobs[job.Id] = _jobs[job.Id] with { Status = status, ExitCode = code, FinishedAt = DateTimeOffset.UtcNow };
         }
     }
 

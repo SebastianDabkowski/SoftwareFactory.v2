@@ -11,6 +11,7 @@ const outcomes = {
   pass: 'Zaliczono', fail: 'Nie zaliczono', error: 'Błąd wykonania', skip: 'Bez oceny',
 };
 const purposes: Record<string, string> = {
+  'design-system': 'Projektowanie interfejsu',
   'business-decision': 'Decyzja biznesowa', 'qa-preview-planning': 'Plan podglądu QA', 'import-analysis': 'Analiza importu',
   'import-requirements': 'Wymagania po imporcie', consultation: 'Konsultacja', 'scope-review': 'Ocena zakresu',
   'business-research': 'Analiza biznesowa', 'sprint-planning': 'Plan sprintu', 'architecture-planning': 'Projekt architektury',
@@ -21,6 +22,7 @@ const purposes: Record<string, string> = {
 };
 const roleNames: Record<string, string> = {
   Qa: 'QA', Ba: 'BA', FrontendDeveloper: 'Frontend Developer', LogAnalyst: 'Log Analyst', CodeQuality: 'Code Quality', SelfFix: 'Self Fix',
+  DesignSystem: 'Design System',
 };
 const roleName = (role: string) => roleNames[role] ?? role;
 type Mode = keyof typeof modes;

@@ -3,6 +3,7 @@ import { useId } from 'react';
 // Each role keeps its own silhouette and colour on the map and in the directory.
 const palettes: Record<string, [string, string, string]> = {
   ba: ['#ffecaf', '#ffbc4c', '#d86420'],
+  designsystem: ['#fde2ff', '#e898ff', '#8833c4'],
   architect: ['#dacfff', '#a88cff', '#6739e1'],
   developer: ['#b2e2ff', '#579fff', '#2051d9'],
   frontenddeveloper: ['#ffceeb', '#fa85bf', '#c43285'],
@@ -67,6 +68,9 @@ export function AgentAvatar({ role, working = false }: { role: string; working?:
         {role === 'reviewer' || role === 'ba' ? <path d="M20 38q0-7 10-7t10 7q0 11-10 11T20 38Zm20 0q0-7 10-7t10 7q0 11-10 11T40 38Z" stroke={main} strokeWidth="1.6" fill="none"/>
           : <path d="M37 48q3 3 6 0" stroke={light} strokeWidth="1.7" fill="none"/>}
         {role === 'selffix' && <path d="M40 17v7m-3.5-3.5h7" stroke="white" strokeWidth="3"/>}
+        {role === 'designsystem' && <g stroke={shade} strokeWidth=".8">
+          <circle cx="33" cy="21" r="3" fill="#ffb6a2"/><circle cx="40" cy="21" r="3" fill="#ffe395"/><circle cx="47" cy="21" r="3" fill="#74ffe4"/>
+        </g>}
         {role === 'loganalyst' && <path d="M67 42v6q0 9-14 9" stroke={light} strokeWidth="3" fill="none"/>}
       </g>
       {working && <g className="bot-laptop">

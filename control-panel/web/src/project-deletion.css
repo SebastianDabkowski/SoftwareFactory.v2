@@ -1,0 +1,14 @@
+.project-deletion {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 18px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line);
+}
+.project-deletion > p { font-size: 13px; }
+.project-deletion dialog { overflow-wrap: anywhere; }
+.project-deletion form > p { font-size: 14px; margin: 10px 0; }
+.project-deletion #delete-project-instruction { margin-top: 18px; }
+.project-deletion code {
+  display: block; width: fit-content; max-width: 100%; margin-top: 6px; padding: 3px 6px;
+  background: var(--surface-soft); border-radius: 4px; font-weight: 600; user-select: all;
+}
+.project-deletion input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.project-deletion footer { flex-wrap: wrap; }

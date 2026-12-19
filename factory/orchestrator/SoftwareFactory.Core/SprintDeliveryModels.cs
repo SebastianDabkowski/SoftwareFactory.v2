@@ -20,6 +20,8 @@ public sealed class DeploymentObservation
 public sealed record VerificationRecord(CommandSpec Command, int ExitCode, string Output, string Root, DateTimeOffset At)
 {
     public string? TestRunId { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? FitnessMarkers { get; init; }
     public bool? TestRunComplete { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public TestCaseCounts? Cases { get; init; }
@@ -37,6 +39,8 @@ public sealed class TaskExecution
     public string? QaSummary { get; set; }
     public string? ReviewerSummary { get; set; }
     public List<string> ChangedFiles { get; set; } = [];
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public TaskChurn? Churn { get; set; }
     public List<VerificationRecord> Checks { get; set; } = [];
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CodeQualityReference? CodeQuality { get; set; }

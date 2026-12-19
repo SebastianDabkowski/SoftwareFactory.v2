@@ -50,6 +50,7 @@ public static class RuntimeControl
 
     public static string RequestStop(FactoryStore store, string project)
     {
+        using var guard = store.HoldProjectPath(project);
         var runtime = store.Load(project).Runtime;
         if (runtime.SessionId is not { } session || runtime.Status is not (RuntimeStatus.Starting or RuntimeStatus.Running or RuntimeStatus.Failed))
             throw new InvalidOperationException("No running owned application session.");
@@ -62,6 +63,8 @@ public static class RuntimeControl
     public static async Task<RuntimeAcknowledgement> LaunchAsync(FactoryStore store, string project, string cliAssembly,
         bool monitorLogs, CancellationToken ct, int maxLogReviews = 3)
     {
+        // Keep the project in place during the handoff to the detached supervisor.
+        using var guard = store.HoldProjectPath(project);
         // Do not spawn another supervisor while agents or a runtime own the project.
         int startupSeconds;
         using (store.LockProject(project))

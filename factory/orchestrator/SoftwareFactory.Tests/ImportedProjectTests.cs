@@ -63,10 +63,12 @@ public sealed class ImportedProjectTests
         Assert.Equal("import-requirements", calls[1].Purpose);
         Assert.All(calls.Take(2), request => Assert.Contains("READ_ONLY_CONSULTATION", request.Instructions));
         Assert.Contains(Summary, calls[1].Prompt);
-        Assert.Equal("business-decision", calls[2].Purpose);
-        Assert.Equal(AgentRole.Architect, calls[3].Role);
-        Assert.Contains(Summary, calls[3].Prompt);
-        Assert.Contains(state.Business.Research!.Context, calls[3].Prompt);
+        Assert.Equal("design-system", calls[2].Purpose);
+        Assert.Contains(Summary, calls[2].Prompt);
+        Assert.Equal("business-decision", calls[3].Purpose);
+        Assert.Equal(AgentRole.Architect, calls[4].Role);
+        Assert.Contains(Summary, calls[4].Prompt);
+        Assert.Contains(state.Business.Research!.Context, calls[4].Prompt);
         var saved = Json.Parse<ImportAnalysis>(File.ReadAllText(Path.Combine(root, ".factory/import-analysis.json")));
         Assert.Equal(Summary, saved.Summary);
         Assert.Equal("web/cart.ts", Assert.Single(saved.Evidence));

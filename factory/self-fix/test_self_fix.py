@@ -137,6 +137,12 @@ class RepairTests(unittest.TestCase):
         self.decision = {}
         self.phases = []
 
+    def test_design_question_is_not_a_factory_incident(self):
+        state = json.loads(self.state.read_text())
+        state["design"] = {"requestId": "pending", "question": "Jakich kolorów użyć?"}
+        self.state.write_text(json.dumps(state))
+        self.assertEqual(list(worker["blocked_sprints"](self.root)), [])
+
     def test_usage_limit_skips_model_and_records_one_intervention(self):
         state = json.loads(self.state.read_text())
         state["plan"]["tasks"][0]["error"] = "Codex error: The usage limit has been reached"

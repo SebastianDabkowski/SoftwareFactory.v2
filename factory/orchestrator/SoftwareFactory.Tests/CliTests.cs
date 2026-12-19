@@ -7,6 +7,27 @@ namespace SoftwareFactory.Tests;
 public sealed class CliTests
 {
     [Fact]
+    public async Task DesignQuestionSurvivesUnattendedRestartAndCanBeAnsweredWithoutCallingModels()
+    {
+        using var f = new Fixture();
+        File.WriteAllText(Path.Combine(f.Store.Root, "factory.json"), Json.Serialize(new FactoryOptions
+        {
+            AllowUnattendedStart = true, PiExecutable = "no-paid-model"
+        }));
+        f.Agents.OnRun = r => Task.FromResult(r.Role == AgentRole.DesignSystem
+            ? new AgentResult { Summary = "Missing preferences", DesignSystem = new() }
+            : f.Agents.Default(r));
+        var state = await f.Orchestrator.StartAsync("proj1", true);
+        var waiting = await InvokeAsync(f.Store.Root, "start", "proj1", "--root", f.Store.Root);
+        Assert.Equal(2, waiting.ExitCode);
+        Assert.Contains("design-answer proj1 --request " + state.Design.RequestId, waiting.Output);
+        var saved = await InvokeAsync(f.Store.Root, "design-answer", "proj1", "--request", state.Design.RequestId!,
+            "--answer", "Minimalist, navy", "--root", f.Store.Root);
+        Assert.True(saved.ExitCode == 0, saved.Output);
+        Assert.Equal("Minimalist, navy", f.Store.Load("proj1").Design.Answer);
+    }
+
+    [Fact]
     public async Task EvaluationDefaultsToReplayAndUnattendedStartNeverGrantsLiveConsent()
     {
         using var f = new Fixture();

@@ -51,7 +51,9 @@ internal static class RoslynCodeQuality
         // Several target frameworks may yield several project nodes for the same .csproj.
         var projectReferences = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var byType = new Dictionary<(string Assembly, string Name), HashSet<string>>();
-        var analyzed = new List<(string Project, string File, TypeDeclarationSyntax Syntax, SemanticModel Model, string Name)>();
+        var localAssemblies = projects.Select(p => p.AssemblyName).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var analyzed = new List<(string Project, string File, SyntaxNode Syntax, SemanticModel Model, string Name, bool Class, bool Production)>();
+        var facts = report.ModuleFacts;
         foreach (var project in projects)
         {
             ct.ThrowIfCancellationRequested();
@@ -75,6 +77,8 @@ internal static class RoslynCodeQuality
                 report.Diagnostics.Add(new(projectPath, Relative(root, line.Path), line.IsValid ? line.StartLinePosition.Line + 1 : null,
                     diagnostic.Id, diagnostic.Severity == DiagnosticSeverity.Error ? "error" : "warning", Limit(diagnostic.GetMessage())));
             }
+            var testProject = ModuleAnalyzer.IsTest(projectPath);
+            var publicTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
             foreach (var document in project.Documents)
             {
                 ct.ThrowIfCancellationRequested();
@@ -84,15 +88,32 @@ internal static class RoslynCodeQuality
                 var model = await document.GetSemanticModelAsync(ct);
                 if (model is null) continue;
                 var nodes = syntax.DescendantNodes().ToList();
-                foreach (var type in nodes.OfType<TypeDeclarationSyntax>())
+                var production = !testProject && !ModuleAnalyzer.IsTest(relative);
+                foreach (var type in nodes.Where(n => n is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax))
                 {
-                    if (model.GetDeclaredSymbol(type, ct) is not INamedTypeSymbol { TypeKind: TypeKind.Class } symbol) continue;
+                    if (model.GetDeclaredSymbol(type, ct) is not INamedTypeSymbol symbol) continue;
+                    var isClass = symbol.TypeKind == TypeKind.Class;
+                    if (!isClass && !production) continue;
                     var name = Name(symbol);
                     var key = Key(symbol);
                     if (!byType.TryGetValue(key, out var owners)) byType[key] = owners = new(StringComparer.Ordinal);
                     owners.Add(projectPath);
-                    analyzed.Add((projectPath, relative, type, model, name));
-                    report.Classes.Add(new(projectPath, relative, Line(type), name, CodeLines(type)));
+                    analyzed.Add((projectPath, relative, type, model, name, isClass, production));
+                    if (isClass) report.Classes.Add(new(projectPath, relative, Line(type), name, CodeLines(type)));
+                    if (!production) continue;
+                    var visible = IsPublic(symbol);
+                    var abstraction = symbol.TypeKind == TypeKind.Interface || isClass && symbol.IsAbstract && !symbol.IsStatic;
+                    facts.Declare(new(projectPath, name), relative, abstraction, visible);
+                    if (visible && publicTypes.Add(symbol)) RecordPublicApi(facts, projectPath, symbol, ct);
+                }
+                // Include source-level composition roots, even when Program is implicit.
+                if (production && syntax is CompilationUnitSyntax unit && unit.Members.Any(m => m is GlobalStatementSyntax)
+                    && compilation.GetEntryPoint(ct)?.ContainingType is { } entry)
+                {
+                    var name = Name(entry);
+                    facts.Declare(new(projectPath, name), relative, false, false);
+                    foreach (var statement in unit.Members.OfType<GlobalStatementSyntax>())
+                        analyzed.Add((projectPath, relative, statement, model, name, false, true));
                 }
                 foreach (var node in nodes)
                 {
@@ -111,9 +132,10 @@ internal static class RoslynCodeQuality
             }
         }
         var edges = new HashSet<QualityDependency>();
-        foreach (var (project, file, syntax, model, from) in analyzed)
+        foreach (var (project, file, syntax, model, from, isClass, production) in analyzed)
         {
             ct.ThrowIfCancellationRequested();
+            var nested = syntax is TypeDeclarationSyntax type && type.Members.Any(m => m is EnumDeclarationSyntax or DelegateDeclarationSyntax);
             // A nested class gets its own edges; a parent must not inherit its dependencies.
             foreach (var candidate in syntax.DescendantNodes(n => n is not TypeDeclarationSyntax || n == syntax).OfType<SimpleNameSyntax>())
             {
@@ -125,10 +147,21 @@ internal static class RoslynCodeQuality
                     IFieldSymbol or IPropertySymbol or IEventSymbol => referenced?.ContainingType,
                     _ => null
                 };
-                if (target is null || target.TypeKind != TypeKind.Class || !byType.TryGetValue(Key(target), out var owners)) continue;
+                if (target is null || target.TypeKind == TypeKind.Error) continue;
+                if (production && target.ContainingAssembly is { } assembly && !localAssemblies.Contains(assembly.Name))
+                {
+                    if (target.ContainingNamespace is { IsGlobalNamespace: false } ns)
+                        facts.UseNamespace(file, ns.ToDisplayString(), Line(candidate));
+                    continue;
+                }
+                if (!byType.TryGetValue(Key(target), out var owners)) continue;
                 var to = Name(target);
                 var owner = owners.Contains(project) ? project : owners.Count == 1 ? owners.First() : null;
-                if (owner is not null && (owner != project || from != to)) edges.Add(new(project, from, file, owner, to));
+                if (owner is null || (owner == project && from == to)) continue;
+                if (isClass && target.TypeKind == TypeKind.Class) edges.Add(new(project, from, file, owner, to));
+                if (production && (!nested || !candidate.Ancestors().TakeWhile(n => n != syntax)
+                    .Any(n => n is EnumDeclarationSyntax or DelegateDeclarationSyntax)))
+                    facts.Reference(new(project, from), new(owner, to), file, Line(candidate));
             }
         }
         foreach (var (project, refs) in projectReferences)
@@ -145,6 +178,35 @@ internal static class RoslynCodeQuality
             report.Limitations.AddRange(workspaceWarnings.Distinct(StringComparer.Ordinal).Take(20));
             foreach (var absent in paths.Except(projectReferences.Keys, StringComparer.Ordinal))
                 report.Limitations.Add($"Nie załadowano {absent} do Roslyn.");
+        }
+    }
+
+    private static bool IsPublic(INamedTypeSymbol symbol)
+    {
+        for (var current = symbol; current is not null; current = current.ContainingType)
+            if (current.DeclaredAccessibility != Accessibility.Public) return false;
+        return true;
+    }
+
+    private static readonly SymbolDisplayFormat PublicSignature = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters | SymbolDisplayGenericsOptions.IncludeTypeConstraints,
+        memberOptions: SymbolDisplayMemberOptions.IncludeContainingType | SymbolDisplayMemberOptions.IncludeParameters
+            | SymbolDisplayMemberOptions.IncludeType | SymbolDisplayMemberOptions.IncludeModifiers | SymbolDisplayMemberOptions.IncludeRef,
+        parameterOptions: SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut,
+        propertyStyle: SymbolDisplayPropertyStyle.ShowReadWriteDescriptor);
+
+    private static void RecordPublicApi(ModuleFacts facts, string project, INamedTypeSymbol type, CancellationToken ct)
+    {
+        var prefix = project + "::";
+        facts.AddSymbol(prefix + Name(type));
+        foreach (var member in type.GetMembers())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (member.DeclaredAccessibility != Accessibility.Public || member.IsImplicitlyDeclared) continue;
+            if (member is IMethodSymbol { MethodKind: MethodKind.Ordinary or MethodKind.Constructor or MethodKind.Conversion or MethodKind.UserDefinedOperator }
+                or IPropertySymbol or IFieldSymbol or IEventSymbol)
+                facts.AddSymbol(prefix + member.ToDisplayString(PublicSignature));
         }
     }
 

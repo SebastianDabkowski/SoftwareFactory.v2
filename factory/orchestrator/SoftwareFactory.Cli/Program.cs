@@ -16,7 +16,7 @@ internal static class FactoryCli
             if (args.Length == 0 || args[0] is "help" or "--help" or "-h") { Help(); return 0; }
             var command = args[0];
             var hasProjectArgument = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal)
-                && command is "create" or "start" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
+                && command is "create" or "start" or "design-answer" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
             var flags = Parse(args.Skip(hasProjectArgument ? 2 : 1).ToArray());
             if (hasProjectArgument && !flags.TryAdd("project", args[1])) throw new ArgumentException("Project specified twice.");
             var allowed = command switch
@@ -25,6 +25,7 @@ internal static class FactoryCli
                 "eval" => ["root", "live", "allow-exec"],
                 "doctor" => ["root", "docker", "repair"],
                 "create" => ["root", "project", "goal", "goal-file"],
+                "design-answer" => ["root", "project", "request", "answer"],
                 "plan" => ["root", "project", "file"],
                 "run" => ["root", "project", "allow-exec", "retry-failed", "parallel"],
                 "start" => ["root", "project", "allow-exec", "retry-failed", "self-fix-deployment", "parallel", "max-sprints", "tasks-per-sprint", "foreground", "no-log-agent", "log-reviews"],
@@ -95,8 +96,14 @@ internal static class FactoryCli
                     Console.WriteLine($"Uzupelnij cel: {store.GoalPath(name)}");
                     Console.WriteLine($"Nastepnie: factory start {name}");
                     break;
+                case "design-answer":
+                    var designProject = Required(flags, "project");
+                    store.AnswerDesign(designProject, Required(flags, "request"), Required(flags, "answer"));
+                    Console.WriteLine($"Zapisano preferencje wyglądu. Wznów pracę: factory start {designProject}");
+                    break;
                 case "plan":
                     var project = Required(flags, "project");
+                    EnsureRoleFiles(store);
                     ProjectState planned;
                     if (flags.TryGetValue("file", out var planFile))
                     {
@@ -105,13 +112,19 @@ internal static class FactoryCli
                         if (planned.Plan?.Tasks.Any(t => t.Attempts > 0) == true)
                             throw new InvalidOperationException("Cannot replace a plan after execution has started.");
                         var importedGoal = store.ReadGoal(project);
-                        if (planned.Goal.Trim() != importedGoal) planned.Business = new();
+                        if (planned.Goal.Trim() != importedGoal)
+                        {
+                            planned.Business = new();
+                            store.ResetDesign(planned);
+                        }
+                        else if (planned.Design.WaitingForAnswer) { PrintStatus(planned); return 2; }
                         planned.Goal = importedGoal;
                         var plan = Json.Parse<FactoryPlan>(await File.ReadAllTextAsync(planFile!, ct));
                         PlanValidator.Validate(plan);
                         foreach (var task in plan.Tasks) { task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.ReworkWorkspace = null; task.RevisionFeedback = []; task.FailureKind = FailureKind.None; task.IsRepair = false; task.Execution = new(); task.FeedbackId = null; task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false; }
                         planned.Plan = plan;
                         planned.CodeQuality = null;
+                        planned.FitnessAt = null;
                         planned.Sprints = [];
                         planned.ActiveSprintId = null;
                         planned.Bugs = [];
@@ -122,6 +135,7 @@ internal static class FactoryCli
                         await journal.AppendAsync("plan.imported", "planning", "operator", new { file = Path.GetFullPath(planFile!), plan });
                     }
                     else planned = await CreateOrchestrator().PlanAsync(project, ct);
+                    if (planned.Design.WaitingForAnswer) { PrintStatus(planned); return 2; }
                     Console.WriteLine($"Planned {planned.Plan!.Tasks.Count} tasks. Inspect .factory/state.json and verification commands before run --allow-exec.");
                     break;
                 case "start":
@@ -149,7 +163,7 @@ internal static class FactoryCli
                         Console.WriteLine("Zgoda na tokeny, wykonywanie kodu i lokalny start: allowUnattendedStart w factory.json.");
                     if (!consent)
                     {
-                        Console.WriteLine("START uruchomi BA -> Architect -> Developer/QA/Reviewer -> Wdrozeniowiec -> lokalna aplikacja.");
+                        Console.WriteLine("START uruchomi BA -> Design System -> Architect -> Developer/QA/Reviewer -> Wdrozeniowiec -> lokalna aplikacja.");
                         Console.WriteLine("Zuzywa tokeny; agenci, research sieciowy i skrypty moga wykonywac dowolny kod. To nie jest sandbox. Bez wdrozen produkcyjnych.");
                         if (Console.IsInputRedirected) throw new InvalidOperationException("Non-interactive start requires --allow-exec.");
                         Console.Write("Zezwalasz na wykonanie i lokalny start? [tak/N]: ");
@@ -157,7 +171,7 @@ internal static class FactoryCli
                         consent = answer is "tak" or "t" or "yes" or "y";
                         if (!consent) throw new InvalidOperationException("Start cancelled: no execution consent.");
                     }
-                    var started = await CreateOrchestrator().StartAsync(startProject, consent, flags.ContainsKey("retry-failed"), ct, deploymentSelfFix);
+                    var started = await WithDesignQuestionsAsync(() => CreateOrchestrator().StartAsync(startProject, consent, flags.ContainsKey("retry-failed"), ct, deploymentSelfFix));
                     PrintStatus(started);
                     if (started.Status != ProjectStatus.Completed) return 2;
                     if (AutomaticLaunchGuard.BlockReason(store, startProject) is { } launchBlock)
@@ -336,7 +350,8 @@ internal static class FactoryCli
                     foreach (var error in qualityReport.GateErrors) Console.WriteLine(error);
                     return qualityReport.GateErrors.Count == 0 ? 0 : 2;
                 case "run":
-                    var result = await CreateOrchestrator().RunAsync(Required(flags, "project"), flags.ContainsKey("allow-exec"), flags.ContainsKey("retry-failed"), ct);
+                    EnsureRoleFiles(store);
+                    var result = await WithDesignQuestionsAsync(() => CreateOrchestrator().RunAsync(Required(flags, "project"), flags.ContainsKey("allow-exec"), flags.ContainsKey("retry-failed"), ct));
                     PrintStatus(result);
                     return result.Status == ProjectStatus.Completed ? 0 : 2;
                 case "status":
@@ -458,6 +473,21 @@ internal static class FactoryCli
             }
             return 0;
             FactoryOrchestrator CreateOrchestrator() => new(store, options, new PiAgentRunner(options, store), new ProcessCommandRunner(), Console.WriteLine);
+            async Task<ProjectState> WithDesignQuestionsAsync(Func<Task<ProjectState>> execute)
+            {
+                var state = await execute();
+                while (state.Design.WaitingForAnswer && !Console.IsInputRedirected && !Console.IsOutputRedirected)
+                {
+                    Console.WriteLine(state.Design.Question);
+                    Console.Write("Odpowiedź (Enter, aby wrócić później): ");
+                    var reply = await Console.In.ReadLineAsync(ct);
+                    if (string.IsNullOrWhiteSpace(reply)) break;
+                    store.AnswerDesign(state.Name, state.Design.RequestId!, reply);
+                    state = await execute();
+                }
+                return state;
+            }
+
             async Task LaunchApplicationAsync(string appProject)
             {
                 if (flags.ContainsKey("foreground"))
@@ -540,6 +570,9 @@ internal static class FactoryCli
     {
         Console.WriteLine($"{state.Name}: {state.Status} | {state.UpdatedAt:O}");
         Console.WriteLine($"  Application version: {state.ApplicationVersion.Version ?? "not recorded"} | feedback: docs/feedback.md");
+        if (state.Design.Description is not null) Console.WriteLine("  Design system: docs/business/design-system.md");
+        if (state.Design.WaitingForAnswer)
+            Console.WriteLine($"  factory design-answer {state.Name} --request {state.Design.RequestId} --answer \"...\"");
         if (state.Error is { } error)
         {
             // A saved failure from an older preflight may still recommend explicit replay.
@@ -605,13 +638,14 @@ internal static class FactoryCli
         SIMPLE WORKFLOW:
           create <project>               Create structure and an editable goal.md template
           (edit projects/<project>/goal.md)
-          start <project>                BA -> Architect -> Developer/QA/Reviewer -> Deployer -> run app
+          start <project>                BA -> Design System -> Architect -> Developer/QA/Reviewer -> Deployer -> run app
                                          Interactive consent; application supervisor in a separate console/process
 
         init [--root <factory>]          Initialize config and agent roles (no overwrite)
         eval                            Run simulated agent regression scenarios without model calls
         eval --live --allow-exec        Test actual agents with synthetic tasks (consumes tokens)
         create <project> [--goal "..."]  Optional initial goal, or --goal-file path
+        design-answer <project> --request <id> --answer "..."  Save visual preferences, then resume start or run
         start [project] [--allow-exec]   Full pipeline; prompts unless --allow-exec or allowUnattendedStart is set
               [--parallel 1..5] [--max-sprints 1..20] [--tasks-per-sprint 6]
               [--foreground] [--no-log-agent] [--log-reviews 3]
@@ -625,7 +659,7 @@ internal static class FactoryCli
         quality <project> --allow-exec  Refresh Code Quality reports; no deployment or test rerun
         status [project]                Saved stages/tasks/runtime (no model calls)
         report <project>                Export/refresh the completed project's HTML report (no model calls)
-        history <project> [--messages | --tokens] [--tail 30] [--agent ba|deployer|architect|developer|frontenddeveloper|qa|reviewer|loganalyst|codequality]
+        history <project> [--messages | --tokens] [--tail 30] [--agent ba|designsystem|deployer|architect|developer|frontenddeveloper|qa|reviewer|loganalyst|codequality]
         bugs <project> [--id bug-0001] [--sync]  QA/Reviewer/host bugs; sync imports old review failures
         sprints <project> [--id sprint-0001] [--sync]  Reports, versions and bugs; sync backfills old Markdown without models
         Feedback: projects/<project>/docs/feedback.md (append below last ____ marker)

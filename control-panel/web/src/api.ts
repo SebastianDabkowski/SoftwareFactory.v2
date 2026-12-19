@@ -4,7 +4,7 @@ export type Project = {
   name: string; displayName?: string; status: string; updatedAt: string; sprintCount: number; activeSprintId: string | null;
   latestSprint: SprintSummary | null; version: string | null; openBugs: number;
   taskCount: number; bugCount: number; usage: UsageTotals; usagePartial: boolean;
-  canLaunch: boolean; lock: 'free' | 'held' | 'unknown'; runtime: Runtime;
+  canLaunch: boolean; lock: 'free' | 'held' | 'unknown'; runtime: Runtime; awaitingDesign?: boolean;
 };
 export type FailedCheck = { at: string; command: string; exitCode: number; output: string | null };
 export type Blocker = { id: string; title: string; failureKind: string | null; attempts: number; error: string | null; bugIds: string[]; failedChecks: FailedCheck[]; grantedTestPaths: string[] };
@@ -46,6 +46,53 @@ export type TestRun = TestMeasurements & {
 };
 export type TestReport = TestRun & { runs: TestRun[]; requirements: TestRequirement[]; historyPartial: boolean };
 export type SnykSeverityCounts = { critical: number; high: number; medium: number; low: number; unspecified?: number };
+export type ArchitectureMetrics = {
+  nodes: number; edges: number; cyclicGroups: number; cyclicNodes: number; highFanOut: number; maxFanOut: number; maxFanIn: number;
+};
+export type ArchitectureLocation = { name: string; file: string; line: number; fanIn: number; fanOut: number };
+export type ArchitectureAnalysis = {
+  kind: 'csharp' | 'web'; status: 'complete' | 'partial' | 'notApplicable'; metrics: ArchitectureMetrics;
+  unresolved: number; limitations: string[]; cycles: { size: number; members: ArchitectureLocation[] }[];
+  outgoing: ArchitectureLocation[]; incoming: ArchitectureLocation[];
+};
+export type ArchitectureSnapshot = {
+  at: string; fanOutThreshold: number; analyses: ArchitectureAnalysis[]; historyPartial: boolean;
+  history: { at: string; kind: ArchitectureAnalysis['kind']; metrics: ArchitectureMetrics }[];
+};
+export type ModuleMetric = {
+  name: string; path: string; size: number; ca: number; ce: number; instability: number | null;
+  abstractness: number | null; distance: number | null; cohesion: number | null; publicApi: number | null;
+  internalEdges: number; externalEdges: number; cycle: number | null;
+};
+export type ModuleAnalysis = {
+  status: ArchitectureAnalysis['status']; modules: ModuleMetric[];
+  links: { from: string; to: string; count: number; stableViolation: boolean; file: string; line: number }[];
+  cyclicGroups: number; cyclicModules: number; stableViolations: number; density: number | null;
+  propagationCost: number | null; depth: number | null; limitations: string[];
+};
+export type EvolutionAnalysis = {
+  status: ArchitectureAnalysis['status']; tasks: number; churnTasks: number; added: number | null; deleted: number | null;
+  changeImpact: number | null; reworkRate: number | null; defectDensity: number | null;
+  files: { file: string; changes: number; complexity: number | null; hotspot: number | null }[];
+  temporalCoupling: { first: string; second: string; sharedTasks: number; coupling: number }[];
+  limitations: string[];
+};
+export type FitnessCheck = {
+  id: string; title: string; kind: string; severity: 'warning' | 'error'; status: 'PASS' | 'FAIL' | 'WARNING' | 'NOT MEASURED';
+  expectation: string; actual: string | null; evidence: string | null; advice: string | null;
+};
+export type FitnessPoint = {
+  at: string; sprintId: string | null; score: number | null; violations: number | null; newViolations: number | null;
+  passed: number; measured: number; total: number;
+  cyclicGroups?: number | null; stableViolations?: number | null; churn?: number | null; reworkRate?: number | null;
+  outcomes?: Record<string, FitnessCheck['status']> | null;
+};
+export type FitnessReport = {
+  at: string; sprintId: string | null; source: 'architect' | 'baseline'; score: number | null;
+  violations: number | null; newViolations: number | null; structure: ModuleAnalysis; evolution: EvolutionAnalysis;
+  checks: FitnessCheck[]; history: FitnessPoint[]; limitations: string[];
+  newDependencies?: number | null; removedDependencies?: number | null; driftExamples?: string[];
+};
 export type QualityOverview = {
   projects: number; classes: number; methods: number; classDependencies: number; projectReferences: number;
   compilerWarnings: number | null;
@@ -86,15 +133,19 @@ export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: Board
 export type Submission = { id: string; kind: FeedbackKind; title: string; description: string; createdAt: string; hasScreenshot: boolean;
   outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean; awaitingReply?: boolean };
 export type RequirementArea = { key: string; analysis: string | null; goal: string | null };
+export type DesignQuestion = { requestId: string; question: string };
 export type RuntimeRepair = { bugIds: string[]; phase: 'pending' | 'stopping' | 'starting' | 'failed' | 'manual'; canResume: boolean };
 export type DecisionRecord = {
   number: string; at: string; title: string; context: string | null; decision: string;
   pros: string[]; cons: string[]; consequences: string | null; taskIds: string[]; sprintId: string | null; archived: boolean;
 };
 export type ProjectDetail = { project: Project; goal: string; importAnalysis?: string | null; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
+  architecture?: ArchitectureSnapshot | null;
+  fitness?: FitnessReport | null;
   decisions?: DecisionRecord[];
   runtimeRepair?: RuntimeRepair | null;
   requirements?: RequirementArea[];
+  designQuestion?: DesignQuestion | null;
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
   publicAppOrigin?: string | null;
   stagePlanError?: string | null;
@@ -161,6 +212,10 @@ export function postJson<T>(path: string, body: object = {}) {
 
 export function renameProject(project: string, displayName: string) {
   return postJson<{ displayName: string }>(`/projects/${encodeURIComponent(project)}/display-name`, { displayName });
+}
+
+export function answerDesign(project: string, requestId: string, answer: string) {
+  return postJson<{ saved: boolean }>(`/projects/${encodeURIComponent(project)}/design-answer`, { requestId, answer });
 }
 
 export function command(action: Action, name: string, goal: string, confirmExecution: boolean, startAfterCreate = false) {

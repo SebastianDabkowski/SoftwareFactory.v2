@@ -1,3 +1,11 @@
+.design-question {
+  margin-block: 14px; padding: 16px; border: 1px solid var(--line); border-inline-start: 4px solid var(--accent);
+  border-radius: 10px; background: light-dark(#f5f8ff, var(--hover)); font-size: 14px; overflow-wrap: anywhere;
+}
+.design-question h3 { margin-bottom: 6px; font-size: 15px; }
+.design-question p { white-space: pre-line; max-width: 90ch; }
+.design-question .field { max-width: 760px; }
+.design-question .notice { margin-top: 12px; }
 .requirements-panel {
   --req-padding: 23px;
   --req-tint: light-dark(#f5f8ff, var(--hover));
@@ -50,6 +58,7 @@
 .req-source ul { margin-block: 6px 0; padding-left: 20px; }
 .req-source li + li { margin-top: 5px; }
 .req-source li::marker { color: light-dark(#6886cf, var(--accent)); }
+.req-swatch { vertical-align: middle; margin-right: 7px; border-radius: 4px; outline: 1px solid var(--line); }
 .req-source code { font-size: 12px; background: light-dark(#eff3fb, var(--accent-soft)); padding: 2px 5px; border-radius: 4px; color: light-dark(#284685, var(--accent)); }
 .req-source .req-tasks, .req-source .req-criteria { padding: 0; list-style: none; }
 .req-tasks > li + li { margin-top: 16px; }

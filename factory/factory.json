@@ -15,6 +15,11 @@
   "model": null,
   "thinking": "low",
   "agentProfiles": {
+    "designSystem": {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "thinking": "high"
+    },
     "frontendDeveloper": {
       "thinking": "medium",
       "provider": "openai",

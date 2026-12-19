@@ -8,6 +8,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     public static readonly Role[] Roles =
     [
         new(AgentRole.Ba, "BA", "Analiza biznesowa i research"),
+        new(AgentRole.DesignSystem, "Design System", "Styl interfejsu, paleta kolorów, typografia i zasady stosowania komponentów w projekcie"),
         new(AgentRole.Architect, "Architect", "Architektura, backlog i planowanie sprintów"),
         new(AgentRole.Developer, "Developer", "Backend, integracje i zadania przekrojowe"),
         new(AgentRole.FrontendDeveloper, "Frontend Developer", "React i TypeScript: komponenty, wygląd, responsywność i dostępność"),
@@ -146,7 +147,10 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             importAnalysis = ImportEndpoint.ReadAnalysis(store, name),
             runtimeRepair = RuntimeRepair.Describe(store, state, queue),
             requirements = ProjectRequirements.Build(state),
+            designQuestion = state.Design.WaitingForAnswer ? new { state.Design.RequestId, state.Design.Question } : null,
             qualityOverview = ProjectQualityOverview.Read(store.ProjectPath(name), state.CodeQuality),
+            architecture = ArchitectureDashboard.Read(store.ProjectPath(name), state.CodeQuality),
+            fitness = FitnessEngine.Read(store.ProjectPath(name), state),
             publicAppOrigin, stagePlanError = FactoryDiagnostics.Clip(state.StagePlanError),
             stageRuntime = stage is null ? null : new { stage.Runtime.Status, alive = stageAlive, stage.Runtime.Version, stage.Runtime.Error },
             stagePlan = state.Deployment.Plan?.StageServices?.Select(s => new { s.Name, executable = s.Command.FileName, s.Command.WorkingDirectory, s.HealthUrl, s.ProxyHealthUrl }),
@@ -208,7 +212,8 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             state.ApplicationVersion.Version, state.Bugs.Count(b => b.Status != BugStatus.Resolved), taskCount,
             state.Bugs.Count(b => b.MergedIntoBugId is null), usage, usagePartial,
             state.Status == ProjectStatus.Completed && state.Deployment is { Status: WorkStatus.Done, Plan: not null },
-            AgentActivity.LockState(store, state.Name), new(runtime.Status, alive, runtime.Version, runtime.Urls, RuntimeLinks(state), runtime.Error));
+            AgentActivity.LockState(store, state.Name), new(runtime.Status, alive, runtime.Version, runtime.Urls, RuntimeLinks(state), runtime.Error),
+            state.Design.WaitingForAnswer);
     }
 
     private static IReadOnlyList<RuntimeLink> RuntimeLinks(ProjectState state)
@@ -280,4 +285,4 @@ internal sealed record RuntimeLink(string Kind, string? Name, string Url);
 internal sealed record RuntimeSummary(RuntimeStatus Status, bool SupervisorAlive, string? Version, List<string> Urls, IReadOnlyList<RuntimeLink> Links, string? Error);
 internal sealed record ProjectSummary(string Name, string DisplayName, ProjectStatus Status, DateTimeOffset UpdatedAt, int SprintCount, string? ActiveSprintId,
     SprintSummary? LatestSprint, string? Version, int OpenBugs, int TaskCount, int BugCount, UsageTotals Usage, bool UsagePartial,
-    bool CanLaunch, string Lock, RuntimeSummary Runtime);
+    bool CanLaunch, string Lock, RuntimeSummary Runtime, bool AwaitingDesign);

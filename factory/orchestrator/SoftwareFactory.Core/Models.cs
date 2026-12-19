@@ -16,7 +16,7 @@ public static class Json
         ?? throw new InvalidDataException($"Empty {typeof(T).Name}.");
 }
 
-public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper, SelfFix }
+public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper, SelfFix, DesignSystem }
 public enum WorkStatus { Pending, Running, Done, Failed }
 public enum ProjectStatus { Created, Planned, Running, Completed, Blocked }
 
@@ -27,6 +27,7 @@ public sealed class ProjectState
     public ProjectStatus Status { get; set; }
     public FactoryPlan? Plan { get; set; }
     public BusinessStage Business { get; set; } = new();
+    public DesignStage Design { get; set; } = new();
     public DeploymentStage Deployment { get; set; } = new();
     public ApplicationRuntime Runtime { get; set; } = new();
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -40,6 +41,8 @@ public sealed class ProjectState
     public DeploymentObservation? LastLaunch { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CodeQualityReference? CodeQuality { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? FitnessAt { get; set; }
     public string? Error { get; set; }
     public bool AutoResumePending { get; set; }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -47,6 +50,8 @@ public sealed class ProjectState
 
 public sealed class FactoryPlan
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FitnessPolicy? Fitness { get; set; }
     public string Architecture { get; set; } = "";
     public List<WorkItem> Tasks { get; set; } = [];
     public List<CommandSpec> Verification { get; set; } = [];
@@ -176,11 +181,15 @@ public sealed class AgentResult
     public List<OutgoingMessage> Messages { get; set; } = [];
     public FactoryPlan? Plan { get; set; }
     public BusinessResearch? BusinessResearch { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DesignProposal? DesignSystem { get; set; }
     public LocalDeployment? Deployment { get; set; }
     public SprintProposal? SprintProposal { get; set; }
     public TaskScopeRequest? ScopeRequest { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<ArchitectureDecision>? ArchitectureDecisions { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FitnessPolicy? Fitness { get; set; }
     public DeploymentSourceRegression? SourceRegression { get; set; }
     public RuntimeLogReview? LogReview { get; set; }
     public string? QaPreviewFixture { get; set; }

@@ -104,7 +104,7 @@ The [interactive architecture guide](docs/architektura.html) maps the components
 
 ### How agents work together
 
-1. **Plan.** The BA defines requirements and acceptance criteria. The Architect consults the BA on business decisions, splits the work into tasks, defines dependencies, and assigns file ownership.
+1. **Plan.** The BA defines requirements and acceptance criteria. The Design System agent prepares the project's visual requirements. The Architect consults the BA on business decisions, splits the work into tasks, defines dependencies, and assigns file ownership.
 2. **Implement.** Developers and Frontend Developers share up to five slots per project. Each attempt has its own workspace. Handoff to QA frees a developer slot, while the files stay reserved through verification and integration.
 3. **Verify.** A single QA slot per project checks the criteria and records scenario results, including Playwright tests. The Reviewer independently evaluates the changes. When enabled, Code Quality interprets analysis results.
 4. **Release.** The Deployer prepares the service plan and scripts. After verification, the host starts the environments and checks HTTP readiness. The Log Analyst examines selected runtime events. Automatic runs stop short of production.
@@ -181,6 +181,7 @@ For mail and payment integrations, agents check SDK versions and official APIs. 
 | Role | Instructions | Responsibility |
 |---|---|---|
 | Business Analyst (BA) | [ba.md](factory/agents/ba.md) | Comparable products, users, value, MVP scope, sources, risks, and metrics |
+| Design System | [designsystem.md](factory/agents/designsystem.md) | Project-specific UI requirements, visual preferences, semantic colors, components, and accessibility |
 | Architect | [architect.md](factory/agents/architect.md) | Architecture and task dependency graph based on the goal and BA findings |
 | Developer | [developer.md](factory/agents/developer.md) | Backend, integration, and cross-cutting changes with tests |
 | Frontend Developer | [frontenddeveloper.md](factory/agents/frontenddeveloper.md) | React, TypeScript, reusable components, and responsive interfaces |
@@ -191,11 +192,22 @@ For mail and payment integrations, agents check SDK versions and official APIs. 
 | CodeQuality | [codequality.md](factory/agents/codequality.md) | Read-only assessment of Roslyn, test, and Snyk results |
 | Self Fix | [selffix.md](factory/agents/selffix.md) | Investigation of factory failures and proposed repairs |
 
+### Project design system
+
+On a new project, `start` runs Design System after business analysis and before architecture planning. It reads the goal, any existing application styles, and your answers. Each project has its own design. An API-only project without a visual interface can skip the palette.
+
+Include both style and colors in the goal to avoid an extra question. For example, “Use a compact editorial layout with navy text, white surfaces, and teal actions.” If either decision is missing, the factory pauses. The agent can choose for you if you explicitly ask it to.
+
+- In the control panel, open the project, answer the design question, save the reply, and start the sprint. Under **Project requirements → Design system**, review the visual direction, color swatches, typography, spacing, responsive layout, component states, and accessibility checks.
+- In an interactive terminal, answer the question to continue or press Enter to pause. In unattended mode, the command returns exit code 2. Run `factory status my-project` for the request ID, then `factory design-answer my-project --request <id> --answer "Choose the colors for me"`. Resume with the original `start` or `run` command.
+
+Waiting for a reply consumes no further model calls. After you answer, the agent completes the brief using the saved BA analysis. The factory stores it in the project state and publishes `docs/business/design-system.md`. A goal change before implementation resets the brief. The host supplies the saved requirements to planning, implementation, QA, and review across subsequent sprints and retries. For advanced or older plans without a design, the factory checks for frontend tasks before implementation.
+
 ### Frontend design and review
 
 The Frontend Developer receives tasks whose source files are entirely under `src/frontend`. These tasks may include tests and documentation. The Developer handles backend and mixed tasks. Both roles use isolated copies and go through the same host checks, QA, and review.
 
-User branding and existing design systems take precedence. The default visual direction draws on the [Range Rover website](https://www.rangerover.com/pl-pl/index.html) for spacing, typography, restrained color, photography, and subtle interactions. Use original layouts and assets. Product pages can feature large images. Dashboards and task-based applications should prioritize efficient workflows.
+Follow the project's saved design system. Reuse shared theme tokens and components across screens. Respect existing branding and use original layouts and assets. Product pages can feature large images. Dashboards and task-based applications should prioritize efficient workflows.
 
 Use consistent design tokens, reusable components, complete screen states, responsive layouts, and accessible forms and navigation. The target is WCAG 2.2 AA. The Architect specifies testable UI criteria. QA and the Reviewer assess consistency, responsiveness, and accessibility. When browser tools are available, developers and QA check mobile, tablet, and desktop layouts. Document any missing checks. A successful build alone cannot verify the UI or establish accessibility compliance.
 
@@ -233,7 +245,7 @@ Use only trusted instructions and keep credentials out of them. Importing a skil
 
 ## How a run works
 
-The `start` command reads the current goal, runs BA research, and asks the Architect for contracts, tasks, and dependencies. Independent tasks run in parallel. Each change passes through **host build and tests → QA → host build and tests → Reviewer → integration**.
+The `start` command reads the current goal, runs BA research, prepares the project design system, and asks the Architect for contracts, tasks, and dependencies. Independent tasks run in parallel. Each change passes through **host build and tests → QA → host build and tests → Reviewer → integration**.
 
 After integration, the host verifies the entire project. The Code Quality Engine combines Roslyn, recorded test results, and applicable Snyk scans. The Deployer prepares scripts and instructions. The host tests the scripts and service plan before review and again after integration. The supervisor then starts the services, checks HTTP readiness, and reports addresses and log locations. LogAnalyst can flag potential defects.
 
@@ -362,6 +374,52 @@ With `codeQuality.enabled=true`, the host analyzes integrated code after each ac
 Metrics cover methods, constructors, operators, and local functions with bodies, plus each class declaration, including separate partial declarations. Generated files are excluded. Default advisory thresholds are complexity 10, 60 lines per method, 400 lines per class, five parameters, and four nesting levels.
 
 `failOnCompilerErrors: true` blocks deployment on compiler errors in a complete C# analysis. `requireCompleteRoslyn: true` also blocks partial results. Host verification, QA, and review remain mandatory.
+
+### Architecture dashboard
+
+Open **Architektura projektu** on the project page. **Jakość kodu projektu** keeps the compiler diagnostics, complexity, test and Snyk results. The host checks architecture rules against integrated code after each sprint, even with `codeQuality.enabled=false`.
+
+For new projects the Architect defines `plan.fitness` from the goal, ADRs and production folders. For a legacy plan without rules, the Architect adds them at the next sprint planning session. To request them sooner, [refresh the report](#refresh-the-report) with both `codeQuality.enabled` and `codeQuality.agentEnabled` set to `true`. This can incur Architect and CodeQuality agent costs and run configured Snyk scans. Until a project policy is available, the host applies advisory baseline rules.
+
+#### Project fitness functions
+
+The Architect supplies 1–64 named folders and 3–32 rules, including a module-specific rule. The longest matching folder wins. For files outside these folders the host infers modules from paths. This example shows the `fitness` field of a project plan.
+
+```json
+{
+  "fitness": {
+    "modules": [
+      { "name": "Domain", "path": "src/Domain" },
+      { "name": "Infra", "path": "src/Infrastructure" }
+    ],
+    "rules": [
+      { "id": "FF-01", "title": "Domain must not depend on Infra", "kind": "forbiddenDependency", "from": "Domain", "to": "Infra", "severity": "error" },
+      { "id": "FF-02", "title": "No module cycles", "kind": "cycles", "limit": 0 },
+      { "id": "FF-03", "title": "Checkout P95 within 300 ms", "kind": "performanceP95", "limit": 300 }
+    ]
+  }
+}
+```
+
+| Scope | Rule kinds |
+|---|---|
+| Dependencies | `forbiddenDependency`, `forbiddenNamespace` (external C# namespace prefix), `cycles`, `stableDependencies` |
+| Module thresholds, optionally scoped by `from` | `maxCe`, `distance`, `minCohesion`, `publicApi` |
+| Change and risk | `regression`, `apiCompatibility` (removed C# signatures), `criticalVulnerabilities` (both Snyk scans), `changeImpact`, `reworkRate`, `defectDensity`, `churn` |
+| Test evidence | `databaseOwnership`, `isolation`, `performanceP95` (ms), `coverage`, `observability`, `adrCompliance`, `technology` |
+
+For test evidence, a successful host verification of integrated code must print `SF_FITNESS <id> <value>` on its own line, e.g. `SF_FITNESS FF-03 245.7`. Use nonnegative numbers, a dot for decimals and a fraction from 0 to 1 for coverage. The host takes the worst observed value. `coverage` and `minCohesion` set minimums. Other limits are maximums.
+
+Reserve `severity: "error"` for owner-required deployment gates. A measured breach produces `FAIL` and blocks deployment. The default severity produces an advisory `WARNING`.
+
+#### Reading the dashboard
+
+- **Fitness functions** shows each rule, evidence and advice. The score is the percentage of measured rules that pass. Missing evidence, incomplete graphs or a missing comparison can yield `NOT MEASURED`, excluded from the score. New violations count previously passing rules that now fail or warn.
+- **Moduły** and **Macierz DSM** show production dependencies. Afferent coupling (Ca) counts other modules that depend on this module. Efferent coupling (Ce) counts modules it uses. Instability I is `Ce / (Ca + Ce)`. For C# modules, abstractness A is the fraction of abstract classes and interfaces. Main Sequence distance is `abs(A + I − 1)`. Cohesion estimates the share of references that stay inside the module. Each matrix row depends on the marked columns.
+- **Ewolucja** uses up to 100 accepted tasks affecting C# or JS/TS production code under `src/`. Change frequency counts tasks per file. Churn counts lines added and deleted where available. Temporal coupling divides tasks changing both modules by tasks changing either, with at least two shared tasks.
+- **Klasy i pliki** tracks cycles and direct dependencies. Efferent Coupling (Ce, fan-out) counts the distinct classes or files an element depends on. Afferent Coupling (Ca, fan-in) counts those that depend on it. The graph covers Roslyn C# classes including tests, and relative static JS/TS imports and re-exports under `src/`. Aliases, packages, dynamic imports and CommonJS are outside the web graph. Only complete graphs enter `.factory/history/architecture.json`.
+
+The host writes the policy to `docs/architecture/fitness-functions.md` and the latest report to `docs/quality/fitness.md`. It keeps up to 30 measurements in `.factory/history/fitness.json`. A changed policy starts a new series.
 
 ### Snyk setup
 
@@ -587,6 +645,12 @@ factory/
 
 The host publishes Markdown and JSON views from the authoritative `.factory/state.json`. The previous Software Factory version needs no code or metadata changes.
 
+### Delete a project
+
+With project controls enabled, an administrator can open **Sterowanie → Usuń projekt** in the project view. Stop Dev and Stage and wait for pending jobs and sprints to finish. Enter the exact project ID, including capitalization, to confirm. If the project changes during confirmation, reopen the dialog and review it again.
+
+Deletion permanently removes the local project, its history, Dev and Stage files, and agent workspaces. External repositories, services and database volumes remain intact. Factory archives PostgreSQL credentials under `factory/.secrets/postgres/deleted/` so a new project cannot silently inherit them. Use a different project ID for a fresh database. If cleanup is incomplete, check the panel server logs for the directory under `factory/.deleting-*` that needs attention.
+
 ### Concurrency and file ownership
 
 - The host validates the task graph and rejects cycles, unknown dependencies, duplicates, empty criteria, and missing commands.
@@ -628,7 +692,7 @@ Event records include `id`, `runId`, `sprintId`, `time`, `taskId`, `role`, `kind
 |---|---|
 | `0` | Success. Detached startup requires HTTP readiness for every service. |
 | `1` | Command, configuration, or launch failure |
-| `2` | Implementation blocked or stop cleanup pending |
+| `2` | Waiting for design preferences, implementation blocked, or stop cleanup pending |
 | `130` | Cancellation or Ctrl+C |
 
 After a normal stop, implementation remains `completed` and runtime changes to `stopped`.

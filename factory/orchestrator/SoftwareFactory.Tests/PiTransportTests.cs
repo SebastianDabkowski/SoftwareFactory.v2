@@ -329,6 +329,8 @@ public sealed class PiTransportTests
         }, f.Store);
         var request = Request(f, "assert-context7-tools") with { Role = AgentRole.Architect };
         Assert.Equal("Settled after retry", (await runner.RunAsync(request, journal, default)).Summary);
+        var designer = request with { Role = AgentRole.DesignSystem, TaskId = "design-system" };
+        Assert.Equal("Settled after retry", (await runner.RunAsync(designer, journal, default)).Summary);
         var log = request with { Role = AgentRole.LogAnalyst, Prompt = "assert-readonly-tools" };
         Assert.Equal("Settled after retry", (await runner.RunAsync(log, journal, default)).Summary);
     }

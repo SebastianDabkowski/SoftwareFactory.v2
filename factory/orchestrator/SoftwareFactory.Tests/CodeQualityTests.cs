@@ -89,10 +89,26 @@ public sealed class CodeQualityTests
         Assert.DoesNotContain(report.Classes, c => c.Name.EndsWith("Ignore", StringComparison.Ordinal));
         Assert.Contains(report.Projects, p => p.Path == "src/App/App.csproj" && p.References.Contains("src/Lib/Lib.csproj"));
         Assert.Contains(report.Dependencies, d => d.From == "global::App.Worker" && d.To == "global::Lib.Helper" && d.ToProject == "src/Lib/Lib.csproj");
+        var architecture = report.Architecture.Single(a => a.Kind == "csharp");
+        Assert.Equal("partial", architecture.Status); // Missing() prevents a complete dependency graph.
+        Assert.Equal(1, architecture.Metrics.Edges);
+        Assert.Equal("global::App.Worker", Assert.Single(architecture.Outgoing).Name);
         Assert.Contains(report.Diagnostics, d => d.Id == "CS0103" && d.Severity == "error" && d.File == "src/App/Diagnostic.cs");
         Assert.Contains(report.Diagnostics, d => d.Id == "CS1030" && d.Severity == "warning");
         Assert.Equal(new[] { "CQ001", "CQ002", "CQ003", "CQ004", "CQ005" }, report.Findings.Where(f => f.File == method.File).Select(f => f.Id).Order());
         Assert.Single(report.GateErrors);
+
+        Write("src/App/Diagnostic.cs", """
+            namespace App;
+            public class Price { public Order Owner { get; set; } }
+            public class Order { public Price Total { get; set; } }
+            """);
+        var clean = await new CodeQualityEngine(options, commands).AnalyzeAsync(root, [], false);
+        var complete = clean.Architecture.Single(a => a.Kind == "csharp");
+        Assert.Equal("complete", complete.Status);
+        Assert.Equal(2, complete.Metrics.CyclicNodes);
+        Assert.Equal(["global::App.Order", "global::App.Price"], Assert.Single(complete.Cycles).Members.Select(i => i.Name));
+        Assert.Empty(clean.GateErrors);
 
         void Write(string path, string content) => FactoryStore.AtomicWrite(FactoryStore.SafePath(root, path), content);
     }

@@ -13,6 +13,7 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
         var report = new CodeQualityReport { SourceFingerprint = SprintReports.SourceFingerprint(root) };
         report.Verification.AddRange(verification);
         await RoslynCodeQuality.AnalyzeAsync(root, report, options.CodeQuality, ct);
+        report.Architecture = ArchitectureDashboard.Measure(root, report, ct);
         if (report.CSharpStatus == "complete" && report.CompilerErrors > 0 && options.CodeQuality.FailOnCompilerErrors)
             report.GateErrors.Add($"Roslyn: wykryto błędy kompilacji ({report.CompilerErrors}).");
         if (report.CSharpStatus == "partial" && options.CodeQuality.RequireCompleteRoslyn)
@@ -28,6 +29,11 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
 
     internal static void Publish(string root, ProjectState state, CodeQualityReport report)
     {
+        try { ArchitectureDashboard.Publish(root, report); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            report.Limitations.Add("Nie udało się zapisać historii architektury. Bieżące metryki są dostępne w raporcie.");
+        }
         FactoryStore.AtomicWrite(FactoryStore.SafePath(root, JsonPath), Json.Serialize(report));
         FactoryStore.AtomicWrite(FactoryStore.SafePath(root, ReportPath), Markdown(state.Name, report));
         state.CodeQuality = Reference(ReportPath, report, report.Findings, report.Diagnostics);
@@ -82,6 +88,7 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
             b.AppendLine("\n## Błędy bramki jakości\n");
             foreach (var error in report.GateErrors) b.AppendLine("- " + Safe(error));
         }
+        AppendArchitecture(b, report.Architecture);
         b.AppendLine("\n## Zależności projektów (ProjectReference)\n");
         if (report.Projects.Count == 0) b.AppendLine("Brak danych.");
         foreach (var project in report.Projects)
@@ -119,6 +126,36 @@ public sealed class CodeQualityEngine(FactoryOptions options, ICommandRunner com
         b.AppendLine("\n## Rekomendacje agenta (nie są wynikiem narzędzi ani decyzją bramki)\n");
         b.AppendLine(report.AgentSummary is { } summary ? Safe(summary) : "Brak rekomendacji agenta w tym przebiegu.");
         return b.ToString();
+    }
+
+    private static void AppendArchitecture(StringBuilder b, IReadOnlyList<ArchitectureAnalysis> graphs)
+    {
+        b.AppendLine("\n## Architektura projektu\n");
+        b.AppendLine("Efferent Coupling (Ce, fan-out) to liczba różnych klas lub plików, z których bezpośrednio korzysta dany element. Afferent Coupling (Ca, fan-in) to liczba innych klas lub plików korzystających bezpośrednio z niego. Próg Ce służy do przeglądu kodu i nie blokuje wdrożenia.");
+        foreach (var graph in graphs)
+        {
+            b.AppendLine(graph.Kind == "csharp" ? "\n### Klasy C# rozpoznane przez Roslyn\n"
+                : "\n### Moduły JS/TS w src — statyczne importy względne i reeksporty\n");
+            if (graph.Status == "notApplicable") { b.AppendLine("Brak elementów do analizy."); continue; }
+            if (graph.Status == "partial") b.AppendLine("**Pomiar częściowy.** Wynik pominięto w trendzie.");
+            foreach (var note in graph.Limitations) b.AppendLine("- " + Safe(note));
+            if (graph.Unresolved > 0) b.AppendLine($"Nierozpoznane zależności: {graph.Unresolved}.");
+            var m = graph.Metrics;
+            if (m.Nodes == 0) continue;
+            b.AppendLine($"\nElementy: {m.Nodes}. Zależności: {m.Edges}. Grupy cykliczne: {m.CyclicGroups}. Elementy w cyklach: {m.CyclicNodes}.");
+            b.AppendLine($"Największe Ce wynosi {m.MaxFanOut}. Liczba elementów z Ce ≥ {ArchitectureMetrics.FanOutThreshold} wynosi {m.HighFanOut}. Największe Ca wynosi {m.MaxFanIn}.\n");
+            if (m.CyclicGroups > 0)
+                b.AppendLine("Wzajemne zależności utrudniają niezależne zmiany i testy. Sprawdź, czy można wydzielić wspólny kontrakt. Przykładowe grupy i ich członkowie:");
+            foreach (var cycle in graph.Cycles)
+                b.AppendLine($"- Grupa ({cycle.Size}): {string.Join(", ", cycle.Members.Select(Describe))}");
+            if (graph.Outgoing.FirstOrDefault() is { } source)
+                b.AppendLine($"\nNajwięcej zależności wychodzących ma {Describe(source)} ({source.FanOut})."
+                    + (m.HighFanOut > 0 ? " Sprawdź, czy nie łączy kilku odpowiedzialności." : ""));
+            if (graph.Incoming.FirstOrDefault() is { } target)
+                b.AppendLine($"\nNajwięcej elementów korzysta z {Describe(target)} ({target.FanIn}). Przed zmianą kontraktu sprawdź ich testy.");
+        }
+
+        static string Describe(ArchitectureLocation item) => Safe(item.Name == item.File ? item.File : $"{item.Name} ({item.File}:{item.Line})");
     }
 
     private static void AppendFindings(StringBuilder b, List<QualityFinding> findings)

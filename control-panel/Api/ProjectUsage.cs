@@ -7,6 +7,8 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 {
     private readonly ConcurrentDictionary<string, JournalUsage> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
+    public void Forget(string project) => _cache.TryRemove(project, out _);
+
     public Task<(UsageTotals Total, bool Partial, IReadOnlyDictionary<AgentRole, AgentModelObservation> Models)> ReadTotalsAsync(string project, CancellationToken ct) =>
         ReadJournalAsync<(UsageTotals, bool, IReadOnlyDictionary<AgentRole, AgentModelObservation>)>(project,
             (journal, partial) => (journal.Total, partial, new Dictionary<AgentRole, AgentModelObservation>(journal.Models)), ct);

@@ -7,6 +7,8 @@ factory/workspaces/*/
 factory/evals/results/
 factory/.secrets/
 factory/.agent-skills/
+factory/.project-locks/
+factory/.deleting-*/
 !factory/projects/.gitkeep
 !factory/workspaces/.gitkeep
 *.user

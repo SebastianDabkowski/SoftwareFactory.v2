@@ -69,13 +69,14 @@ public sealed class QaPreviewHost : IAsyncDisposable
         DeploymentValidator.ValidatePreview(plan);
         if (demoCsvUrl is not null && publicAddress is null)
             throw new InvalidDataException("A QA CSV fixture requires a dev preview URL.");
+        using var guard = store.HoldProjectPath(project);
         var lockPath = FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-preview.lock");
-        Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
         FileStream? lease = null;
         while (lease is null)
         {
             ct.ThrowIfCancellationRequested();
             try { lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (DirectoryNotFoundException) { throw; }
             catch (IOException) { await Task.Delay(250, ct); }
         }
         var host = new QaPreviewHost(store, project, lease);

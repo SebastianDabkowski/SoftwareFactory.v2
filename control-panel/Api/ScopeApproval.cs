@@ -17,7 +17,7 @@ internal sealed partial class ScopeApproval(FactoryStore store)
 
     public async Task<ScopePreview> ApproveAsync(string project, string taskId, string requestId, CancellationToken ct)
     {
-        // Check existence before LockProject(), which creates the metadata directory if needed.
+        // Report a missing project separately from a busy one.
         _ = store.Load(project);
         _ = FactoryStore.SafePath(store.Root, $"projects/{project}/.factory/project.lock");
         FileStream projectLock;

@@ -20,6 +20,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             result = await RunCoreAsync(request, journal, cancellationToken, repair: false, capture);
             if (!ArchitectureDecision.ValidReport(request, result))
                 throw new InvalidDataException("Architect response lacks a complete architectureDecisions report.");
+            if (!FitnessPolicy.ValidResponse(request, result))
+                throw new InvalidDataException("Architect must define valid project-specific fitness modules and rules.");
             return result;
         }
         finally
@@ -36,7 +38,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
     private async Task<AgentResult> RunCoreAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken, bool repair,
         PlaywrightCapture? capture = null)
     {
-        var readOnly = repair || request.Role is AgentRole.Architect or AgentRole.Reviewer or AgentRole.LogAnalyst or AgentRole.CodeQuality
+        var readOnly = repair || request.Role is AgentRole.Architect or AgentRole.Reviewer or AgentRole.LogAnalyst or AgentRole.CodeQuality or AgentRole.DesignSystem
             || request.Instructions.Contains("READ_ONLY_CONSULTATION", StringComparison.Ordinal);
         var tools = readOnly ? "read,grep,find,ls"
             : request.Role == AgentRole.Ba ? "read,grep,find,ls,bash" : "read,grep,find,ls,bash,edit,write";
@@ -231,6 +233,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                         finalText = null;
                         await SendAsync(new { id = commandId, type = "prompt", message =
                             "Return your complete previous JSON with all original fields plus a valid architectureDecisions array. "
+                            + (request.Instructions.Contains(FitnessPolicy.RequestTag, StringComparison.Ordinal)
+                                ? "Also include the mandatory fitness policy exactly as specified, with at least three rules including a scoped rule. " : "")
                             + "One Polish entry per decision with title, context, decision, pros and cons (nonempty string arrays), "
                             + "consequences (string), taskIds (array). Use [] only for a task batch without new decisions, routine sprint selection or factual consultation "
                             + "without decisions. Do not repeat work, change the decision or call tools." });
@@ -436,8 +440,13 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
 
     private static bool NeedsDecisionReport(AgentRequest request, string text)
     {
-        try { return !ArchitectureDecision.ValidReport(request, ParseResult(text)); }
-        catch (System.Text.Json.JsonException ex) { return ex.Path?.StartsWith("$.architectureDecisions", StringComparison.Ordinal) == true; }
+        try
+        {
+            var result = ParseResult(text);
+            return !ArchitectureDecision.ValidReport(request, result) || !FitnessPolicy.ValidResponse(request, result);
+        }
+        catch (System.Text.Json.JsonException ex) { return ex.Path?.StartsWith("$.architectureDecisions", StringComparison.Ordinal) == true
+            || ex.Path?.StartsWith("$.plan.fitness", StringComparison.Ordinal) == true || ex.Path?.StartsWith("$.fitness", StringComparison.Ordinal) == true; }
         catch (InvalidDataException) { return false; } // Use the ordinary JSON repair path.
     }
 

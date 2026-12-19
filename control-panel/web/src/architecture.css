@@ -1,0 +1,79 @@
+.architecture {
+  min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.48;
+  font-variant-numeric: tabular-nums; container-type: inline-size;
+}
+.arch-view { margin-top: 16px; }
+.architecture h3 { font-size: 16px; }
+.architecture h4 { font-size: 14px; letter-spacing: -.015em; }
+.architecture p { margin: 8px 0 0; }
+.architecture header p { margin-top: 3px; }
+.arch-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.arch-row > div { min-width: 0; }
+.arch-switch { display: flex; gap: 3px; border-radius: 9px; background: var(--surface-soft); border: 1px solid var(--line); padding: 3px; }
+.arch-switch button {
+  flex: auto; font-size: 12px; font-weight: 650; color: var(--muted); background: transparent;
+  border-radius: 6px; border: none; padding: 7px 12px;
+}
+.arch-switch button:hover { color: var(--ink); }
+.arch-switch button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.arch-metrics {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin: 14px 0;
+  background: var(--line); border: 1px solid var(--line); border-radius: 9px; overflow: hidden;
+}
+.arch-metrics > div { padding: 12px 14px; background: var(--surface-soft); }
+@supports (grid-template-rows: subgrid) {
+  .arch-metrics > div {
+    display: grid; grid-row: span 3; grid-template-rows: subgrid; align-items: start;
+  }
+  .arch-metrics .metric-caption { align-self: center; justify-self: start; }
+}
+.arch-metrics span, .arch-metrics small, .arch-dates, .arch-review .muted { font-size: 12px; color: var(--muted); }
+.arch-value { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
+.arch-value strong { font-size: 24px; line-height: 1.2; letter-spacing: -.03em; }
+.arch-risk { color: var(--warning); }
+.arch-delta { font-weight: 600; padding: 2px 6px; border-radius: 6px; background: var(--surface); }
+.arch-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 32px; align-items: start; }
+.arch-body > :only-child { grid-column: 1 / -1; margin-top: 12px; }
+.arch-body .arch-row { min-height: 32px; }
+.arch-trend select {
+  max-width: 100%; padding: 6px 8px; border-radius: 7px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); font-size: 12px; font-weight: 550;
+}
+.arch-chart {
+  position: relative; margin: 18px 8px 4px 44px; height: 100px; color: var(--accent);
+  border-block: 1px solid var(--line);
+}
+.arch-chart::before { content: ''; position: absolute; inset: 50% 0 auto; border-top: 1px dashed var(--line); }
+.arch-axis { position: absolute; right: calc(100% + 10px); top: 0; transform: translateY(-50%); font-size: 11px; color: var(--muted); }
+.arch-axis.zero { top: 100%; }
+.arch-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.arch-point {
+  position: absolute; width: 9px; height: 9px; border-radius: 50%; transform: translate(-50%,-50%);
+  background: currentColor; border: 2px solid var(--surface);
+}
+.arch-point:hover { outline: 3px solid var(--accent-soft); }
+.arch-dates { font-size: 11px; padding-left: 32px; }
+.arch-comparison { color: var(--muted); font-size: 12px; }
+.arch-comparison strong { color: var(--ink); margin-left: 4px; white-space: nowrap; }
+.arch-review p { font-size: 13px; }
+.arch-example { display: block; color: var(--accent); margin: 3px 0; font-size: 12px; font-weight: 600; }
+.architecture details { margin-top: 10px; }
+.architecture summary { color: var(--accent); font-weight: 650; width: fit-content; }
+.arch-locations { margin: 12px 0; font-size: 12px; }
+.arch-locations > div { display: flex; justify-content: space-between; gap: 5px 10px; flex-wrap: wrap; border-top: 1px solid var(--line); padding: 6px 0; }
+.arch-locations code { display: block; font-size: 11px; color: var(--muted); }
+.arch-locations small { font-size: 11px; }
+.arch-warning { margin-top: 10px; border-radius: 7px; padding: 10px 12px; color: var(--warning); background: var(--warning-soft); }
+.arch-warning p { margin: 2px 0 0; }
+@container (max-width: 730px) {
+  .arch-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .arch-metrics > div { padding: 10px; }
+  .arch-body { grid-template-columns: minmax(0, 1fr); }
+  .arch-review { border-top: 1px solid var(--line); padding-top: 10px; }
+}
+@container (max-width: 420px) {
+  .arch-switch { width: 100%; }
+  .arch-metrics span, .arch-metrics small { font-size: 11px; }
+  .arch-dates { padding: 0; }
+  .arch-chart { height: 80px; }
+}

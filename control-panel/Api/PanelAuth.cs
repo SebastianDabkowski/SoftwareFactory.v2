@@ -65,6 +65,7 @@ internal static class PanelAuth
         AgentModelSettingsEndpoints.Map(admin.MapGroup("/agent-models"));
         AgentSkillEndpoints.Map(admin.MapGroup("/agent-skills"));
         PublicOriginSettingsEndpoints.Map(admin.MapGroup("/public-origin"));
+        ProjectDeletion.Map(admin);
         admin.MapGet("/accounts", (PanelAccounts accounts) => Results.Ok(accounts.AdminView()));
         admin.MapPost("/invite", (PanelAccounts accounts) => Results.Ok(new { code = accounts.RotateInvite() }));
         admin.MapPost("/invite/revoke", (PanelAccounts accounts) => { accounts.RevokeInvite(); return Results.Ok(new { inviteAvailable = false }); });

@@ -18,6 +18,7 @@ BUCKET = "date_bin('5 minutes', at, TIMESTAMPTZ '2000-01-01 00:00:00+00')"
 P95 = "percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)"
 FAIL = "result IN ('error','blocked','interrupted')"
 AGENT = "CASE agent WHEN 'frontenddeveloper' THEN 'Frontend Dev' WHEN 'qa' THEN 'QA' " \
+        "WHEN 'designsystem' THEN 'Design System' " \
         "WHEN 'ba' THEN 'BA' WHEN 'codequality' THEN 'Code Quality' WHEN 'selffix' THEN 'Self Fix' " \
         "WHEN 'loganalyst' THEN 'Log Analyst' ELSE initcap(coalesce(agent, 'system')) END"
 KIND = """CASE kind WHEN 'agent' THEN 'Agent' WHEN 'verification' THEN 'Weryfikacja'

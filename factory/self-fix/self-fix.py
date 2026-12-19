@@ -50,6 +50,8 @@ def blocked_sprints(root):
             continue
         if state.get("status") != "blocked" or state.get("activeSprintId") or state.get("autoResumePending"):
             continue
+        if (state.get("design") or {}).get("requestId"):
+            continue  # The project is waiting for the owner's visual preferences.
         sprints = state.get("sprints") or []
         if not sprints or sprints[-1].get("automaticDeploymentRecovery"):
             continue

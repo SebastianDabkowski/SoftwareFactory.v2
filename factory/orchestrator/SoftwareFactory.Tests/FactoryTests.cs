@@ -783,7 +783,7 @@ internal sealed class Fixture : IDisposable
     {
         Store.Initialize();
         foreach (var role in Enum.GetValues<AgentRole>()) File.WriteAllText(Path.Combine(Store.AgentsPath, role.ToString().ToLowerInvariant() + ".md"), "Test role " + role);
-        Store.CreateProject("proj1", "Build an MVP with C# and React");
+        Store.CreateProject("proj1", "Build an MVP with C# and React. Minimalist, navy.");
         Agents = new FakeAgents(Plan);
         Orchestrator = new FactoryOrchestrator(Store, new FactoryOptions(), Agents, Commands);
     }
@@ -806,6 +806,8 @@ internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner
     }
     public AgentResult Default(AgentRequest request)
     {
+        if (request.Role == AgentRole.DesignSystem)
+            return new() { Summary = "Recorded fixture theme", DesignSystem = Theme("Minimalist", "navy") };
         if (request.Role == AgentRole.Architect && request.TaskId == "planning") return new() { Summary = "Plan ready", Plan = plan };
         if (request.Role == AgentRole.Architect && request.TaskId == "sprint-planning")
         {
@@ -843,6 +845,19 @@ internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner
         }
         return new() { Summary = "Test agent result (not a real LLM)", Approved = true };
     }
+
+    public static DesignProposal Theme(string style, string colors) => new()
+    {
+        StyleEvidence = style, ColorEvidence = colors,
+        Direction = "Katalog z wyróżnionym wyszukiwaniem.", Typography = "Inter 16/24", Layout = "Siatka 8 px",
+        Components = "Wspólny przycisk akcji", Accessibility = "Widoczny fokus",
+        Palette = new()
+        {
+            ["background"] = "#FFFFFF", ["surface"] = "#FAFAFA", ["text"] = "#121212",
+            ["primary"] = "#164064", ["onPrimary"] = "#FFFFFF", ["border"] = "#687580", ["focus"] = "#1921AB",
+            ["success"] = "#117755", ["warning"] = "#774400", ["error"] = "#A41020"
+        }
+    };
 
     public static LocalDeployment TestDeployment() => new()
     {

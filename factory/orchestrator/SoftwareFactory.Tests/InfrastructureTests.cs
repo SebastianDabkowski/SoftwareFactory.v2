@@ -56,6 +56,34 @@ public sealed class InfrastructureTests
     }
 
     [Fact]
+    public void ExclusiveProjectPathBlocksNewWritersButOrdinaryReadersCanCoexist()
+    {
+        using var f = new Fixture();
+        using (f.Store.HoldProjectPath("proj1", exclusive: true))
+        {
+            Assert.ThrowsAny<IOException>(() => f.Store.LockProject("proj1"));
+            Assert.ThrowsAny<IOException>(() => f.Store.LockStageRuntime("proj1"));
+            Assert.ThrowsAny<IOException>(() => new FeedbackInbox(f.Store).Submit("proj1", "task", "Test", "Test", null, null));
+        }
+        using var shared = f.Store.HoldProjectPath("proj1");
+        using var project = f.Store.LockProject("proj1");
+        using var stage = f.Store.LockStageRuntime("proj1");
+        Assert.ThrowsAny<IOException>(() => f.Store.HoldProjectPath("proj1", exclusive: true));
+    }
+
+    [Fact]
+    public void LateLockRequestsCannotRecreateADeletedProject()
+    {
+        using var f = new Fixture();
+        Assert.ThrowsAny<IOException>(() => f.Store.LockProject("removed"));
+        Assert.ThrowsAny<IOException>(() => f.Store.LockStageRuntime("removed"));
+        Assert.False(Directory.Exists(f.Store.ProjectPath("removed")));
+        using var deleting = f.Store.HoldProjectPath("removed", exclusive: true);
+        Assert.ThrowsAny<IOException>(() => f.Store.CreateProject("removed"));
+        Assert.False(Directory.Exists(f.Store.ProjectPath("removed")));
+    }
+
+    [Fact]
     public void StageRuntimeLockIsIndependentAndExclusive()
     {
         using var f = new Fixture();

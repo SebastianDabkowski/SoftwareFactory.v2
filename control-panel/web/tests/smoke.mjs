@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile, appendFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile, appendFile } from 'node:fs/promises';
 import { get, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -173,6 +173,7 @@ before(async () => {
     codeQuality: { enabled: true, agentEnabled: false, snykMode: 'disabled' } }));
   await mkdir(join(root, 'agents'));
   await writeFile(join(root, 'agents', 'developer.md'), '# Developer fixture\n');
+  await writeFile(join(root, 'agents', 'designsystem.md'), '# Design System fixture\n');
   await writeFile(join(root, 'agents', 'frontenddeveloper.md'), '# Frontend Developer fixture\n');
   const legacy = join(root, 'projects', 'sample-app', '.factory', 'history');
   await mkdir(legacy, { recursive: true });
@@ -241,7 +242,9 @@ after(async () => {
 });
 
 test('projects and reports require login, invites are single-use, admin can revoke access, and password change revokes sessions', async () => {
-  for (const path of ['/overview', '/evals?mode=online&days=7', '/projects/sample-app', '/projects/sample-app/stage-admin', '/projects/sample-app/code-quality', '/projects/sample-app/tasks/task-050/code-quality', '/admin/accounts', '/settings/snyk', '/admin/agent-models', '/admin/public-origin']) {
+  for (const path of ['/overview', '/evals?mode=online&days=7', '/projects/sample-app', '/projects/sample-app/stage-admin', '/projects/sample-app/code-quality',
+    '/projects/sample-app/fitness', '/projects/sample-app/fitness-policy', '/projects/sample-app/tasks/task-050/code-quality',
+    '/admin/accounts', '/settings/snyk', '/admin/agent-models', '/admin/public-origin']) {
     assert.equal((await rawFetch(api + '/api' + path, { headers: { 'X-Factory-Token': 'discarded-legacy-token' } })).status, 401);
   }
   assert.deepEqual(await (await rawFetch(api + '/api/auth/session')).json(), { account: null });
@@ -303,6 +306,7 @@ test('agent evals CLI replay arrives in the panel without mixing project or live
   for (const role of ['reviewer', 'qa']) await writeFile(join(root, 'agents', role + '.md'), 'Read-only fixture');
   execFileSync('dotnet', [cliDll, 'eval', '--root', root], { encoding: 'utf8' });
   const report = await (await fetch(api + '/api/evals?mode=test')).json();
+  assert.ok(report.roles.includes('DesignSystem'));
   assert.equal(report.partial, false);
   assert.equal(report.recent.length, 6);
   assert.equal(report.trend.reduce((total, day) => total + day.passed, 0), 6);
@@ -536,7 +540,7 @@ test('project requirements show owner, BA and task evidence in order on desktop 
           const panel = page.locator('.requirements-panel');
           await panel.waitFor();
           assert.equal(await page.locator('.project-grid + .goal + .requirements-panel + .kanban').count(), 1);
-          assert.equal(await page.locator('.kanban + .quality-panel + .scenario-report + .test-report + .stage-plan + .usage-panel').count(), 1);
+          assert.equal(await page.locator('.kanban + .quality-panel + .architecture + .scenario-report + .test-report + .stage-plan + .usage-panel').count(), 1);
           const scenarios = page.locator('.scenario-report');
           await scenarios.locator(':scope > summary').press('Enter');
           await scenarios.getByText('Brak wykonanych scenariuszy').waitFor();
@@ -586,6 +590,94 @@ test('project requirements show owner, BA and task evidence in order on desktop 
     delete state.business;
     assert.ok((await read()).every(row => !row.analysis));
   } finally { await rm(dirname(project), { recursive: true, force: true }); }
+});
+
+test('design system asks once, stores the operator answer and displays the generated guidelines separately from BA', async () => {
+  const name = 'design-sample';
+  const project = join(root, 'projects', name);
+  const statePath = join(project, '.factory', 'state.json');
+  const route = '/projects/' + name;
+  const endpoint = route + '/design-answer';
+  const details = async () => (await fetch(api + '/api' + route)).json();
+  const requestId = randomBytes(16).toString('hex');
+  const question = 'Jakich kolorów użyć? Możesz też napisać „wybierz za mnie”.';
+  const goal = 'Zbuduj minimalistyczny kalendarz.';
+  const answer = 'Turkus #009988 i granat';
+  const state = { name, goal, status: 'blocked', error: question,
+    business: { status: 'done', research: { context: '## Wizja projektu\nKalendarz wizyt.' } },
+    design: { question, requestId, status: 'pending', attempts: 1 } };
+  await mkdir(join(project, '.factory', 'history'), { recursive: true });
+  await writeFile(join(project, 'goal.md'), goal);
+  await writeFile(statePath, JSON.stringify(state));
+  let browser;
+  try {
+    const pending = await details();
+    assert.deepEqual(pending.designQuestion, { question, requestId });
+    assert.equal(pending.project.awaitingDesign, true);
+    assert.equal((await post(endpoint, { requestId, answer }, '')).status, 401);
+    assert.equal((await post(endpoint, { requestId, answer: '  ' })).status, 400);
+    assert.equal((await post(endpoint, { requestId, answer: 'x'.repeat(2001) })).status, 400);
+    assert.equal((await post(endpoint, { requestId: randomBytes(16).toString('hex'), answer })).status, 409);
+
+    // A non-interactive CLI invocation should finish without running a model or losing the question.
+    const job = await (await post(route + '/actions', { action: 'start', confirmExecution: true })).json();
+    const result = await until(async () => (await overview()).jobs.find(item => item.id === job.id), item => item && item.status !== 'running');
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.status, 'awaitingDesign');
+    let page;
+    if (process.env.PANEL_TEST_BROWSER === '1') {
+      const { chromium } = await import('playwright');
+      browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+      page = await browser.newPage({ viewport: { width: 390, height: 900 } });
+      page.setDefaultTimeout(8000);
+      await gotoAsAdmin(page, api + '/#' + route);
+      const form = page.getByRole('form', { name: 'Design system' });
+      await form.getByText(question).waitFor();
+      const start = page.getByRole('button', { name: 'Start sprintu' });
+      assert.equal(await start.isDisabled(), true);
+      const submit = form.getByRole('button', { name: 'Zapisz odpowiedź' });
+      assert.equal(await submit.isDisabled(), true);
+      await form.getByLabel('Twoja odpowiedź').fill('  ' + answer + '  ');
+      assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await form.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'design-question.png') });
+      await submit.click();
+      await form.waitFor({ state: 'detached' });
+      await page.getByText('Zapisano odpowiedź', { exact: true }).waitFor();
+      assert.equal(await start.isEnabled(), true);
+    } else {
+      assert.equal((await post(endpoint, { requestId, answer: '  ' + answer + '  ' })).status, 200);
+    }
+
+    assert.equal((await post(endpoint, { requestId, answer: 'Inny kolor' })).status, 409);
+    const saved = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.equal(saved.design.answer, answer);
+    assert.equal(saved.status, 'created');
+    assert.equal((await details()).designQuestion, null);
+    const description = '## Paleta kolorów\n\n- primary — #009988\n\n## Typografia\n\nKrój <b>Inter</b>.';
+    await writeFile(statePath, JSON.stringify({ ...saved, design: { ...saved.design, status: 'done', description } }));
+    const report = await details();
+    assert.equal(report.project.awaitingDesign, false);
+    assert.equal(report.requirements.find(area => area.key === 'designSystem').analysis, description);
+    assert.equal(report.requirements.find(area => area.key === 'vision').analysis, 'Kalendarz wizyt.');
+    if (page) {
+      await page.reload();
+      const panel = page.locator('.requirements-panel');
+      await panel.locator(':scope > summary').click();
+      await panel.getByRole('button', { name: /Design system/ }).click();
+      const design = panel.locator('#requirement-designSystem');
+      assert.match(await design.innerText(), /Agent Design System/);
+      assert.doesNotMatch(await design.innerText(), /Analiza BA/);
+      assert.equal(await design.locator('b').count(), 0);
+      assert.equal(await design.locator('.req-swatch rect').getAttribute('fill'), '#009988');
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await design.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'design-requirement.png') });
+    }
+  } finally {
+    await browser?.close();
+    await rm(project, { recursive: true, force: true });
+  }
 });
 
 test('Self Fix history exposes intervention details and counts old and new entries', async () => {
@@ -667,8 +759,11 @@ test('Self Fix history exposes intervention details and counts old and new entri
 test('overview, project history, and stale status without a live supervisor', async () => {
   const data = await overview();
   assert.deepEqual(data.agents.map(agent => agent.id).sort(), [
-    'architect', 'ba', 'codequality', 'deployer', 'developer', 'frontenddeveloper', 'loganalyst', 'qa', 'reviewer', 'selffix',
+    'architect', 'ba', 'codequality', 'deployer', 'designsystem', 'developer', 'frontenddeveloper', 'loganalyst', 'qa', 'reviewer', 'selffix',
   ]);
+  const design = data.agents.find(agent => agent.id === 'designsystem');
+  assert.equal(design.name, 'Design System');
+  assert.equal(design.hasDefinition, true);
   const frontend = data.agents.find(agent => agent.id === 'frontenddeveloper');
   assert.equal(frontend.hasDefinition, true);
   assert.deepEqual(frontend.profile, { provider: 'example', model: 'react-model', reasoning: 'medium', roleOverride: true });
@@ -721,6 +816,7 @@ test('code quality is available on the project and the measured task without exp
   const detail = await (await fetch(base)).json();
   assert.equal(detail.codeQuality.cSharpStatus, 'complete');
   assert.equal(detail.qualityOverview.compilerWarnings, 2);
+  assert.equal(detail.architecture, null, 'legacy quality reports do not fabricate measurements');
   assert.equal(detail.qualityOverview.projectReferences, 1);
   assert.deepEqual(detail.qualityOverview.metrics[0], { id: 'CQ001', maximum: 12, findings: 1 });
   assert.equal(detail.qualityOverview.verificationScope, 'history');
@@ -1535,6 +1631,7 @@ test('agent skills require admin access, enforce revisions and update immutable 
   assert.equal((await rawFetch(url + '/create', { method:'POST', headers: { Cookie:adminCookies.get(api), 'Content-Type':'application/json' }, body:'{}' })).status, 403);
   const before = await (await fetch(url)).json();
   assert.ok(before.roles.some(r => r.id === 'selffix'));
+  assert.ok(before.roles.some(r => r.id === 'designsystem'));
   const name = 'review-specs';
   const skill = { name, description:'Check each spec', instructions:'Read acceptance criteria.', roles:['qa','selffix'], enabled:true };
   const create = s => post(route + '/create', { name:s.name, revision:before.revision, skill:s });
@@ -1605,6 +1702,7 @@ test('agent model settings update factory defaults and role overrides without lo
     assert.equal(loaded.status, 200);
     const before = await loaded.json();
     assert.deepEqual(before.defaults, { provider: null, model: null, thinking: 'low' });
+    assert.ok(before.roles.some(role => role.id === 'designsystem'));
     assert.deepEqual(before.roles.find(role => role.id === 'frontenddeveloper').overrides,
       { provider: 'example', model: 'react-model', thinking: 'medium' });
     assert.equal(before.extra, undefined);
@@ -1717,6 +1815,9 @@ test('operator can refresh project quality without starting the app or rerunning
   let job = await created.json();
   await until(overview, value => value.jobs.some(item => item.id === job.id && item.status === 'succeeded'));
   assert.equal((await post(`/projects/${name}/actions`, { action: 'quality', confirmExecution: false })).status, 400);
+  const src = join(root, 'projects', name, 'src');
+  await writeFile(join(src, 'orders.ts'), "import './pricing';");
+  await writeFile(join(src, 'pricing.ts'), "export * from './orders';");
   const refresh = await post(`/projects/${name}/actions`, { action: 'quality', confirmExecution: true });
   assert.equal(refresh.status, 202);
   job = await refresh.json();
@@ -1726,6 +1827,18 @@ test('operator can refresh project quality without starting the app or rerunning
   assert.equal(record.project.runtime.status, 'stopped');
   assert.equal(record.codeQuality.cSharpStatus, 'notApplicable');
   assert.equal(record.qualityOverview.checks, 0);
+  assert.equal(record.architecture.history.length, 1);
+  assert.equal(record.fitness.source, 'baseline');
+  assert.ok(record.fitness.checks.length > 0);
+  assert.equal(record.fitness.history.length, 1);
+  assert.equal((await fetch(api + `/api/projects/${name}/fitness`)).status, 200);
+  assert.equal((await fetch(api + `/api/projects/${name}/fitness-policy`)).status, 200);
+  assert.equal(record.architecture.history[0].kind, 'web');
+  assert.equal(record.architecture.history[0].metrics.cyclicNodes, 2);
+  assert.deepEqual(record.architecture.analyses.find(a => a.kind === 'web').cycles[0].members.map(m => m.file),
+    ['src/orders.ts', 'src/pricing.ts']);
+  const report = await (await fetch(api + `/api/projects/${name}/code-quality`)).text();
+  assert.ok(report.includes('Grupy cykliczne: 1'));
   const history = await readFile(join(root, 'projects', name, '.factory', 'history', 'events.jsonl'), 'utf8');
   assert.ok(history.includes('code_quality.finished'));
   assert.ok(!history.includes('verification.started'));
@@ -1800,6 +1913,7 @@ test('project writes require a session, enabled controls, supported command and 
   const data = await (await fetch(readOnly + '/api/overview')).json();
   assert.equal(data.controlsEnabled, false);
   assert.equal((await post('/projects', {}, adminCookies.get(readOnly), readOnly)).status, 403);
+  assert.equal((await post('/projects/sample-app/design-answer', {}, adminCookies.get(readOnly), readOnly)).status, 403);
   assert.equal((await post('/projects', {}, '')).status, 401);
   assert.equal((await post('/projects', '{')).status, 400);
   assert.equal((await post('/projects', { name: '../outside', goal: 'no' })).status, 400);
@@ -1807,6 +1921,163 @@ test('project writes require a session, enabled controls, supported command and 
   assert.equal((await fetch(api + '/api/projects/no-consent')).status, 404);
   assert.equal((await post('/projects/sample-app/actions', { action: 'arbitrary', confirmExecution: true })).status, 400);
   assert.equal((await post('/projects/sample-app/actions', { action: 'start', confirmExecution: false })).status, 400);
+});
+
+async function seedDeletionProject(name) {
+  const project = join(root, 'projects', name);
+  const metadata = join(project, '.factory');
+  const statePath = join(metadata, 'state.json');
+  const displayName = 'Projekt do usunięcia ' + name;
+  const route = `/admin/projects/${name}/delete`;
+  const save = extra => writeFile(statePath, JSON.stringify({ name, status: 'created', ...extra }));
+  await mkdir(join(metadata, 'history'), { recursive: true });
+  await save({});
+  await writeFile(join(metadata, 'display-name.txt'), displayName);
+  const preview = async () => {
+    const response = await fetch(api + '/api' + route);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  return { project, metadata, statePath, displayName, route, save, preview };
+}
+
+async function deletionOperator(username) {
+  const { code } = await (await post('/admin/invite', {})).json();
+  const response = await post('/auth/register', { username, invite: code, password: randomBytes(24).toString('hex') }, '');
+  assert.equal(response.status, 200);
+  return response.headers.get('set-cookie').split(';')[0];
+}
+
+test('admin project deletion requires admin rights, enabled controls, CSRF and the exact technical ID', async () => {
+  const name = 'Delete-Auth';
+  const { displayName, route, preview, statePath } = await seedDeletionProject(name);
+  const initial = await readFile(statePath, 'utf8');
+  const plan = await preview();
+  assert.equal(plan.project, name);
+  assert.equal(plan.displayName, displayName);
+  assert.equal(plan.hasWorkspaces, false);
+  assert.match(plan.revision, /^[a-f0-9]{64}$/);
+  const body = { confirmation: name, revision: plan.revision };
+  const disabled = await openPanel(false);
+  const operator = await deletionOperator('delete-api-operator');
+  for (const [base, cookie, expected] of [[api, '', 401], [api, operator, 403], [disabled, adminCookies.get(disabled), 403]]) {
+    assert.equal((await rawFetch(base + '/api' + route, { headers: { Cookie: cookie } })).status, expected);
+    assert.equal((await post(route, body, cookie, base)).status, expected);
+  }
+  const noCsrf = await fetch(api + '/api' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal(noCsrf.status, 403);
+  for (const confirmation of ['', displayName, name.toLowerCase(), name + ' '])
+    assert.equal((await post(route, { ...body, confirmation })).status, 400);
+  assert.equal((await post(route, { confirmation: name })).status, 400);
+  assert.equal((await post(route, '{')).status, 400);
+  assert.equal((await fetch(api + '/api/admin/projects/invalid.id/delete')).status, 400);
+  assert.equal(await readFile(statePath, 'utf8'), initial);
+});
+
+test('admin project deletion rechecks the revision, active sprint and Dev and Stage status at confirmation', async () => {
+  const name = 'delete-busy';
+  const { metadata, route, save, preview, statePath } = await seedDeletionProject(name);
+  const body = { confirmation: name, revision: (await preview()).revision };
+  const conflict = async () => {
+    assert.equal((await fetch(api + '/api' + route)).status, 409);
+    assert.equal((await post(route, body)).status, 409);
+    assert.equal(JSON.parse(await readFile(statePath, 'utf8')).name, name);
+  };
+  for (const state of [{ status: 'running', activeSprintId: 'sprint-0001' }, { autoResumePending: true },
+    { runtime: { status: 'running' } }]) {
+    await save(state);
+    await conflict();
+  }
+  await save({});
+  const stage = join(metadata, 'stage-runtime.json');
+  await writeFile(stage, JSON.stringify({ project: name, runtime: { status: 'starting' }, services: [] }));
+  await conflict();
+  await rm(stage);
+  await save({ goal: 'Zmiana po wyświetleniu potwierdzenia.' });
+  assert.notEqual((await preview()).revision, body.revision);
+  assert.equal((await post(route, body)).status, 409);
+  assert.ok((await stat(statePath)).isFile());
+
+  // The root of a project workspace must not redirect deletion into another directory.
+  const workspace = join(root, 'workspaces', name);
+  const outside = join(root, 'delete-busy-neighbor');
+  await mkdir(dirname(workspace), { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(outside, 'keep.txt'), 'Keep');
+  const current = await preview();
+  await symlink(outside, workspace, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    assert.equal((await fetch(api + '/api' + route)).status, 409);
+    assert.equal((await post(route, { ...body, revision: current.revision })).status, 409);
+    assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'Keep');
+  } finally { await rm(workspace, { force: true }); }
+});
+
+test('admin project deletion rolls back workspaces and PostgreSQL metadata if Windows blocks the final move',
+  { skip: process.platform !== 'win32' }, async () => {
+    const name = 'delete-rollback';
+    const { project, route, preview, statePath } = await seedDeletionProject(name);
+    const workspace = join(root, 'workspaces', name);
+    const pg = join(root, '.secrets', 'postgres');
+    await mkdir(workspace, { recursive: true });
+    await mkdir(pg, { recursive: true, mode: 0o700 });
+    await writeFile(join(workspace, 'draft.txt'), 'Keep draft');
+    await writeFile(join(pg, name + '.bin'), 'Keep metadata');
+    await writeFile(join(project, 'held.txt'), 'Open file');
+    const { revision } = await preview();
+    const handle = await open(join(project, 'held.txt'), 'r');
+    try {
+      assert.equal((await post(route, { confirmation: name, revision })).status, 409);
+    } finally { await handle.close(); }
+    assert.equal(JSON.parse(await readFile(statePath, 'utf8')).name, name);
+    assert.equal(await readFile(join(workspace, 'draft.txt'), 'utf8'), 'Keep draft');
+    assert.equal(await readFile(join(pg, name + '.bin'), 'utf8'), 'Keep metadata');
+    assert.equal((await preview()).revision, revision);
+  });
+
+test('admin project deletion removes only the chosen project and workspaces, isolates database metadata and allows ID reuse', async () => {
+  const name = 'delete-api';
+  const { project, route, preview } = await seedDeletionProject(name);
+  const neighbor = await seedDeletionProject(name + '-other');
+  const workspace = join(root, 'workspaces', name);
+  const pg = join(root, '.secrets', 'postgres');
+  await mkdir(workspace, { recursive: true });
+  await mkdir(pg, { recursive: true, mode: 0o700 });
+  await writeFile(join(project, 'goal.md'), 'Old project');
+  await writeFile(join(workspace, 'draft.txt'), 'Old workspace');
+  await writeFile(join(neighbor.project, 'untouched.txt'), 'Keep');
+  await symlink(neighbor.project, join(workspace, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const secrets = [name + '.bin', name + '.stage.bin'];
+  for (const file of secrets) await writeFile(join(pg, file), 'fixture-' + file, { mode: 0o600 });
+  await writeFile(join(pg, name + '-other.bin'), 'Other project');
+  const plan = await preview();
+  assert.equal(plan.hasWorkspaces, true);
+  assert.equal(plan.hasDatabase, true);
+  const body = { confirmation: name, revision: plan.revision };
+  const result = await post(route, body);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { deleted: true, cleanupIncomplete: false });
+  assert.equal((await fetch(api + '/api/projects/' + name)).status, 404);
+  assert.equal((await fetch(api + '/api' + route)).status, 404);
+  assert.equal((await post(route, body)).status, 404);
+  assert.equal((await overview()).projects.some(item => item.name === name), false);
+  for (const path of [project, workspace, ...secrets.map(file => join(pg, file))])
+    await assert.rejects(stat(path), { code: 'ENOENT' });
+  assert.equal(await readFile(join(neighbor.project, 'untouched.txt'), 'utf8'), 'Keep');
+  assert.equal(await readFile(join(pg, name + '-other.bin'), 'utf8'), 'Other project');
+  const archived = await readdir(join(pg, 'deleted'), { recursive: true, withFileTypes: true });
+  const saved = await Promise.all(archived.filter(file => file.isFile()).map(file => readFile(join(file.parentPath, file.name), 'utf8')));
+  for (const file of secrets) assert.ok(saved.includes('fixture-' + file));
+
+  const create = await post('/projects', { name, goal: 'New project' });
+  assert.equal(create.status, 202);
+  const job = await create.json();
+  const recreated = await until(overview, data => data.jobs.some(item => item.id === job.id && item.status !== 'running'));
+  assert.equal(recreated.jobs.find(item => item.id === job.id).exitCode, 0);
+  assert.equal((await post(route, body)).status, 409);
+  assert.equal((await readFile(join(project, 'goal.md'), 'utf8')).trim(), 'New project');
 });
 
 test('manual workspace cleanup previews only old copies and preserves resumable work and project history', async () => {
@@ -1954,6 +2225,7 @@ test('real CLI create, background jobs, lock and activity correlation with a fak
   assert(!JSON.stringify(running.agents).includes('Wiarygodny'));
   const cleanup = `/projects/${name}/workspaces/cleanup`;
   assert.equal((await fetch(`${secondPanel}/api${cleanup}`)).status, 409);
+  assert.equal((await fetch(`${secondPanel}/api/admin/projects/${name}/delete`)).status, 409);
   assert.equal((await post(cleanup, { previewId: '0'.repeat(64), confirmDelete: true }, adminCookies.get(secondPanel), secondPanel)).status, 409);
   assert.equal((await post(`/projects/${name}/actions`, { action: 'start', confirmExecution: true })).status, 409);
   const finished = await until(overview, d => d.jobs.some(j => j.id === job.id && j.status === 'failed'));
@@ -2548,6 +2820,56 @@ test('admin can rename a project in the panel without changing its link', { skip
   } finally { await browser.close(); }
 });
 
+test('admin project deletion hides the control for operators and confirms removal on a phone', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'delete-ui';
+  const { displayName, statePath } = await seedDeletionProject(name);
+  const url = `${api}/#/projects/${name}`;
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const operator = await browser.newPage();
+    const [key, value] = (await deletionOperator('delete-ui-operator')).split('=');
+    await operator.context().addCookies([{ name: key, value, domain: new URL(api).hostname, path: '/api', httpOnly: true, sameSite: 'Strict' }]);
+    await operator.goto(url);
+    await operator.getByRole('heading', { name: displayName, exact: true }).waitFor();
+    const button = { name: 'Usuń projekt', exact: true };
+    assert.equal(await operator.getByRole('button', button).count(), 0);
+    await operator.close();
+
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await gotoAsAdmin(page, url);
+    const open = page.getByRole('button', button);
+    const dialog = page.getByRole('dialog', button);
+    const input = dialog.getByLabel('Identyfikator projektu', { exact: true });
+    const submit = dialog.getByRole('button', { name: 'Usuń trwale' });
+    await open.click();
+    await input.fill(displayName);
+    assert.ok(await submit.isDisabled());
+    await input.fill(name);
+    assert.ok(await submit.isEnabled());
+    await dialog.getByRole('button', { name: 'Anuluj' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.ok((await stat(statePath)).isFile());
+    await open.click();
+    await input.waitFor();
+    assert.equal(await input.inputValue(), '');
+    assert.ok(await submit.isDisabled());
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await input.fill(name);
+    if (process.env.PANEL_TEST_SCREENSHOTS)
+      await dialog.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'delete-project-390.png') });
+    await submit.click();
+    await page.waitForURL(`${api}/#/projects`);
+    await page.getByText('Usunięto projekt', { exact: true }).waitFor();
+    const removed = page.locator(`a[href="#/projects/${name}"]`);
+    await removed.first().waitFor({ state: 'detached' });
+    await page.reload();
+    await page.getByRole('searchbox', { name: 'Szukaj projektu' }).waitFor();
+    assert.equal(await removed.count(), 0);
+    await assert.rejects(stat(statePath), { code: 'ENOENT' });
+  } finally { await browser.close(); }
+});
+
 test('sprint names use archived labels without changing state or overriding planned names', async () => {
   const name = 'archived-sprints';
   const dir = join(root, 'projects', name, '.factory');
@@ -2739,9 +3061,234 @@ test('quality collapses by keyboard and Snyk lists severity counts by project on
     assert.ok(await quality.getByRole('button', { name: 'Zgłoś błąd' }).isVisible());
     await toggle.click();
     await table.waitFor();
+    await checkMetricHelp(page, quality.getByRole('button', { name: /Wyjaśnij.*Przekroczenia progów/ }), /limitów metryk Roslyn/, 'keyboard');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   } finally { await browser.close(); }
 });
+
+async function checkMetricHelp(page, button, expected, input, screenshotName) {
+  const tip = page.getByRole('tooltip');
+  if (input === 'touch') await button.tap();
+  else if (input === 'keyboard') await button.focus();
+  else await button.hover();
+  await tip.waitFor();
+  assert.equal(await button.getAttribute('aria-describedby'), await tip.getAttribute('id'));
+  assert.match(await tip.innerText(), expected);
+  assert.ok(await tip.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+  }), 'metric description stays within the viewport');
+  if (screenshotName && process.env.PANEL_TEST_SCREENSHOTS)
+    await page.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, screenshotName) });
+  if (input === 'touch') await page.touchscreen.tap(1, 1);
+  else if (input === 'keyboard') await page.keyboard.press('Escape');
+  else await page.mouse.move(1, 1);
+  await tip.waitFor({ state: 'hidden' });
+  assert.equal(await button.getAttribute('aria-describedby'), null);
+}
+
+test('architecture dashboard matches the published report and separates C# trends from partial web analysis', async () => {
+  const name = 'architecture-dashboard';
+  const project = join(root, 'projects', name);
+  const dashboardPath = join(project, '.factory', 'history', 'architecture.json');
+  const quality = join(project, 'docs', 'quality');
+  const at = new Date().toISOString();
+  await mkdir(dirname(dashboardPath), { recursive: true });
+  await mkdir(quality, { recursive: true });
+  await writeFile(join(project, '.factory', 'state.json'), JSON.stringify({ name, status: 'created',
+    codeQuality: { path: 'docs/quality/code-quality.md', at, findings: 0, compilerErrors: 0, highlights: [], cSharpStatus: 'complete' } }));
+  await writeFile(join(quality, 'code-quality.json'), JSON.stringify({ at, projects: [{ path: 'src/Orders.csproj', references: [] }] }));
+
+  const metrics = { nodes: 48, edges: 91, cyclicGroups: 1, cyclicNodes: 2, highFanOut: 1, maxFanOut: 9, maxFanIn: 13 };
+  const orders = { name: 'global::Orders.OrderService', file: 'src/Orders/OrderService.cs', line: 12, fanIn: 4, fanOut: 9 };
+  const prices = { name: 'global::Orders.PricingService', file: 'src/Orders/PricingService.cs', line: 8, fanIn: 13, fanOut: 3 };
+  const analyses = [
+    { kind: 'csharp', status: 'complete', metrics, unresolved: 0, limitations: [],
+      cycles: [{ size: 2, members: [orders, prices] }], outgoing: [orders, prices], incoming: [prices, orders] },
+    { kind: 'web', status: 'partial', unresolved: 1, limitations: ['Nie udało się rozpoznać jednego importu.'],
+      metrics: { nodes: 3, edges: 0, cyclicGroups: 0, cyclicNodes: 0, highFanOut: 0, maxFanOut: 0, maxFanIn: 0 },
+      cycles: [], outgoing: [], incoming: [] },
+  ];
+  const history = [5, 6, 4, 2].map((cyclicNodes, i) => ({
+    at: new Date(Date.parse(at) - (3 - i) * 86400000).toISOString(), kind: 'csharp',
+    metrics: { ...metrics, cyclicNodes, maxFanOut: 12 - i },
+  }));
+  const dashboard = { at, fanOutThreshold: 8, analyses, history, historyPartial: false };
+  const read = async () => {
+    const response = await fetch(api + '/api/projects/' + name);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  await writeFile(dashboardPath, JSON.stringify({ ...dashboard, at: history[0].at }));
+  assert.equal((await read()).architecture, null, 'never mix different report versions');
+  await writeFile(dashboardPath, JSON.stringify(dashboard));
+  const detail = await read();
+  assert.equal(detail.qualityOverview.projects, 1);
+  assert.deepEqual(detail.architecture.analyses, analyses);
+  assert.deepEqual(detail.architecture.history.map(point => point.metrics.cyclicNodes), [5, 6, 4, 2]);
+
+  if (process.env.PANEL_TEST_BROWSER !== '1') return;
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const [view, width, height] of [['desktop', 1440, 960], ['mobile', 390, 844]]) {
+      const mobile = view === 'mobile';
+      const page = await browser.newPage({ viewport: { width, height }, hasTouch: mobile });
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, `${api}/#/projects/${name}`);
+      const qualityPanel = page.getByRole('region', { name: 'Jakość kodu projektu' });
+      const panel = page.getByRole('region', { name: 'Architektura projektu' });
+      const csharp = panel.getByRole('button', { name: 'Klasy C#' });
+      const web = panel.getByRole('button', { name: 'Moduły JS/TS' });
+      const trend = panel.getByLabel('Metryka trendu');
+      const summary = panel.locator('summary').filter({ hasText: /^Historia pomiarów/ });
+      await panel.getByRole('heading', { name: 'Architektura projektu' }).waitFor();
+      assert.equal(await qualityPanel.locator('.architecture').count(), 0);
+      await qualityPanel.getByRole('button', { name: 'Jakość kodu projektu' }).click();
+      assert.equal(await csharp.getAttribute('aria-pressed'), 'true');
+      assert.equal(await web.getAttribute('aria-pressed'), 'false');
+      const cards = panel.locator('.arch-metrics > div');
+      const info = (hasText, hasNotText) => cards.filter({ hasText, hasNotText }).getByRole('button');
+      assert.equal(await cards.getByRole('button').count(), 4);
+      await info(/Grupy cykliczne/).waitFor();
+      assert.equal(await trend.inputValue(), 'cyclicNodes');
+      await panel.getByText('4 → 2', { exact: true }).waitFor();
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await panel.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'architecture-' + view + '.png') });
+      await checkMetricHelp(page, info(/Efferent Coupling/i), /fan-out/i, mobile ? 'touch' : 'hover', `architecture-help-${width}.png`);
+      await checkMetricHelp(page, info(/Afferent Coupling/i), /fan-in/i, mobile ? 'touch' : 'keyboard');
+      await checkMetricHelp(page, info(/\bCe\b/, /Efferent Coupling/i),
+        new RegExp('\\b' + dashboard.fanOutThreshold + '\\b'), mobile ? 'touch' : 'hover');
+      await trend.selectOption('maxFanOut');
+      assert.equal(await trend.inputValue(), 'maxFanOut');
+      await checkMetricHelp(page, panel.locator('.arch-trend h4 .metric-info'), /fan-out/, mobile ? 'touch' : 'hover');
+      await panel.getByText('10 → 9', { exact: true }).waitFor();
+      const files = panel.locator('summary').filter({ hasText: 'Pliki i zależności' });
+      await files.click();
+      await panel.getByText('src/Orders/OrderService.cs:12', { exact: true }).first().waitFor();
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await files.click();
+      await summary.click();
+      assert.ok(await summary.evaluate(el => el.parentElement.open));
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await summary.click();
+      await trend.selectOption('cyclicNodes');
+      await web.click();
+      await panel.getByText('Pomiar częściowy', { exact: true }).waitFor();
+      assert.equal(await trend.count(), 0, 'partial web measurements are not compared to C#');
+      await checkMetricHelp(page, info(/Efferent Coupling/i), /plików/, mobile ? 'touch' : 'hover');
+      assert.equal(await web.getAttribute('aria-pressed'), 'true');
+      assert.equal(await csharp.getAttribute('aria-pressed'), 'false');
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await csharp.click();
+      await panel.getByText('Pomiar częściowy', { exact: true }).waitFor({ state: 'hidden' });
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+test('fitness dashboard separates rules, module analytics, DSM and change history on phone and desktop',
+  { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+    const data = await (await fetch(api + '/api/projects/sample-app')).json();
+    const at = new Date().toISOString();
+    const modules = [
+      ['Orders', 35, 2, 1, .333, .28, .387, .7, 9, 21, 9, 1],
+      ['Payments', 19, 1, 2, .667, .37, .037, .76, 8, 19, 6, 1],
+      ['Pricing', 22, 1, 0, 0, .8, .2, 1, 11, 12, 0, null],
+      ['Storefront', 8, 0, 1, 1, null, null, .63, null, 5, 3, null],
+    ].map(([name, size, ca, ce, instability, abstractness, distance, cohesion, publicApi, internalEdges, externalEdges, cycle]) =>
+      ({ name, size, ca, ce, instability, abstractness, distance, cohesion, publicApi, internalEdges, externalEdges, cycle, path: 'src/' + name }));
+    const links = [['Orders','Payments',9,true], ['Payments','Orders',4,false], ['Payments','Pricing',2,false], ['Storefront','Orders',3,false]]
+      .map(([from, to, count, stableViolation]) => ({ from, to, count, stableViolation, file: 'src/' + from + '/Checkout.cs', line: 42 }));
+    const checks = [
+      ['FF-01', 'Brak cykli między modułami', 'FAIL', 'error', 'Brak grup cyklicznych', '1 grupa', 'Orders ↔ Payments', 'Wydziel współdzielony kontrakt.'],
+      ['FF-02', 'Ograniczony dostęp do infrastruktury', 'WARNING', 'warning', 'Bez zależności od EF Core', '2 odwołania', 'Orders', null],
+      ['FF-03', 'Czas odpowiedzi P95', 'NOT MEASURED', 'warning', 'Poniżej 300 ms', null, null, 'Potrzebny jest pomiar z aplikacji.'],
+      ['FF-04', 'Zasięg propagacji zmian', 'PASS', 'warning', 'Do 70%', '58%', null, null],
+      ['FF-05', 'Stabilność warstwy domenowej', 'PASS', 'warning', 'I ≤ 0,5', '0,33', null, null],
+      ['FF-06', 'Odległość od Main Sequence', 'PASS', 'warning', 'D ≤ 0,7', '0,387', null, null],
+    ].map(([id,title,status,severity,expectation,actual,evidence,advice]) => ({ id,title,status,severity,expectation,actual,evidence,advice,kind:'check' }));
+    data.architecture = null;
+    data.fitness = {
+      at, sprintId: 'sprint-006', source: 'architect', score: 60, violations: 2, newViolations: 1, checks, limitations: [],
+      newDependencies: 1, removedDependencies: 0, driftExamples: ['+ Orders → Payments'],
+      history: [40,60,40,60,80,60].map((score, i) => ({
+        at: new Date(Date.parse(at) - (5-i) * 86400000).toISOString(), sprintId: 'sprint-00' + (i + 1), score, passed: score / 20,
+        measured: 5, total: 6, violations: 5 - score / 20, newViolations: i ? 1 : null, outcomes: { 'FF-01': i === 5 ? 'FAIL' : 'PASS' },
+        cyclicGroups: i === 5 ? 1 : 0, stableViolations: 1, churn: i * 20, reworkRate: .1,
+      })),
+      structure: { modules, links, status: 'complete', cyclicGroups: 1, cyclicModules: 2, stableViolations: 1, density: .333, propagationCost: .583, depth: 2, limitations: [] },
+      evolution: { status: 'partial', tasks: 18, churnTasks: 5, added: 547, deleted: 146, changeImpact: 2.4, reworkRate: .109, defectDensity: null,
+        files: [{ file: 'src/Orders/OrderService.cs', changes: 8, complexity: 3, hotspot: 24 },
+          { file: 'src/Payments/CheckoutService.cs', changes: 5, complexity: 11, hotspot: 55 }],
+        temporalCoupling: [{ first: 'Orders', second: 'Payments', sharedTasks: 6, coupling: .6 }],
+        limitations: ['Nie wszystkie starsze zadania zawierają liczbę zmienionych linii.'] },
+    };
+    const { chromium } = await import('playwright');
+    const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+    try {
+      for (const width of [1440,390]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 1440 ? 'dark' : 'light' });
+        const errors = [];
+        page.on('pageerror', e => errors.push(e.message));
+        page.setDefaultTimeout(7500);
+        await page.route('**/api/projects/sample-app', route => route.fulfill({ json: data }));
+        await gotoAsAdmin(page, api + '/#/projects/sample-app');
+        const panel = page.getByRole('region', { name: 'Architektura projektu' });
+        const button = name => panel.getByRole('button', { name, exact: true });
+        const check = async step => {
+          assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), step);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), step);
+          if (process.env.PANEL_TEST_SCREENSHOTS)
+            await panel.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'fitness-' + step + '-' + width + '.png') });
+        };
+        await panel.getByText('Ocena architektury', { exact: true }).waitFor();
+        await check('rules');
+        await panel.locator('summary').filter({ hasText: 'Historia ocen' }).click();
+        await panel.getByRole('columnheader', { name: 'Code churn' }).waitFor();
+        await panel.locator('summary').filter({ hasText: 'Historia ocen' }).click();
+        await panel.locator('summary').filter({ hasText: 'Przykłady zmian' }).click();
+        await panel.getByText('+ Orders → Payments', { exact: true }).waitFor();
+        await panel.locator('summary').filter({ hasText: 'Przykłady zmian' }).click();
+        await button('Błąd · 1').click();
+        assert.equal(await panel.locator('.fitness-checks > details').count(), 1);
+        await panel.locator('.fitness-checks summary').click();
+        await panel.getByText('Wydziel współdzielony kontrakt.', { exact: true }).waitFor();
+        await panel.getByText('sprint-006 · FAIL', { exact: true }).waitFor();
+        await button('Brak pomiaru · 1').click();
+        await panel.locator('.fitness-checks summary').click();
+        await panel.getByText('Brak danych do oceny', { exact: true }).waitFor();
+        await button('Moduły').click();
+        await panel.getByRole('button', { name: /^Payments · A/ }).click();
+        assert.equal(await panel.getByLabel('Wybrany moduł', { exact: true }).inputValue(), 'Payments');
+        await check('modules');
+        const table = panel.getByRole('region', { name: 'Metryki modułów' });
+        for (const [label, expected] of [['Ca', /Afferent Coupling/i], ['Ce', /Efferent Coupling/i]]) {
+          const field = table.getByRole('columnheader').filter({ hasText: label });
+          await checkMetricHelp(page, field.getByRole('button'), expected, 'hover');
+        }
+        await panel.getByLabel('Wybrany moduł', { exact: true }).selectOption('Storefront');
+        await panel.getByText('Do pokazania punktu', { exact: false }).waitFor();
+        await button('Macierz DSM').click();
+        await button('Payments → Pricing · 2').click();
+        await panel.getByText('src/Payments/Checkout.cs:42', { exact: true }).waitFor();
+        await check('matrix');
+        await button('Ewolucja').click();
+        await panel.getByLabel('Sortowanie plików').selectOption('hotspot');
+        assert.match(await panel.getByRole('region', { name: 'Zmiany plików' }).locator('tbody tr').first().innerText(), /CheckoutService/);
+        await panel.getByText('Orders ↔ Payments', { exact: true }).waitFor();
+        await check('evolution');
+        await button('Klasy i pliki').click();
+        await panel.getByText('Brak pomiaru klas i plików', { exact: false }).waitFor();
+        await button('Architektura projektu').press('Enter');
+        await button('Fitness functions').waitFor({ state: 'hidden' });
+        assert.equal(await page.getByRole('button', { name: 'Jakość kodu projektu' }).getAttribute('aria-expanded'), 'true');
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    } finally { await browser.close(); }
+  });
 
 test('agent communication uses journal metadata, supports replay and respects reduced motion', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
@@ -2767,7 +3314,7 @@ test('agent communication uses journal metadata, supports replay and respects re
     await map.getByText('Nowa wiadomość').waitFor();
     await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
     await map.getByText('QA → Reviewer').waitFor();
-    assert.equal(await map.locator('.travel .pulse').count(), 2);
+    assert.equal(await map.locator('.travel .pulse').count(), 1);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await map.locator('.travel').waitFor({ state: 'detached' });
     await map.getByRole('button', { name: 'Historia wiadomości' }).click();
@@ -2790,6 +3337,7 @@ test('agent communication counts concurrent work per project and honors pause an
     for (const agent of data.agents) {
       agent.hasDefinition = true;
       agent.invocations = agent.id === 'developer' ? [call('sample-app', 'task-051'), call('other-app', 'task-052')]
+        : agent.id === 'designsystem' ? [call('sample-app', 'design-system')]
         : agent.id === 'qa' ? [call('sample-app', 'task-050')] : [];
     }
     data.selfFix = { phase: 'repairing', mode: 'repair', project: 'sample-app', sprint: 'sprint-0002', task: 'task-001',
@@ -2809,24 +3357,61 @@ test('agent communication counts concurrent work per project and honors pause an
     };
     const motion = () => map.evaluate(el => el.getAnimations({ subtree: true })
       .filter(anim => anim.playState === 'running' && anim.effect.getTiming().iterations === Infinity).length);
-    await check(4, 3);
+    await check(5, 4);
+    assert.equal(await map.locator('.map-toolbar .factory-core .map-active-count').count(), 1);
+    assert.equal(await map.locator('.map-plot .factory-core').count(), 0);
+    const mappedRoles = await map.locator('.agent-node').evaluateAll(nodes => nodes.map(node => node.dataset.role));
+    assert.deepEqual(mappedRoles.sort(), data.agents.map(agent => agent.id).sort());
+    assert.equal(mappedRoles.length, 11);
+    assert.ok(await map.locator('.flow-link').count() > 0);
+    assert.ok(await map.locator('.flow-stage:visible').count() > 0);
+    assert.equal(await workers.filter({ hasText: 'Design System' }).count(), 1);
     const developer = workers.filter({ has: page.getByText('Developer', { exact: true }) });
     assert.match(await developer.locator('.node-activity').textContent(), /^Pracuje\s*×\s*2$/);
     await until(motion, count => count > 0);
-    for (const [width, colorScheme] of [[1440, 'light'], [1040, 'light'], [768, 'dark'], [320, 'dark'], [390, 'dark']]) {
+    for (const [width, colorScheme] of [[1920, 'dark'], [1440, 'light'], [1040, 'light'], [768, 'dark'], [320, 'dark'], [390, 'dark']]) {
       await page.setViewportSize({ width, height: 960 });
       await page.emulateMedia({ colorScheme });
       await page.evaluate(() => document.fonts.ready);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-      await until(() => map.locator('.map-plot').evaluate(plot => {
-        const rect = plot.getBoundingClientRect();
-        const core = plot.querySelector('.factory-core').getBoundingClientRect();
-        return [...plot.querySelectorAll('.agent-node')].every(node => {
+      await until(() => map.evaluate(region => {
+        const plot = region.querySelector('.map-plot');
+        const frame = plot.getBoundingClientRect();
+        const core = region.querySelector('.factory-core').getBoundingClientRect();
+        if (!core.width || !core.height || core.bottom > frame.top + 1) return 'Counter overlaps the flow';
+        const architect = plot.querySelector('[data-role="architect"]').getBoundingClientRect();
+        if (Math.abs(architect.left + architect.width / 2 - frame.left - frame.width / 2) > 1)
+          return 'Architect should be centered';
+        const occupied = [...plot.querySelectorAll('.flow-stage')].map(stage =>
+          ({ label: stage.textContent, other: stage.getBoundingClientRect() }));
+        for (let i = 1; i < occupied.length; i++) {
+          const prev = occupied[i - 1].other, next = occupied[i].other;
+          if (plot.classList.contains('compact-plot') ? next.top <= prev.bottom : next.left <= prev.right)
+            return 'Stages overlap or are out of sequence';
+        }
+        for (const node of plot.querySelectorAll('.agent-node')) {
+          const role = node.dataset.role;
           const box = node.getBoundingClientRect();
-          return box.top >= rect.top && box.bottom <= rect.bottom
-            && (box.right <= core.left || box.left >= core.right || box.bottom <= core.top || box.top >= core.bottom);
-        });
-      }), Boolean);
+          if (role !== 'architect' && box.top <= architect.top) return role + ' should be below Architect';
+          const parts = ['.node-avatar', '.node-name'];
+          if (node.classList.contains('is-working')) parts.push('.node-activity');
+          for (const selector of parts) {
+            const part = node.querySelector(selector);
+            const rect = part.getBoundingClientRect();
+            const label = role + ' ' + selector;
+            if (!rect.width || !rect.height || !part.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+              || (selector !== '.node-avatar' && (!part.textContent.trim() || part.scrollWidth > part.clientWidth + 1)))
+              return label + ' is hidden or truncated';
+            if (rect.left < frame.left - 1 || rect.top < frame.top - 1 || rect.right > frame.right + 1 || rect.bottom > frame.bottom + 1)
+              return label + ' exceeds the plot at width ' + innerWidth;
+            const collision = occupied.find(({ other }) => rect.left < other.right && rect.right > other.left
+              && rect.top < other.bottom && rect.bottom > other.top);
+            if (collision) return label + ' overlaps ' + collision.label + ' at width ' + innerWidth;
+            occupied.push({ label, other: rect });
+          }
+        }
+        return null;
+      }), issue => issue === null);
       if (process.env.PANEL_MAP_PREVIEW) {
         await map.screenshot({ path: join(process.env.PANEL_MAP_PREVIEW, 'agents-' + width + '.png') });
       }
@@ -2834,7 +3419,7 @@ test('agent communication counts concurrent work per project and honors pause an
     await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
     await until(motion, count => count === 0);
     await project.selectOption('sample-app');
-    await check(3, 3);
+    await check(4, 4);
     assert.equal(await developer.locator('.node-activity').textContent(), 'Pracuje');
     await project.selectOption('other-app');
     await check(1, 1);
@@ -2846,7 +3431,7 @@ test('agent communication counts concurrent work per project and honors pause an
     await page.setViewportSize({ width: 1440, height: 960 }); // The manual refresh button is desktop-only.
     data.selfFix.updatedAt = new Date(Date.now() - 86_400_000).toISOString();
     await page.getByRole('button', { name: 'Odśwież dane' }).click();
-    await check(3, 2);
+    await check(4, 3);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await until(motion, count => count === 0);
     for (const agent of data.agents) agent.invocations = [];
@@ -2854,6 +3439,23 @@ test('agent communication counts concurrent work per project and honors pause an
     await check(0, 0);
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await until(motion, count => count > 0);
+
+    // On a phone the Architect's work badge must clear the first stage even during a replay.
+    data.agents.find(agent => agent.id === 'architect').invocations = [call('sample-app', 'planning')];
+    data.communications = [{ id: 'to-architect', from: 'designsystem', to: 'architect',
+      project: 'sample-app', taskId: 'planning', at: now }];
+    await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await check(1, 1);
+    await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await map.locator('.compact-plot .travel .pulse').waitFor();
+    const badge = await map.locator('[data-role="architect"] .node-activity').boundingBox();
+    const first = await map.locator('.flow-stage').first().boundingBox();
+    assert.ok(badge.y + badge.height < first.y);
+    await map.getByRole('button', { name: /Architect · Pracuje/ }).click();
+    await map.locator('.node-detail').getByText('Architect', { exact: true }).waitFor();
+    await map.getByRole('button', { name: 'Zamknij szczegóły agenta' }).click();
+    await map.locator('.node-detail').waitFor({ state: 'detached' });
   } finally { await browser.close(); }
 });
 
@@ -2892,7 +3494,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();
@@ -3018,6 +3620,11 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
       await page.getByRole('navigation').getByRole('link', { name: 'Agenty' }).click();
       await page.getByRole('heading', { name: 'Agenty', exact: true, level: 1 }).waitFor();
+      await page.getByRole('heading', { name: 'Design System', exact: true }).waitFor();
+      const designNode = page.getByRole('button', { name: /^Design System · / });
+      await designNode.click();
+      await page.locator('.node-detail').getByText('Design System', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Zamknij szczegóły agenta' }).click();
       const developer = page.locator('.agent').filter({ has: page.getByRole('heading', { name: 'Developer', exact: true }) });
       await developer.getByText('Brak aktywności', { exact: true }).waitFor();
       assert.deepEqual(await developer.locator('h3, .badge, .agent-description').allTextContents(), ['Developer', 'Brak aktywności', 'Backend, integracje i zadania przekrojowe']);

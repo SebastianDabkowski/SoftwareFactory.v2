@@ -10,6 +10,7 @@ public static class PlanValidator
 
     internal static void ValidateOutline(FactoryPlan plan)
     {
+        plan.Fitness?.Validate();
         if (string.IsNullOrWhiteSpace(plan.Architecture) || plan.Tasks is not { Count: > 0 and <= 100 })
             throw new InvalidDataException("A plan requires architecture and 1-100 tasks.");
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -19,7 +20,9 @@ public static class PlanValidator
                 || task.DependsOn is null || task.DependsOn.Any(string.IsNullOrWhiteSpace))
                 throw new InvalidDataException("A plan requires a task ID, title and valid dependencies for every task.");
             FactoryStore.ValidateId(task.Id);
-            if (task.Id.Equals("business", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("deployment", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("sprint-planning", StringComparison.OrdinalIgnoreCase))
+            if (task.Id.Equals("business", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("deployment", StringComparison.OrdinalIgnoreCase)
+                || task.Id.Equals("sprint-planning", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("design-system", StringComparison.OrdinalIgnoreCase)
+                || task.Id.Equals("fitness-policy", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Reserved stage identifier: {task.Id}");
             if (!ids.Add(task.Id)) throw new InvalidDataException($"Duplicate task: {task.Id}");
         }
@@ -75,7 +78,7 @@ public static class PlanValidator
     internal static bool IsImportSource(string path) => path == path.Trim('/') && !path.Split('/').Any(p => p is "." or "" or "..")
         && !path.Any(c => char.IsControl(c) || c is ':' or '\\')
         && !PathsOverlap(path, "goal.md") && !PathsOverlap(path, ".factory") && !PathsOverlap(path, ".pi") && !PathsOverlap(path, ".git")
-        && !PathsOverlap(path, "docs/quality") && !PathsOverlap(path, "docs/feedback-images")
+        && !PathsOverlap(path, "docs/quality") && !PathsOverlap(path, FitnessPolicy.ReportPath) && !PathsOverlap(path, "docs/feedback-images")
         && !PathsOverlap(path, "docs/tasks") && !PathsOverlap(path, "docs/architecture.md") && !FactoryMetadata.IsSprintCommunicationPath(path)
         && !PathsOverlap(path, "docs/goal.md") && !PathsOverlap(path, "docs/business") && !PathsOverlap(path, "docs/sprints");
 

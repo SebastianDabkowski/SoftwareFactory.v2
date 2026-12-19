@@ -55,6 +55,8 @@ public sealed partial class FactoryOrchestrator
                 throw new InvalidOperationException("Deployment infrastructure/interruption requires explicit --retry-failed.");
             if (!await CheckKnownQaDockerBlockAsync(state, state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id)), journal, ct))
                 return state;
+            if (!automaticDeploymentRecovery && state.Plan.Tasks.Any(t => t.Status != WorkStatus.Done && HasFrontend(t))
+                && !await EnsureDesignAsync(state, journal, retryInterrupted, ct)) return state;
 
             // Late tickets against an accepted task reopen that task, not unrelated completed work.
             foreach (var task in state.Plan.Tasks.Where(t => t.Status == WorkStatus.Done
@@ -113,6 +115,9 @@ public sealed partial class FactoryOrchestrator
                 store.Save(state);
                 return state;
             }
+            // Refinement may have added the project's first frontend task from owner feedback.
+            if (state.Plan.Tasks.Any(t => selected.Contains(t.Id) && HasFrontend(t))
+                && !await EnsureDesignAsync(state, journal, retryInterrupted, ct)) return state;
             await ApproveSelfFixRepairsAsync(state, state.Plan.Tasks.Where(t => selected.Contains(t.Id)), journal, ct);
             var sprint = SprintPlanner.Begin(state, selected);
             sprint.AutomaticDeploymentRecovery = automaticDeploymentRecovery;
@@ -242,6 +247,7 @@ public sealed partial class FactoryOrchestrator
             }
             finally
             {
+                await CompleteSprintFitnessAsync(project, sprint.Id, journal, ct);
                 journal.SprintId = null;
                 onActivity?.Invoke($"Raport sprintu: docs/summary-sprint{sprint.Number}.md | wersja {sprint.Report?.Version.Version ?? "brak"}");
             }

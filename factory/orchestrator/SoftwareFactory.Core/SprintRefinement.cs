@@ -42,6 +42,7 @@ public sealed partial class FactoryOrchestrator
         });
         var result = await new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null).ExecuteAsync(AgentRole.Architect, "sprint-planning", workspace.Root,
             "Refine the NEXT sprint, read-only. Do not rewrite architecture, accepted tasks or global verification. "
+            + (inputPlan.Fitness == null ? FitnessPolicy.RequestTag + ". This existing project needs a top-level fitness policy. " : "Preserve the existing fitness policy. ")
             + "Select a coherent observable USER OUTCOME (a small vertical slice: needed API + UI + tests), not an arbitrary count of tasks. "
             + "MaxTasks is a hard safety ceiling, not a target to fill. Respect dependency closure. "
             + $"Within this outcome, select independent ready work together for up to {options.DeveloperCapacity} concurrent developers. "
@@ -58,10 +59,16 @@ public sealed partial class FactoryOrchestrator
             + "Use FeedbackHistory to interpret answers to earlier needsClarification decisions; it is context, not a request to schedule acknowledged notes again. Full receipts can be read at ReportPath when excerpts are insufficient. "
             + "Cover EVERY note exactly once. Accepted decisions must link unfinished/new tasks; alreadyDone needs concrete code/test evidence. Every new task must be linked to an accepted note. "
             + "When no notes, return newTasks=[],feedbackDecisions=[]. When the backlog is fully done and feedback needs no work, taskIds=[] is allowed. "
+            + state.Design.Context
             + "Provide the goal, demonstration and explanations in Polish.\nINPUT_JSON:\n" + Json.Serialize(input), ct,
             feedbackImages: PanelFeedback.ImagesFor(store, state.Name, input.Notes));
         var proposal = result.SprintProposal ?? throw new InvalidDataException("Architect must return sprintProposal for sprint refinement.");
         var candidate = ValidateSprintProposal(state, proposal, receipt, readyCorrections.Count > 0);
+        if (candidate.Fitness is null && result.Fitness is { } fitness)
+        {
+            fitness.Validate();
+            candidate.Fitness = fitness;
+        }
         string[]? omittedSelection = null;
         if (readyCorrections.Count > 0 && !readyCorrections.Any(t => proposal.TaskIds.Contains(t.Id)))
         {

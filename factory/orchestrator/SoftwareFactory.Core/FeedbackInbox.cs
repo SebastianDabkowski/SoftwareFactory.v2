@@ -58,6 +58,7 @@ public sealed class FeedbackInbox(FactoryStore store)
             if (replyContext is { Length: > 6000 }) throw new ArgumentException("Kontekst komentarza jest zbyt długi.");
             item = item with { ReplyTo = replyTo, ReplyContext = replyContext };
         }
+        using var guard = store.HoldProjectPath(project);
         var state = store.Load(project);
         EnsureFile(project);
         using var file = Open(PathFor(project), FileAccess.ReadWrite);
@@ -90,7 +91,9 @@ public sealed class FeedbackInbox(FactoryStore store)
     {
         var saved = state.Feedback.Receipts.SelectMany(r => r.Notes).Select(n => n.Submission).OfType<PanelSubmission>();
         var file = PathFor(state.Name);
-        var current = File.Exists(file) ? ReadFile(state.Name).Split('\n').Select(PanelFeedback.Parse).OfType<PanelSubmission>() : [];
+        // A concurrent deletion must not be undone by a project detail read.
+        using var input = File.Exists(file) ? Open(file, FileAccess.Read) : null;
+        var current = input is not null ? ReadText(input).Split('\n').Select(PanelFeedback.Parse).OfType<PanelSubmission>() : [];
         return saved.Concat(current).DistinctBy(n => n.Id).OrderByDescending(n => n.CreatedAt).ToArray();
     }
 

@@ -14,6 +14,7 @@ public sealed partial class FactoryOrchestrator
         if (deploymentSelfFix is not null && (!retryFailed || !deploymentSelfFix.Matches(store.Load(project))))
             throw new InvalidOperationException("The selected deployment is no longer eligible for automatic recovery.");
         var state = SynchronizeGoal(project);
+        if (state.Design.WaitingForAnswer) return state;
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
         try
         {
@@ -65,7 +66,11 @@ public sealed partial class FactoryOrchestrator
                     return state;
                 await ResearchAsync(state, retryFailed, journal, ct);
             }
-            if (state.Plan is null) await PlanInternalAsync(project, false, ct);
+            if (state.Plan is null)
+            {
+                if (!await EnsureDesignAsync(state, journal, retryFailed, ct)) return state;
+                await PlanInternalAsync(project, false, ct);
+            }
             return await RunSprintsAsync(project, retryFailed, journal, ct, deploymentSelfFix is not null);
         }
         catch (Exception ex)
@@ -90,8 +95,10 @@ public sealed partial class FactoryOrchestrator
         state.Goal = goal;
         state.Plan = null;
         state.Business = new();
+        store.ResetDesign(state);
         state.Deployment = new();
         state.CodeQuality = null;
+        state.FitnessAt = null;
         state.Sprints = [];
         state.ActiveSprintId = null;
         state.Bugs = [];
@@ -255,6 +262,7 @@ public sealed partial class FactoryOrchestrator
             }
             var result = await team.ExecuteAsync(AgentRole.Deployer, "deployment", workspace.Root,
                 $"SPRINT: {state.ActiveSprintId}\nGOAL:\n{state.Goal}\nARCHITECTURE:\n{state.Plan!.Architecture}\nHOST FINAL VERIFICATION PASSED.\n"
+                + state.Plan.Fitness?.Context
                 + $"Final verification commands:\n{Json.Serialize(state.Plan.Verification)}\n"
                 + (state.CodeQuality is { } quality ? $"Latest host Code Quality report in the project (not part of this workspace): {quality.Path} ({quality.At:O}, {quality.Findings} advisory findings).\n" : "")
                 + $"Previous deployment outcome (not an approval):\n{previousOutcome ?? "First preparation"}\nRestored checkpoint: {workspace.ReworkFrom ?? "none"}. Preserve existing correct scripts and regression checks.\n"

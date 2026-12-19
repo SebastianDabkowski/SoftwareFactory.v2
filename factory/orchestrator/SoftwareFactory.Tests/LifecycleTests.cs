@@ -19,10 +19,10 @@ public sealed class LifecycleTests
     }
 
     [Fact]
-    public async Task StartReadsEditedGoalAndRunsAllSixRolesInOrder()
+    public async Task StartReadsEditedGoalAndRunsDesignBeforePlanning()
     {
         using var f = new Fixture();
-        File.WriteAllText(f.Store.GoalPath("proj1"), "The latest goal: local C# task list.");
+        File.WriteAllText(f.Store.GoalPath("proj1"), "The latest goal: local C# task list. Minimalist, navy.");
         var state = await f.Orchestrator.StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Completed, state.Status);
         Assert.Equal(WorkStatus.Done, state.Business.Status);
@@ -31,13 +31,15 @@ public sealed class LifecycleTests
         var calls = f.Agents.Calls.ToArray();
         Assert.Equal(AgentRole.Ba, calls[0].Role);
         Assert.Equal("business-research", calls[0].Purpose);
-        Assert.Equal(AgentRole.Ba, calls[1].Role);
-        Assert.Equal("business-decision", calls[1].Purpose);
-        Assert.Equal(AgentRole.Architect, calls[2].Role);
+        Assert.Equal(AgentRole.DesignSystem, calls[1].Role);
+        Assert.Equal(AgentRole.Ba, calls[2].Role);
+        Assert.Equal("business-decision", calls[2].Purpose);
+        Assert.Equal(AgentRole.Architect, calls[3].Role);
         Assert.Contains("The latest goal", calls[0].Prompt);
         Assert.Contains("BA context", calls[1].Prompt);
         Assert.Contains("BA context", calls[2].Prompt);
-        Assert.Contains("BINDING BA DECISION", calls[2].Prompt);
+        Assert.Contains("BINDING BA DECISION", calls[3].Prompt);
+        Assert.Contains(state.Design.Description!, calls[3].Prompt);
         Assert.Contains(calls, r => r.Role == AgentRole.Developer && r.Prompt.Contains("BA context"));
         Assert.Equal(AgentRole.Deployer, calls[^2].Role);
         Assert.Equal(AgentRole.Reviewer, calls[^1].Role);
@@ -208,7 +210,7 @@ public sealed class LifecycleTests
     {
         using var f = new Fixture();
         File.Delete(Path.Combine(f.Store.ProjectPath("proj1"), "goal.md"));
-        Assert.Equal("Build an MVP with C# and React", f.Store.ReadGoal("proj1"));
+        Assert.Equal("Build an MVP with C# and React. Minimalist, navy.", f.Store.ReadGoal("proj1"));
         var old = Json.Parse<ProjectState>("""{"name":"old","goal":"Legacy","status":"completed"}""");
         Assert.Equal(WorkStatus.Pending, old.Business.Status);
         Assert.Equal(WorkStatus.Pending, old.Deployment.Status);

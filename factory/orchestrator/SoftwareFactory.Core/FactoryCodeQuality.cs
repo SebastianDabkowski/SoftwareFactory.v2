@@ -10,6 +10,8 @@ public sealed partial class FactoryOrchestrator
         using var projectLock = store.LockProject(project);
         var state = store.Load(project);
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
+        if (state.Plan is { Fitness: null } && options.CodeQuality.AgentEnabled)
+            await DesignExistingFitnessAsync(state, journal, ct);
         var lastFinal = state.Sprints.LastOrDefault(s => s.Checks.Count > 0)?.Checks;
         return await BuildCodeQualityAsync(state, lastFinal, true, journal, ct, finalScope: "history-final");
     }
@@ -22,6 +24,7 @@ public sealed partial class FactoryOrchestrator
         var evidence = finalChecks is { Count: > 0 } ? CodeQualityEngine.SummarizeChecks(finalScope, finalChecks)
             : (state.Plan?.Tasks ?? []).Where(t => t.Status == WorkStatus.Done).SelectMany(t => CodeQualityEngine.TaskChecks(root, t)).ToList();
         var report = await new CodeQualityEngine(options, commands, new SnykCredentialStore(store)).AnalyzeAsync(root, evidence, scanDependencies, ct);
+        var fitness = await EvaluateFitnessAsync(state, report, journal, ct);
         if (requestSummary && options.CodeQuality.AgentEnabled)
         {
             var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
@@ -32,9 +35,16 @@ public sealed partial class FactoryOrchestrator
                 var preview = new
                 {
                     report.CSharpStatus, report.CompilerErrors, report.CompilerWarnings, report.GateErrors,
+                    Fitness = new { fitness.Score, fitness.Violations, fitness.NewViolations,
+                        Review = fitness.Checks.Where(c => c.Status is "FAIL" or "WARNING").Take(6) },
                     Projects = report.Projects.Take(20), Findings = report.Findings.Take(20), FindingCount = report.Findings.Count,
                     Diagnostics = report.Diagnostics.OrderBy(d => d.Severity == "error" ? 0 : 1).Take(12),
                     Methods = report.Methods.OrderByDescending(m => m.Complexity).Take(10),
+                    Architecture = report.Architecture.Select(a => new
+                    {
+                        a.Kind, a.Status, a.Metrics, a.Unresolved, a.Limitations,
+                        Cycle = a.Cycles.FirstOrDefault(), Outgoing = a.Outgoing.FirstOrDefault(), Incoming = a.Incoming.FirstOrDefault()
+                    }),
                     Verification = report.Verification.Take(20).Select(v => new { v.Scope, v.Command, v.ExitCode, v.At, v.Cases }),
                     Snyk = new { report.Snyk.Status, report.Snyk.FindingCount, Findings = report.Snyk.Findings?.Take(10) },
                     SnykCode = new { report.SnykCode.Status, report.SnykCode.FindingCount, Findings = report.SnykCode.Findings?.Take(10) },
@@ -60,7 +70,8 @@ public sealed partial class FactoryOrchestrator
         await journal.AppendAsync("code_quality.finished", "code-quality", "orchestrator", new
         {
             CodeQualityEngine.ReportPath, CodeQualityEngine.JsonPath, report.SourceFingerprint, report.CSharpStatus,
-            report.CompilerErrors, report.CompilerWarnings, Findings = report.Findings.Count, Snyk = report.Snyk.Status, report.GateErrors
+            report.CompilerErrors, report.CompilerWarnings, Findings = report.Findings.Count, Snyk = report.Snyk.Status, report.GateErrors,
+            Architecture = report.Architecture.Select(a => new { a.Kind, a.Status, a.Metrics })
         });
         onActivity?.Invoke($"Code Quality: {CodeQualityEngine.ReportPath} | Roslyn: {report.CSharpStatus} | Snyk: {report.Snyk.Status}");
         return report;

@@ -7,6 +7,7 @@ public static class StageRuntimeControl
 {
     public static async Task StopAsync(FactoryStore store, string project, CancellationToken ct)
     {
+        using var guard = store.HoldProjectPath(project);
         var runtime = new StageRuntimeStateStore(store).Read(project)?.Runtime;
         if (runtime?.SessionId is not { } session || !RuntimeControl.SupervisorAlive(runtime))
             throw new InvalidOperationException("No live stage supervisor; no process was stopped.");
@@ -20,6 +21,8 @@ public static class StageRuntimeControl
 
     public static async Task<RuntimeAcknowledgement> PublishAsync(FactoryStore store, string project, string cliAssembly, CancellationToken ct)
     {
+        // Publication releases the project lock before the new supervisor takes its own lease.
+        using var guard = store.HoldProjectPath(project);
         StageReleaseSnapshot release;
         using (store.LockProject(project))
         {

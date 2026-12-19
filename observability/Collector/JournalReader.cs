@@ -130,7 +130,7 @@ internal sealed class JournalReader(string project, Cursor? saved)
             if (total is null && cost is null) return;
             var agent = Id(row, "agent")?.ToLowerInvariant();
             if (agent is not ("architect" or "developer" or "frontenddeveloper" or "qa" or "reviewer" or "ba"
-                or "deployer" or "loganalyst" or "codequality" or "selffix")) agent = null;
+                or "designsystem" or "deployer" or "loganalyst" or "codequality" or "selffix")) agent = null;
             batch.Usage.Add(new(Hash(line), time, project, Id(row, "sprintId"), Id(row, "taskId"), agent,
                 Id(row, "invocationId"), total, cost));
             return;

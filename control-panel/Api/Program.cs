@@ -62,6 +62,7 @@ builder.Services.AddSingleton<ProjectUsage>();
 builder.Services.AddSingleton<ServerMetrics>();
 builder.Services.AddSingleton<ScopeApproval>();
 builder.Services.AddSingleton<WorkspaceCleanup>();
+builder.Services.AddSingleton<ProjectDeletion>();
 var selfFixDirectory = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATE");
 builder.Services.AddSingleton(sp => new CommandQueue(cli, sp.GetRequiredService<FactoryStore>(),
     sp.GetRequiredService<ILogger<CommandQueue>>(), selfFixDirectory,
@@ -146,6 +147,7 @@ api.MapPost("/projects/{name}/display-name", async (string name, HttpRequest req
         var displayName = body?.DisplayName?.Trim() ?? "";
         if (!ProjectDisplayName.IsValid(displayName))
             return Error(400, $"Podaj nazwę projektu od 1 do {ProjectDisplayName.MaxLength} znaków w jednej linii.");
+        using var guard = store.HoldProjectPath(name);
         var state = store.Load(name);
         ProjectDisplayName.Save(store, state.Name, displayName);
         return Results.Ok(new { displayName });
@@ -169,6 +171,28 @@ api.MapGet("/projects/{name}/stage-admin", (string name, HttpContext context, Fa
     }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Security.Cryptography.CryptographicException)
     { return Error(409, "Nie można odczytać danych konta testowego."); }
+});
+
+api.MapPost("/projects/{name}/design-answer", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
+{
+    if (RequireControls() is { } rejected) return rejected;
+    if (!ValidId(name)) return Error(400, "Nieprawidłowa nazwa projektu.");
+    DesignAnswerRequest? body;
+    try { body = await request.ReadFromJsonAsync<DesignAnswerRequest>(ct); }
+    catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
+    if (body?.RequestId is not { } id || !Guid.TryParseExact(id, "N", out _))
+        return Error(400, "Brak poprawnego identyfikatora pytania.");
+    if (body.Answer?.Trim() is not { Length: > 0 and <= 2000 } answer)
+        return Error(400, "Podaj odpowiedź o długości do 2000 znaków.");
+    try
+    {
+        store.AnswerDesign(name, id, answer);
+        return Results.Ok(new { saved = true });
+    }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
+    catch (InvalidOperationException) { return Error(409, "Pytanie jest już nieaktualne. Odśwież projekt."); }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+    { return Error(409, "Nie można teraz zapisać odpowiedzi. Sprawdź, czy projekt jest wolny, i spróbuj ponownie."); }
 });
 
 api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
@@ -265,6 +289,8 @@ api.MapGet("/projects/{name}/sprints/{sprintId}/diagnostics", async (string name
 });
 
 api.MapGet("/projects/{name}/code-quality", (string name, FactoryStore store) => QualityReportFile(store, name, null));
+api.MapGet("/projects/{name}/fitness", (string name, FactoryStore store) => FitnessFile(store, name, false));
+api.MapGet("/projects/{name}/fitness-policy", (string name, FactoryStore store) => FitnessFile(store, name, true));
 api.MapGet("/projects/{name}/tasks/{taskId}/code-quality", (string name, string taskId, FactoryStore store) => QualityReportFile(store, name, taskId));
 
 api.MapGet("/projects/{name}/tasks/{taskId}/scope-review", async (string name, string taskId, ScopeApproval scope, CancellationToken ct) =>
@@ -350,6 +376,22 @@ static object SnykSettings(FactoryStore store, CodeQualityOptions options) => ne
 };
 static bool IsSettingsError(Exception e) => e is InvalidDataException or IOException or UnauthorizedAccessException
     or CryptographicException or System.Text.Json.JsonException;
+static IResult FitnessFile(FactoryStore store, string name, bool policy)
+{
+    if (!ValidId(name)) return Error(400, "Nieprawidłowy identyfikator projektu.");
+    try
+    {
+        var state = store.Load(name);
+        var root = store.ProjectPath(name);
+        if (!(policy && state.Plan?.Fitness != null) && FitnessEngine.Read(root, state) == null)
+            return Error(404, "Brak raportu architektury.");
+        var path = FactoryStore.SafePath(root, policy ? FitnessPolicy.ReportPath : FitnessEngine.ReportPath);
+        return File.Exists(path) ? Results.File(path, "text/plain; charset=utf-8") : Error(404, "Brak pliku raportu.");
+    }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
+    catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+    { return Error(409, "Nie można bezpiecznie odczytać raportu architektury."); }
+}
 static IResult QualityReportFile(FactoryStore store, string name, string? taskId)
 {
     if (!ValidId(name) || (taskId is not null && !ValidId(taskId))) return Error(400, "Nieprawidłowy identyfikator projektu lub zadania.");
@@ -395,4 +437,5 @@ internal sealed record ActionRequest(string? Action, bool ConfirmExecution);
 internal sealed record FeedbackRequest(string? Kind, string? Title, string? Description, ScreenshotRequest? Screenshot, bool ConfirmImageSharing);
 internal sealed record TicketCommentRequest(string? Text);
 internal sealed record ProjectDisplayNameRequest(string? DisplayName);
+internal sealed record DesignAnswerRequest(string? RequestId, string? Answer);
 internal sealed record ScreenshotRequest(string? MimeType, string? Data);

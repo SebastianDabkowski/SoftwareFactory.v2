@@ -43,6 +43,11 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
             throw new InvalidDataException("Deployment recovery requires a verified factory revision.");
         if (feedback is not null && (feedback.Length is 0 or > 1600 || request.Task == "sprint" || request.Revision is not null))
             throw new InvalidDataException("Invalid Self Fix project feedback.");
+        if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{project}/.factory/state.json")))
+        {
+            Complete(path, "superseded");
+            return;
+        }
         using (store.LockProject(project))
         {
             var state = store.Load(project);

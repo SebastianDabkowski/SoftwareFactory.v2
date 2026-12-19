@@ -73,7 +73,7 @@ internal sealed class SplitPlanning
 
     private static string Describe(FactoryPlan plan) => JsonSerializer.Serialize(new
     {
-        plan.Architecture, plan.Verification,
+        plan.Architecture, plan.Verification, plan.Fitness,
         tasks = plan.Tasks.Select(t => new { t.Id, t.Title, t.DependsOn })
     }, Json.OptionsWithoutIndent);
 
@@ -138,7 +138,7 @@ internal sealed class SplitPlanning
         return new AgentResult
         {
             Summary = "Assembled the initial plan from validated task batches.",
-            Plan = new() { Architecture = plan.Architecture, Verification = plan.Verification, Tasks = progress.Completed }
+            Plan = new() { Architecture = plan.Architecture, Verification = plan.Verification, Tasks = progress.Completed, Fitness = plan.Fitness }
         };
     }
 

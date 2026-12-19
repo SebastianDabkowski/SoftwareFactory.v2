@@ -59,7 +59,7 @@ internal sealed class FactoryTimeline
         var role = Text(ev, "agent")?.ToLowerInvariant();
         if (role == "orchestrator") role = null;
         if (role is not (null or "architect" or "developer" or "frontenddeveloper" or "qa" or "reviewer"
-            or "ba" or "deployer" or "loganalyst" or "codequality" or "selffix")) return false;
+            or "ba" or "designsystem" or "deployer" or "loganalyst" or "codequality" or "selffix")) return false;
         if (category == "agent" && role is null) return false;
 
         // Only agents have invocation IDs. Verification commands are serial within

@@ -75,6 +75,7 @@ internal sealed class RuntimeRepair(FactoryStore store, string project, string s
 
     public static RuntimeRepair? Reserve(FactoryStore store, string name, bool automatic)
     {
+        using var guard = store.HoldProjectPath(name);
         var path = FactoryStore.SafePath(store.ProjectPath(name), ".factory/runtime-repair.lock");
         FileStream? held = null;
         try

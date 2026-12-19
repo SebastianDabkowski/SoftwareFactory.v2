@@ -78,8 +78,9 @@ public sealed record SnykReport(string Status, int? ExitCode, string Detail, int
 public sealed record SnykCodeFinding(string Id, string Severity, string Message, string? File = null, int? Line = null);
 public sealed record SnykCodeReport(string Status, int? ExitCode, string Detail, int FindingCount = 0, IReadOnlyList<SnykCodeFinding>? Findings = null);
 
-public sealed class CodeQualityReport
+public sealed partial class CodeQualityReport
 {
+    internal ArchitectureGraph? WebGraph { get; set; }
     public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
     public string SourceFingerprint { get; init; } = "";
     public string CSharpStatus { get; set; } = "notApplicable";
@@ -88,6 +89,7 @@ public sealed class CodeQualityReport
     public List<QualityClass> Classes { get; } = [];
     public List<QualityMethod> Methods { get; } = [];
     public List<QualityDependency> Dependencies { get; } = [];
+    public IReadOnlyList<ArchitectureAnalysis> Architecture { get; set; } = [];
     public List<QualityDiagnostic> Diagnostics { get; } = [];
     public List<QualityFinding> Findings { get; } = [];
     public List<QualityVerification> Verification { get; } = [];

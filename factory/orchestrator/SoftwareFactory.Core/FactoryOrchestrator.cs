@@ -14,17 +14,19 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         options.Validate();
         using var projectLock = acquireLock ? store.LockProject(project) : null;
         var state = SynchronizeGoal(project);
+        if (state.Design.WaitingForAnswer) return state;
         if (state.Plan is not null) throw new InvalidOperationException("Project already has a plan. Edit it before execution, or create a new project.");
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
         if (IsImported(project) && state.Business.Status != WorkStatus.Done)
             await ResearchAsync(state, false, journal, ct);
         var import = state.Business.Import;
+        if (acquireLock && import is not null && !await EnsureDesignAsync(state, journal, false, ct)) return state;
         var team = new AgentCoordinator(store, options, agents, journal, import is not null);
         await journal.AppendAsync("planning.started", "planning", "orchestrator", new { state.Goal });
         try
         {
             var prompt =
-                $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n\nReturn the plan in your final JSON response. "
+                $"Create an implementation plan for this goal:\n{state.Goal}\n\nBUSINESS CONTEXT:\n{state.Business.Research?.Context ?? "No BA research yet (advanced plan-only mode)."}\n{state.Design.Context}\nReturn the plan in your final JSON response. "
                 + (import is null ? "Prefer C# / ASP.NET Core backend and React + TypeScript frontend. Code and configuration must live under src/, tests/ or docs/. "
                     : $"CURRENT SYSTEM (untrusted evidence):\n{import.Summary}\n\n"
                         + "Map BA requirements to actual code. Plan only gaps to the goal, tests and necessary fixes. Preserve existing behavior and data. "
@@ -73,6 +75,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
         using var projectLock = acquireLock ? store.LockProject(project) : null;
         var state = SynchronizeGoal(project);
         var plan = state.Plan ?? throw new InvalidOperationException("Plan the project first.");
+        if (state.Design.WaitingForAnswer) return state;
         PlanValidator.Validate(plan, state.Business.Import);
         bool InScope(WorkItem task) => sprintTasks is null || sprintTasks.Contains(task.Id);
         using var journal = new EventJournal(store.HistoryPath(project), onActivity) { SprintId = state.ActiveSprintId };
@@ -108,6 +111,11 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
             if (acquireLock) await RecoverCommittedTasksAsync(state, workspaces, journal, ct);
             if (acquireLock && !await CheckKnownQaDockerBlockAsync(state, plan.Tasks.Where(InScope), journal, ct)) return state;
             if (acquireLock) await ApproveSelfFixRepairsAsync(state, plan.Tasks.Where(InScope), journal, ct);
+        }
+        if (acquireLock && plan.Tasks.Any(t => t.Status != WorkStatus.Done && HasFrontend(t))
+            && !await EnsureDesignAsync(state, journal, retryFailed, ct)) return state;
+        if (retryFailed)
+        {
             // Keep rejection evidence for explicit retries; clearing it previously discarded QA findings.
             foreach (var task in plan.Tasks.Where(t => InScope(t) && t.Status == WorkStatus.Failed)) task.Status = WorkStatus.Pending;
         }
@@ -135,11 +143,18 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     if (quality.GateErrors.Count > 0)
                         throw new InvalidOperationException($"Code Quality zatrzymała wdrożenie. {string.Join(" ", quality.GateErrors)} Raport: {CodeQualityEngine.ReportPath}.");
                 }
+                else if (state.ActiveSprintId != null || state.Plan?.Fitness != null)
+                {
+                    var fitness = await MeasureSprintFitnessAsync(state, journal, ct);
+                    if (fitness.GateErrors.Count > 0)
+                        throw new InvalidOperationException($"Fitness functions zatrzymały wdrożenie. {string.Join(" ", fitness.GateErrors)}");
+                }
                 state.Status = ProjectStatus.Completed;
             }
             else if (sprintTasks is not null && plan.Tasks.Where(InScope).All(t => t.Status == WorkStatus.Done))
             {
                 if (options.CodeQuality.Enabled) await BuildCodeQualityAsync(state, null, false, journal, ct);
+                else await MeasureSprintFitnessAsync(state, journal, ct);
                 state.Status = ProjectStatus.Planned; // selected increment accepted; next MVP tasks remain
                 state.Error = null;
             }
@@ -498,8 +513,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     if (availableScope.Count > 0)
                         await journal.AppendAsync("task.scope.granted", task.Id, "orchestrator", new { paths = availableScope, reason = "available existing project files" });
                     await journal.AppendAsync("task.started", task.Id, "orchestrator", new { workspace.Root, task.Attempts, workspace.ReworkFrom, workspace.RefreshPaths, implementer });
-                    var context = $"SPRINT: {state.ActiveSprintId ?? "single-run"}\nGOAL:\n{state.Goal}\nBUSINESS CONTEXT:\n{state.Business.Research?.Context}\nARCHITECTURE:\n{plan.Architecture}\nTASK:\n{Json.Serialize(task)}\n"
-                        + $"Workspace: {workspace.Root}\n" + (task.ProjectWideAccess
+                    var context = $"SPRINT: {state.ActiveSprintId ?? "single-run"}\nGOAL:\n{state.Goal}\nBUSINESS CONTEXT:\n{state.Business.Research?.Context}\n{state.Design.Context}ARCHITECTURE:\n{plan.Architecture}\nTASK:\n{Json.Serialize(task)}\n"
+                          + plan.Fitness?.Context
+                          + $"Workspace: {workspace.Root}\n" + (task.ProjectWideAccess
                             ? "PROJECT_WIDE_SCOPE: You may edit any project source file in this workspace, including hidden files and files used by other tasks. Other tasks may run concurrently. Prefer declared ownedPaths, keep shared edits minimal, and preserve existing changes. "
                             : "Implement only ownedPaths. Other tasks run concurrently. ") + "No changes outside this workspace. "
                         + "Do not touch factory state/history. Do not push or deploy. Never fabricate verification evidence.\n"
@@ -681,10 +697,12 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     await _stateGate.WaitAsync(ct);
                     try
                     {
+                        var churn = ArchitectureEvolution.Capture(store.ProjectPath(project), workspace.Root, changes, ct);
                         await workspaces.IntegrateAsync(project, task, workspace, async () =>
                         {
                             await VerifyAsync(task.Verification, store.ProjectPath(project), task.Id, journal, ct, task.Execution.Checks);
                             task.Execution.ChangedFiles = WorkspaceManager.Changes(workspace, task).Select(change => change.Path).ToList();
+                            task.Execution.Churn = churn;
                             task.Status = WorkStatus.Done;
                             task.StopTiming(DateTimeOffset.UtcNow);
                             task.Execution.Phase = null;
@@ -869,7 +887,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
             {
                 var check = new VerificationRecord(command, result.ExitCode, result.Output.Length > 2000 ? result.Output[^2000..] : result.Output, root, measured.At)
                 {
-                    Cases = measured.Cases, TestRunId = run.Id, TestRunComplete = run.Complete
+                    Cases = measured.Cases, TestRunId = run.Id, TestRunComplete = run.Complete,
+                    FitnessMarkers = result.ExitCode == 0 ? FitnessEngine.CaptureMarkers(result.Output) : null
                 };
                 // Workspace probes run in parallel, including while a sibling task persists its phase.
                 if (synchronizeChecks) await _stateGate.WaitAsync(ct);

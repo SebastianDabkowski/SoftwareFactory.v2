@@ -175,6 +175,13 @@ tr:hover td { background: light-dark(#fbfcff, var(--hover)); }
 .quality-columns { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
 .quality-indicator, .quality-card { border: 1px solid var(--line); border-radius: 9px; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
 .quality-indicator { background: var(--surface-soft); }
+.quality-panel .quality-indicator[data-tone=warning] strong, .quality-breach { color: var(--warning); }
+.quality-panel .quality-indicator[data-tone=danger] strong { color: var(--danger); }
+.quality-breach { background: var(--warning-soft); font-weight: 720; }
+.quality-panel .quality-card > .badge { margin-bottom: 4px; }
+.quality-panel .quality-card .quality-table th { letter-spacing: 0; font-size: 11px; }
+.quality-panel .quality-card .quality-table tr:last-child td { border-bottom: 1px solid var(--line); }
+.quality-panel .quality-card details > summary, .quality-agent > summary { color: var(--accent); font-weight: 620; }
 .quality-indicator > span, .quality-indicator > small { display: block; color: var(--muted); font-size: 12px; }
 .quality-indicator > strong { display: block; margin: 5px 0; font-size: clamp(1.35rem, 2.8vw, 1.85rem); line-height: 1.1; font-variant-numeric: tabular-nums; }
 .quality-card { font-size: 13px; line-height: 1.45; }

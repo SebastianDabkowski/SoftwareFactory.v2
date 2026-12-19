@@ -1,8 +1,13 @@
 import { useId, useState } from 'react';
 import type { CodeQuality, QualityOverview, SnykSeverityCounts } from './api';
+import { MetricLabel } from './MetricInfo';
 
-const metricLabels: Record<string, string> = {
-  CQ001: 'Cyclomatic Complexity', CQ002: 'Method LOC', CQ005: 'Class LOC', CQ003: 'Method Parameter Count', CQ004: 'Nesting Depth',
+const roslynMetrics: Record<string, [string, string]> = {
+  CQ001: ['Cyclomatic Complexity', 'Złożoność cyklomatyczna rośnie wraz z liczbą decyzji w metodzie, np. warunków i pętli. Wysoki wynik sugeruje, że warto sprawdzić pokrycie różnych ścieżek testami.'],
+  CQ002: ['Method LOC', 'Liczba linii kodu metody. Pomijamy puste wiersze i linie zawierające tylko komentarze.'],
+  CQ005: ['Class LOC', 'Liczba linii kodu pojedynczej deklaracji klasy, z pominięciem pustych wierszy i samych komentarzy.'],
+  CQ003: ['Method Parameter Count', 'Liczba parametrów w deklaracji metody. Sprawdź, czy często przekazywane razem dane tworzą jeden obiekt.'],
+  CQ004: ['Nesting Depth', 'Największa głębokość zagnieżdżenia instrukcji w metodzie. Na przykład warunek wewnątrz pętli daje dwa poziomy.'],
 };
 const roslynLabels: Record<string, string> = { complete: 'Analysis complete', partial: 'Partial analysis', notApplicable: 'No C# projects' };
 const snykLabels: Record<string, string> = {
@@ -26,7 +31,7 @@ export function QualityPanel({ project, reference, overview, canRefresh, refresh
         Jakość kodu projektu
       </button>
     </h2>
-      <p className="muted">{reference ? <>Ostatni pomiar: <time dateTime={reference.at}>{date(reference.at)}</time></> : 'Nie ma jeszcze zapisanego raportu.'}</p></div>
+      <p className="muted">{reference ? <>Ostatni pomiar · <time dateTime={reference.at}>{date(reference.at)}</time></> : 'Nie ma jeszcze zapisanego raportu.'}</p></div>
       <div className="buttons">{reference && <>
         <a className="button" href={`/api/projects/${encodeURIComponent(project)}/code-quality`} target="_blank" rel="noopener noreferrer">Otwórz pełny raport projektu</a>
         <button className="button" type="button" aria-haspopup="dialog" disabled={!canReportBug} onClick={reportBug}>Zgłoś błąd</button>
@@ -36,10 +41,10 @@ export function QualityPanel({ project, reference, overview, canRefresh, refresh
     <div id={contentId} hidden={!expanded}>
     {reference && <>
       <div className="quality-stats" aria-label="Wskaźniki jakości">
-        <Indicator label="Metody C#" value={count(overview?.methods)} note={overview ? `${count(overview.classes)} deklaracji klas · ${count(overview.projects)} projektów` : 'Brak szczegółowych danych'} />
-        <Indicator label="Przekroczenia progów" value={count(reference.findings)} note="Zalecenia dotyczące utrzymania kodu" />
-        <Indicator label="Błędy kompilatora" value={count(reference.compilerErrors)} note={overview?.compilerWarnings == null ? 'Brak danych o ostrzeżeniach' : `Ostrzeżenia: ${count(overview.compilerWarnings)}`} />
-        <Indicator label="Polecenia weryfikacji" value={overview?.checks ? `${count(overview.checks - overview.failedChecks)} / ${count(overview.checks)}` : '—'}
+        <Indicator label="Metody C#" help="Liczba metod rozpoznanych przez Roslyn w analizowanych projektach C#. Zakres może obejmować również testy." value={count(overview?.methods)} note={overview ? `${count(overview.classes)} deklaracji klas · ${count(overview.projects)} projektów` : 'Brak szczegółowych danych'} />
+        <Indicator label="Przekroczenia progów" help="Liczba przekroczeń limitów metryk Roslyn. Jedna metoda może przekroczyć kilka limitów, np. długości i złożoności." tone={reference.findings > 0 ? 'warning' : undefined} value={count(reference.findings)} note="Zalecenia dotyczące utrzymania kodu" />
+        <Indicator label="Błędy kompilatora" help="Błędy zgłoszone przez kompilator C# podczas analizy. Mogą uniemożliwić pełne rozpoznanie zależności. Ostrzeżenia liczymy osobno." tone={reference.compilerErrors > 0 ? 'danger' : undefined} value={count(reference.compilerErrors)} note={overview?.compilerWarnings == null ? 'Brak danych o ostrzeżeniach' : `Ostrzeżenia: ${count(overview.compilerWarnings)}`} />
+        <Indicator label="Polecenia weryfikacji" help="Ile zapisanych poleceń zakończyło się powodzeniem. Jedno polecenie może uruchomić wiele testów." tone={overview?.failedChecks ? 'danger' : undefined} value={overview?.checks ? `${count(overview.checks - overview.failedChecks)} / ${count(overview.checks)}` : '—'}
           note={overview?.checks ? 'Zakończone kodem 0 / zarejestrowane' : 'Brak zapisanych wyników'} />
       </div>
       <div className="quality-columns">
@@ -47,7 +52,11 @@ export function QualityPanel({ project, reference, overview, canRefresh, refresh
           <Status label={roslynLabels[roslyn] ?? 'No status'} tone={roslyn === 'complete' ? 'green' : roslyn === 'partial' ? 'amber' : 'gray'} />
           {overview && overview.projects > 0 ? <>
             <div className="quality-table"><table aria-label="Roslyn metrics"><thead><tr><th>Metric</th><th>Max</th><th>Threshold Breaches</th></tr></thead><tbody>
-              {overview.metrics.map(metric => <tr key={metric.id}><td>{metricLabels[metric.id] ?? metric.id}</td><td>{count(metric.maximum)}</td><td>{count(metric.findings)}</td></tr>)}
+              {overview.metrics.map(metric => {
+                const definition = roslynMetrics[metric.id];
+                return <tr key={metric.id}><td>{definition ? <MetricLabel label={definition[0]} help={definition[1]} /> : metric.id}</td>
+                  <td>{count(metric.maximum)}</td><td className={metric.findings ? 'quality-breach' : undefined}>{count(metric.findings)}</td></tr>;
+              })}
             </tbody></table></div>
             <p className="muted">Class dependencies: {count(overview.classDependencies)} · Project references: {count(overview.projectReferences)}</p>
             {overview.hotspots.length > 0 && <details><summary>Most complex methods</summary><ul>{overview.hotspots.map((spot, i) =>
@@ -99,6 +108,6 @@ function SnykSeverityTable({ project, totals, rows }: { project: string; totals:
 function Status({ label, tone }: { label: string; tone: 'green' | 'amber' | 'gray' }) {
   return <span className={`badge ${tone}`}><span className="dot" />{label}</span>;
 }
-function Indicator({ label, value, note }: { label: string; value: string; note: string }) {
-  return <div className="quality-indicator"><span>{label}</span><strong>{value}</strong><small>{note}</small></div>;
+function Indicator({ label, help, value, note, tone }: { label: string; help: string; value: string; note: string; tone?: 'danger' | 'warning' }) {
+  return <div className="quality-indicator" data-tone={tone}><MetricLabel label={label} help={help} /><strong>{value}</strong><small>{note}</small></div>;
 }

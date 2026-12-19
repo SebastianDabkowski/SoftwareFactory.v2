@@ -49,19 +49,29 @@ public sealed partial class FactoryStore(string root)
             Directory.CreateDirectory(SafePath(Root, path));
     }
 
+    // Keep this short lease outside the two directories that deletion renames. Ordinary
+    // callers share it while opening a lifetime lock or writing without one (e.g. feedback).
+    public FileStream HoldProjectPath(string name, bool exclusive = false)
+    {
+        var path = SafePath(Root, $".project-locks/{ValidateId(name)}.lock");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return new FileStream(path, FileMode.OpenOrCreate, exclusive ? FileAccess.ReadWrite : FileAccess.Read,
+            exclusive ? FileShare.None : FileShare.Read);
+    }
+
     public FileStream LockProject(string name)
     {
-        var directory = SafePath(ProjectPath(name), ".factory");
-        Directory.CreateDirectory(directory);
-        try { return new FileStream(Path.Combine(directory, "project.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        using var guard = HoldProjectPath(name);
+        var path = SafePath(ProjectPath(name), ".factory/project.lock");
+        try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException ex) { throw new IOException($"Project '{name}' is locked by another factory process. If its application is running, use factory stop {name} before starting a correction sprint.", ex); }
     }
 
     /// <summary>Separate exclusive lease for the stage supervisor; it does not protect project state writes.</summary>
     public FileStream LockStageRuntime(string name)
     {
+        using var guard = HoldProjectPath(name);
         var path = SafePath(ProjectPath(name), ".factory/stage-runtime.lock");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException ex) { throw new IOException($"The stage runtime for project '{name}' is already locked.", ex); }
     }
@@ -96,6 +106,7 @@ public sealed partial class FactoryStore(string root)
 
     public ProjectState CreateProject(string name, string? goal = null)
     {
+        using var guard = HoldProjectPath(name, exclusive: true);
         var project = SafePath(Root, "projects/" + ValidateId(name));
         if (Directory.Exists(project) && Directory.EnumerateFileSystemEntries(project).Any())
             throw new IOException($"Project directory already contains files: {project}");
@@ -151,6 +162,8 @@ public sealed partial class FactoryStore(string root)
                 + "\n\n## Ograniczenia researchu\n" + business.Limitations + "\n\n## Zrodla (pobranie raportowane przez BA; dowody w historii narzedzi)\n"
                 + string.Join("\n", business.Sources.Select(s => $"- [{s.Title}]({s.Url}), {s.AccessedAt:O}: {s.Findings}")) + "\n");
         }
+        if (state.Design.Description is { } design)
+            AtomicWrite(SafePath(ProjectPath(state.Name), DesignStage.Path), "# Design system\n\n" + design + "\n");
         if (state.Deployment.Plan is { } deployment)
             AtomicWrite(SafePath(ProjectPath(state.Name), ".factory/deployment.json"), Json.Serialize(deployment));
         foreach (var sprint in state.Sprints)
@@ -193,6 +206,7 @@ public sealed partial class FactoryStore(string root)
         }
         if (state.Plan is null) return;
         AtomicWrite(SafePath(ProjectPath(state.Name), "docs/architecture.md"), state.Plan.Architecture);
+        state.Plan.Fitness?.Document(ProjectPath(state.Name));
         foreach (var task in state.Plan.Tasks)
         {
             ValidateId(task.Id);

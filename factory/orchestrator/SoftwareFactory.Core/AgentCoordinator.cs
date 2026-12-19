@@ -132,6 +132,15 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         throw new InvalidOperationException($"{role}: conversation round limit reached.");
     }
 
+    internal async Task<DesignProposal> DesignAsync(string workspace, string prompt, CancellationToken ct)
+    {
+        var result = await InvokeAsync(AgentRole.DesignSystem, "design-system", workspace, prompt, ct, purpose: "design-system");
+        if (result.Status == "blocked") throw new AgentBlockedException(AgentRole.DesignSystem, result);
+        if (result.Status != "complete" || result.Approved || result.Messages.Count != 0 || result.DesignSystem is null)
+            throw new InvalidDataException("Design System must return a designSystem report without approval or delegation.");
+        return result.DesignSystem;
+    }
+
     internal async Task<AgentResult> AnalyzeImportAsync(string workspace, string prompt, CancellationToken ct)
     {
         var result = await InvokeAsync(AgentRole.Ba, "business", workspace, prompt, ct, purpose: "import-analysis");
@@ -321,8 +330,12 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
                 + "Use a separate Polish ADR for each technical decision. Preserve all other requested fields and the BA decision.";
             if (purpose is SplitPlanning.Outline or SplitPlanning.Part)
                 instructions += "\n" + SplitPlanning.Instructions(purpose);
+            if (taskId == "planning" && purpose is null or SplitPlanning.Outline)
+                instructions += "\n" + FitnessPolicy.Contract + "\nPlace fitness inside plan (plan.fitness).";
+            if (taskId == "fitness-policy" || taskId == "sprint-planning" && prompt.Contains(FitnessPolicy.RequestTag, StringComparison.Ordinal))
+                instructions += "\n" + FitnessPolicy.Contract + "\nReturn fitness at the top level, beside architectureDecisions.";
         }
-        if (purpose is "consultation" or "scope-review" or QaPreviewPlanningPurpose or BusinessDecisionPurpose or "import-analysis" or "import-requirements" or SplitPlanning.Outline or SplitPlanning.Part)
+        if (taskId == "fitness-policy" || purpose is "design-system" or "consultation" or "scope-review" or QaPreviewPlanningPurpose or BusinessDecisionPurpose or "import-analysis" or "import-requirements" or SplitPlanning.Outline or SplitPlanning.Part)
             instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
         else if (prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
             instructions += "\nPROJECT_WIDE_SCOPE OVERRIDE: the operator grants access to all project source files in this isolated workspace, including hidden files and files named in other tasks. Do not request scope for them. Do not access factory state, history, generated runtime data or other workspaces. Keep work relevant and preserve review and verification.";

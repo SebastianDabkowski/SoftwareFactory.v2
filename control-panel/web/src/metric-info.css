@@ -1,0 +1,34 @@
+.metric-caption, .quality-indicator > .metric-caption {
+  display: inline-flex; align-items: center; gap: 3px; max-width: 100%; vertical-align: middle;
+}
+.metric-info {
+  flex: 0 0 22px; display: inline-grid; place-items: center; height: 22px; padding: 0;
+  border: 0; border-radius: 50%; color: var(--muted); background: transparent;
+  cursor: help; transition: background-color .12s, color .12s;
+}
+.metric-info svg { display: block; }
+.metric-info:focus-visible, .metric-info[aria-describedby] {
+  color: var(--accent); background: var(--accent-soft);
+}
+.metric-caption:has(.metric-info[aria-describedby]) { color: var(--accent); }
+.metric-info:focus-visible { outline-offset: 0; }
+.arch-metrics > div:has(.metric-info[aria-describedby]), .quality-indicator:has(.metric-info[aria-describedby]) {
+  background: var(--hover); box-shadow: inset 0 3px var(--accent);
+}
+.metric-tip {
+  position: fixed; z-index: 110; inline-size: min(320px, 100vw - 24px);
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+  color: var(--ink); background: var(--surface-raised);
+  box-shadow: 0 5px 22px #080f2438; font-size: 13px; line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+.metric-tip strong { display: block; margin-bottom: 4px; color: var(--accent); font-weight: 680; }
+.metric-tip::after {
+  content: ""; position: absolute; left: var(--tip-x); width: 10px; height: 10px;
+  background: var(--surface-raised); border: solid var(--line); border-width: 0 1px 1px 0;
+}
+.metric-tip[data-side="above"]::after { bottom: 0; transform: translate(-50%, 55%) rotate(45deg); }
+.metric-tip[data-side="below"]::after { top: 0; transform: translate(-50%, -55%) rotate(225deg); }
+@media (pointer: coarse) {
+  .metric-info { flex-basis: 26px; height: 26px; }
+}

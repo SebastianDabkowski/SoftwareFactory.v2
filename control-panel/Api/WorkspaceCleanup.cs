@@ -115,7 +115,7 @@ internal sealed partial class WorkspaceCleanup(FactoryStore store, ILogger<Works
         return new(id, removable, retained);
     }
 
-    private static void DeleteTree(string root)
+    internal static void DeleteTree(string root)
     {
         if (OperatingSystem.IsWindows())
         {

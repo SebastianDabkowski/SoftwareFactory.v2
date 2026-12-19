@@ -1,5 +1,13 @@
 # SoftwareFactory.v2 — panel operacyjny
 
+## Design system projektu
+
+Po analizie biznesowej agent Design System sprawdza styl i kolory w celu projektu oraz istniejącym interfejsie. Jeśli czegoś brakuje, otwórz **Sterowanie** w szczegółach projektu. Wpisz preferencje, np. „jasny interfejs, granat i turkus, zwarte tabele”, albo „wybierz za mnie”. Kliknij **Zapisz odpowiedź**, a potem **Start sprintu**. Sam zapis nie uruchamia modelu.
+
+W sekcji **Wymagania projektu → Design system** znajdziesz opis, próbki kolorów i zasady stosowania komponentów. Agenci korzystają z tych samych wymagań przy kolejnych zadaniach i poprawkach. Fabryka przechowuje opis w `docs/business/design-system.md` w katalogu projektu.
+
+## Funkcje panelu
+
 [Oceny agentów](../README.md#oceny-agentów) są dostępne dla wszystkich zalogowanych użytkowników pod `#/evals`. Panel pobiera wyniki z `GET /api/evals` co 15 sekund podczas oglądania strony. Parametry to `mode` (`online`, `test`, `live`), `days` (7, 30 lub 90) oraz opcjonalne `role`, `model` (online i live) i `project` (tylko online). Domyślnie pokazuje 30 dni pracy online. Odczyt nie uruchamia agentów.
 
 Osobna aplikacja React/TypeScript + ASP.NET Core (.NET 10). Panel korzysta z istniejących danych v2; nie zmienia orkiestratora, definicji agentów ani istniejących projektów podczas odczytu. Sterowanie korzysta z istniejących poleceń CLI i protokołu supervisora.
@@ -44,6 +52,26 @@ dotnet ./.artifacts/control-panel/operator-5097/FactoryControl.Api.dll --reset-a
 
 Po przebiegu z włączonym Code Quality Engine sekcja **Jakość kodu projektu** pokazuje zakres analizy, maksymalne metryki Roslyn, przekroczenia progów, diagnostykę kompilatora, zapisane dowody testów i wynik Snyk. Kliknij nagłówek sekcji, aby ją zwinąć lub rozwinąć; przyciski raportu i zgłoszeń pozostają dostępne. Po udanym skanie tabela Snyk pokazuje **Critical / High / Medium / Low** dla całego projektu oraz osobno dla każdego przeskanowanego manifestu. Wiersz całego projektu nie liczy ponownie tego samego zgłoszenia z kilku manifestów. Starszy czysty raport pokazuje zera dla całego projektu, ale wymaga odświeżenia skanu, aby pokazać manifesty. Błąd lub brak skanu nie jest zerem podatności. Historyczne testy nie są przedstawiane jako nowy przebieg. Obok linku do pełnego raportu przycisk **Zgłoś błąd** otwiera formularz, w którym operator może opisać oczekiwaną poprawkę. Po zapisie zgłoszenie trafia do kolumny **To Do** w Kanbanie, bez uruchamiania fabryki. W Kanbanie otwórz **Więcej** na karcie zakończonego zadania, żeby zobaczyć raport jego plików. **Odśwież analizę jakości** działa dla projektu z wolną blokadą, wymaga sesji operatora i zgody; nie uruchamia aplikacji ani testów.
 
+### Architektura projektu
+
+**Architektura projektu** to osobny panel pod **Jakością kodu projektu**. Fabryka sprawdza reguły na zintegrowanym kodzie po każdym sprincie, również przy `codeQuality.enabled=false`. Samo otwarcie panelu nie uruchamia agentów.
+
+Architekt określa granice modułów i reguły w `plan.fitness` podczas planowania projektu. W starszym projekcie uzupełnia je przy planowaniu kolejnego sprintu. Aby zrobić to wcześniej, po zwolnieniu blokady projektu wybierz **Odśwież jakość i architekturę** przy włączonych `codeQuality.enabled` i `codeQuality.agentEnabled`. Odświeżenie może uruchomić płatnych agentów Architect i CodeQuality oraz skonfigurowane skany Snyk. Do czasu przygotowania reguł projektu obowiązują doradcze reguły bazowe.
+
+| Widok | Na co zwrócić uwagę |
+|---|---|
+| **Fitness functions** | Filtruj błędy, ostrzeżenia i brakujące pomiary. Rozwiń regułę, aby porównać wymaganie z wynikiem i historią. Nowe naruszenie oznacza, że poprzednio spełniona reguła zgłasza błąd lub ostrzeżenie. |
+| **Moduły** | Wybierz moduł w tabeli lub na wykresie Main Sequence. Sprawdź zależności przychodzące i wychodzące, niestabilność, spójność i cykle. Abstrakcyjność i odległość od linii równowagi dotyczą modułów C#. |
+| **Macierz DSM** | Moduł w wierszu korzysta z modułu w kolumnie. Kliknij liczbę połączeń, aby zobaczyć przykład w kodzie. Wykrzyknik oznacza zależność od mniej stabilnego modułu. |
+| **Ewolucja** | Przejrzyj liczbę dodanych i usuniętych linii, często zmieniane pliki oraz moduły zmieniane razem. Analiza obejmuje do 100 zaakceptowanych zadań ze zmianami kodu produkcyjnego C# lub JS/TS w `src/`. Przy starszych zadaniach może brakować danych o liniach. |
+| **Klasy i pliki** | Efferent Coupling (Ce, fan-out) liczy różne klasy lub pliki, z których korzysta dany element. Afferent Coupling (Ca, fan-in) liczy te, które z niego korzystają. Uwzględniamy bezpośrednie zależności klas C# oraz statyczne importy względne i reeksporty JS/TS. Do trendu trafiają tylko pełne pomiary. |
+
+Najedź na nazwę metryki lub ikonę ⓘ, przejdź do niej tabulatorem albo dotknij jej na telefonie. Dymek objaśnia sposób liczenia wyniku. Zamkniesz go klawiszem Esc lub dotknięciem poza podpowiedzią.
+
+**Ocena architektury** to procent spełnionych reguł wśród zmierzonych. Sprawdź też pokrycie pomiarem. `NOT MEASURED` oznacza brak podstaw do oceny i nie podnosi wyniku. `WARNING` jest zaleceniem. `FAIL` dla reguły `error` blokuje wdrożenie. Zmiana zestawu reguł rozpoczyna nową serię ocen, obejmującą do 30 pomiarów.
+
+**Otwórz specyfikację reguł** prowadzi do `docs/architecture/fitness-functions.md`, a **Raport architektury** do `docs/quality/fitness.md`. [Przykład konfiguracji i lista reguł](../README.md#project-fitness-functions) pokazują też, jak test ma przekazać wynik. Przykładowo udana weryfikacja zintegrowanego kodu może wypisać w osobnym wierszu `SF_FITNESS FF-03 245.7` dla czasu P95 w milisekundach. Ręczne odświeżenie nie uruchamia testów.
+
 ### Raport z testów aplikacji
 
 W szczegółach projektu osobna, zwijana sekcja **Raport z testów aplikacji** pokazuje liczbę wykonanych, zaliczonych, niezaliczonych i pominiętych testów oraz bieżącą liczbę zgłoszonych i otwartych błędów w Kanbanie całego projektu. Błędy w Kanbanie to zgłoszenia, nie kopia licznika niezaliczonych testów. Raport pokazuje ostatnią zapisaną weryfikację końcową z datą i sprintem. Jeśli jej nie ma, pokazuje odrębnie oznaczoną weryfikację zadań. Sumuje rozpoznane podsumowania z ostatniego uruchomienia każdego polecenia, bez doliczania ponowień ani prób uruchomienia usług. Przy braku liczników pokazuje „—”, nie zero. Otwarcie raportu nie uruchamia testów.
@@ -71,6 +99,12 @@ Administrator może otworzyć **Ustawienia → Modele agentów** lub użyć link
 3. Wróć do projektu i odśwież analizę. Jeśli proces ma własną zmienną `SNYK_TOKEN`, ma ona pierwszeństwo; w przeciwnym razie używany jest zapis panelu albo istniejąca sesja `snyk auth`.
 
 Zapis nie trafia do `factory.json` ani projektu. Na Windows przechowuje go DPAPI dla bieżącego konta, więc panel i CLI powinny działać jako ten sam użytkownik. Na systemach Unix plik w `<FACTORY_ROOT>/.secrets/` chronią uprawnienia `0600` (katalog `0700`), bez szyfrowania pliku. Nie udostępniaj tego katalogu, nie umieszczaj go w repozytorium ani w zwykłych kopiach projektów. Używaj panelu lokalnie lub przez zaufany tunel SSH.
+
+### Usuwanie projektu
+
+Administrator może wybrać **Sterowanie → Usuń projekt** w widoku projektu, gdy sterowanie jest włączone. Najpierw zatrzymaj Dev i Stage i poczekaj na zakończenie sprintu oraz pozostałych operacji. Wpisz dokładny identyfikator projektu z zachowaniem wielkości liter. Gdy dane projektu zmienią się w trakcie potwierdzania, otwórz okno ponownie.
+
+Operacja trwale usuwa lokalny kod, historię, pliki Dev i Stage oraz kopie robocze agentów. Pozostawia zewnętrzne repozytoria, usługi i wolumeny baz. Dane dostępowe PostgreSQL trafiają do prywatnego archiwum w `factory/.secrets/postgres/deleted/`. Dla nowej bazy użyj innego identyfikatora projektu. Jeśli po usunięciu pozostaną pliki, sprawdź w logach panelu ścieżkę katalogu `factory/.deleting-*`.
 
 ### Odzyskiwanie miejsca po próbach
 
@@ -177,6 +211,8 @@ Przed aktualizacją serwera poczekaj na zakończenie sprintów i zatrzymaj aplik
 | GET | `/api/admin/accounts` | Lista kont i status kodu (tylko admin) |
 | POST | `/api/admin/invite`, `/api/admin/invite/revoke` | Obrót lub unieważnienie kodu (tylko admin) |
 | POST | `/api/admin/accounts/{username}/status` | Zmiana dostępu operatora (`enabled`, tylko admin) |
+| GET | `/api/admin/projects/{nazwa}/delete` | Podgląd usunięcia i bieżąca wartość `revision` (tylko admin) |
+| POST | `/api/admin/projects/{nazwa}/delete` | `{ "confirmation": "dokładny-identyfikator-projektu", "revision": "wartość-z-podglądu" }` — trwałe usunięcie projektu (tylko admin) |
 | GET | `/api/overview` | Projekty, role, aktywność i ostatnie operacje |
 | GET | `/api/projects/{nazwa}` | Szczegóły projektu, blokady, powiązane zgłoszenia i wszystkie sprinty |
 | GET | `/api/projects/{nazwa}/sprints/{sprintId}/diagnostics` | Zapisane błędy prób, odmowy i zgody operatora dla sprintu |

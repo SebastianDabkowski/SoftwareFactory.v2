@@ -6,8 +6,11 @@ import { Kanban } from './Kanban';
 import type { BoardCard } from './api';
 import { DecisionPanel } from './DecisionPanel';
 import { QualityPanel } from './QualityPanel';
-import { RequirementsPanel } from './RequirementsPanel';
+import { MetricHints } from './MetricInfo';
+import { ArchitecturePanel } from './ArchitecturePanel';
+import { DesignQuestionForm, RequirementsPanel } from './RequirementsPanel';
 import { ProjectCodeInput, type CodeSelection } from './ProjectCodeInput';
+import { ProjectDeletion } from './ProjectDeletion';
 import { importProjectCode, type ImportJob, type RuntimeRepair } from './api';
 import { ScenarioReportPanel, TestReportPanel } from './TestReportPanel';
 import { price, shortPrice, tokenMillions, tokens, UsagePanel, UsageSummary } from './UsagePanel';
@@ -48,6 +51,7 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
 }
 
 const labels: Record<string, string> = {
+  awaitingDesign: 'Czeka na wybór stylu',
   created: 'Utworzony', planned: 'Zaplanowany', running: 'W toku', completed: 'Ukończony', blocked: 'Zablokowany',
   stopped: 'Zatrzymana', starting: 'Rozruch', failed: 'Niepowodzenie', pending: 'Oczekuje', done: 'Gotowe',
   needsRework: 'Do poprawy', interrupted: 'Przerwany', unconfirmed: 'Niepotwierdzona', succeeded: 'Zakończono',
@@ -61,10 +65,11 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : '
 
 function Badge({ status, text }: { status: string; text?: string }) {
   const tone = ['completed', 'done', 'succeeded'].includes(status) ? 'green' : ['running', 'starting'].includes(status) ? 'blue'
-    : ['blocked', 'failed', 'needsRework', 'interrupted', 'unconfirmed'].includes(status) ? 'amber' : 'gray';
+    : ['awaitingDesign', 'blocked', 'failed', 'needsRework', 'interrupted', 'unconfirmed'].includes(status) ? 'amber' : 'gray';
   return <span className={`badge ${tone}`}><span className="dot" />{text ?? labels[status] ?? status}</span>;
 }
 function ProcessBadge({ project, jobs, warning }: { project: Project; jobs: Job[]; warning?: ProjectWarning }) {
+  if (project.awaitingDesign) return <Badge status="awaitingDesign" />;
   if (warning) return <Badge status={warning.planning ? 'running' : 'unconfirmed'} text={warning.badge} />;
   const active = jobs.find(job => job.project === project.name && job.status === 'running');
   if (active?.action === 'runtime-repair') return <Badge status="running" text={active.step === 'stop' ? 'Zatrzymywanie Dev' : 'Naprawa aplikacji'} />;
@@ -257,6 +262,17 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
             jobs={jobs.filter(job => job.project === name)} warnings={warnings.filter(item => item.project === name)} open={action => setModal({ action, name })}
             onNameSaved={() => {
               notify('Zapisano nazwę projektu');
+              detail.refresh.current(); overview.refresh.current();
+            }}
+            onDeleted={cleanupIncomplete => {
+              if (location.hash === href(name)) location.replace('#/projects');
+              setSubmittedJob(job => job?.project === name ? undefined : job);
+              overview.refresh.current();
+              if (cleanupIncomplete) notify('Usunięto projekt', `${name} · Część plików pozostała na dysku. Sprawdź logi panelu.`, 'error');
+              else notify('Usunięto projekt', name);
+            }}
+            onDesignSaved={() => {
+              notify('Zapisano odpowiedź', 'Wybierz „Start sprintu”, aby agent przygotował design system.');
               detail.refresh.current(); overview.refresh.current();
             }}
             onFeedbackSaved={() => {
@@ -666,10 +682,11 @@ function RuntimeRepairStatus({ repair, disabled, resume }: { repair: RuntimeRepa
   </div>;
 }
 
-function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNameSaved }: {
+function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNameSaved, onDesignSaved, onDeleted }: {
   warnings: ProjectWarning[];
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action) => void;
-  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void;
+  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void; onDesignSaved: () => void;
+  onDeleted: (cleanupIncomplete: boolean) => void;
 }) {
   const { project, sprints, board, blockers = [], bugs = [], submissions = [] } = data;
   const [selectedCard, setSelectedCard] = useState<BoardCard>();
@@ -693,9 +710,12 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
     <AgentWarnings items={warnings} />
     <section className="panel inset" aria-labelledby="project-controls"><h2 id="project-controls">Sterowanie</h2>
       {data.runtimeRepair && <RuntimeRepairStatus repair={data.runtimeRepair} disabled={!enabled || busy} resume={() => open('runtime-repair')} />}
-      <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : 'Sterowanie sprintem i obsługa prób.'}</p>
+      {data.designQuestion
+        ? <DesignQuestionForm key={data.designQuestion.requestId} project={project.name} prompt={data.designQuestion}
+            enabled={enabled} busy={busy || project.lock !== 'free'} saved={onDesignSaved} />
+        : <p className="muted">{busy ? 'Panel wykonuje operację dla tego projektu.' : 'Sterowanie sprintem i obsługa prób.'}</p>}
       {enabled ? <div className="buttons">{(['start', 'retry'] as const).map(action => <button className={`button ${action === 'start' ? 'primary' : ''}`} key={action}
-        disabled={busy || project.lock !== 'free' || project.status === 'running'}
+        disabled={!!data.designQuestion || busy || project.lock !== 'free' || project.status === 'running'}
         onClick={() => open(action)}>{actions[action]}</button>)}
         <button type="button" className="button" disabled={busy || project.lock !== 'free'} onClick={() => setCleanupOpen(true)}>Wyczyść stare próby</button>
       </div> : <p className="mode"><Icon name="lock" size={16} /> Operacje niedostępne.</p>}
@@ -714,7 +734,8 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
             <div className="buttons"><button type="button" className="button" disabled={!enabled || busy || project.lock !== 'free'}
               onClick={() => setScopeTask(blocker.id)}>Sprawdź rozszerzenie zakresu</button></div>}
         </article>)}
-      </details> : !planning && data.error && <Notice>{data.error}</Notice>}
+      </details> : !data.designQuestion && !planning && data.error && <Notice>{data.error}</Notice>}
+      {isAdmin && <ProjectDeletion project={project} stageRuntime={data.stageRuntime} enabled={enabled} busy={busy} onDeleted={onDeleted} />}
     </section>
     <div className="project-grid">
       <section className="panel inset"><h2>Stan projektu</h2><dl>
@@ -756,9 +777,13 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
     <RequirementsPanel areas={data.requirements} cards={board.cards} />
     <Kanban project={project.name} cards={board.cards} selected={selectedCard} setSelected={setSelectedCard}
       submissions={submissions} feedbackError={data.feedbackError} canComment={enabled} onCommentSaved={onFeedbackSaved} />
-    <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
-      canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
-      canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
+    <MetricHints>
+      <QualityPanel project={project.name} reference={data.codeQuality} overview={data.qualityOverview}
+        canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')}
+        canManageSnyk={isAdmin} canReportBug={enabled} reportBug={() => setFeedbackMode('bug')} />
+      <ArchitecturePanel project={project.name} snapshot={data.architecture} fitness={data.fitness}
+        canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('quality')} />
+    </MetricHints>
     <ScenarioReportPanel report={data.testReport} cards={board.cards} />
     <TestReportPanel report={data.testReport} bugs={board.bugs} feedbackIncomplete={Boolean(data.feedbackError)} />
     <details className="panel inset goal stage-plan"><summary className="section-toggle">Plan wdrożenia stage</summary>

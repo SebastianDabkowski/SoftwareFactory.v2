@@ -1,5 +1,13 @@
 # SoftwareFactory.v2 — panel operacyjny
 
+## Słownik domenowy
+
+W szczegółach projektu pod decyzjami ADR otwórz **Słownik domenowy**. Wyszukaj pojęcie, inną nazwę lub fragment definicji. Numer ADR prowadzi do decyzji, w której użyto tego pojęcia. **Otwórz Markdown** pokazuje dokument `docs/domain-glossary.md`.
+
+Architekt zakłada słownik podczas planowania projektu, a w starszych projektach przy kolejnym planowaniu sprintu. Uzupełnia definicje na podstawie wymagań i ustaleń z analitykiem biznesowym. Nowe decyzje muszą zawierać nazwy ze słownika. Wcześniejsze ADR-y pozostają bez zmian.
+
+Gdy projekt jest wolny, możesz wybrać **Aktualizuj słownik** i potwierdzić koszt pracy analityka i Architekta. Aktualizacja nie uruchamia sprintu.
+
 ## Design system projektu
 
 Po analizie biznesowej agent Design System sprawdza styl i kolory w celu projektu oraz istniejącym interfejsie. Jeśli czegoś brakuje, otwórz **Sterowanie** w szczegółach projektu. Wpisz preferencje, np. „jasny interfejs, granat i turkus, zwarte tabele”, albo „wybierz za mnie”. Kliknij **Zapisz odpowiedź**, a potem **Start sprintu**. Sam zapis nie uruchamia modelu.

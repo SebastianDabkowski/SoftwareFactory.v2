@@ -22,6 +22,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 throw new InvalidDataException("Architect response lacks a complete architectureDecisions report.");
             if (!FitnessPolicy.ValidResponse(request, result))
                 throw new InvalidDataException("Architect must define valid project-specific fitness modules and rules.");
+            if (!DomainGlossary.ValidResponse(request, result))
+                throw new InvalidDataException("Architect must supply a valid domain glossary and use its canonical terms in each ADR.");
             return result;
         }
         finally
@@ -235,6 +237,9 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                             "Return your complete previous JSON with all original fields plus a valid architectureDecisions array. "
                             + (request.Instructions.Contains(FitnessPolicy.RequestTag, StringComparison.Ordinal)
                                 ? "Also include the mandatory fitness policy exactly as specified, with at least three rules including a scoped rule. " : "")
+                            + (request.Glossary != null ? "Check domainGlossary (array of new or revised terms only). Seed if empty at planning. "
+                                + "For each ADR supply domainTerms with 1-8 exact preferred names from the resulting project glossary. "
+                                + "Use each name verbatim in title, context or decision. For domain-glossary only return architectureDecisions=[] and approved=false. " : "")
                             + "One Polish entry per decision with title, context, decision, pros and cons (nonempty string arrays), "
                             + "consequences (string), taskIds (array). Use [] only for a task batch without new decisions, routine sprint selection or factual consultation "
                             + "without decisions. Do not repeat work, change the decision or call tools." });
@@ -443,9 +448,11 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         try
         {
             var result = ParseResult(text);
-            return !ArchitectureDecision.ValidReport(request, result) || !FitnessPolicy.ValidResponse(request, result);
+            return !ArchitectureDecision.ValidReport(request, result) || !FitnessPolicy.ValidResponse(request, result)
+                || !DomainGlossary.ValidResponse(request, result);
         }
         catch (System.Text.Json.JsonException ex) { return ex.Path?.StartsWith("$.architectureDecisions", StringComparison.Ordinal) == true
+            || ex.Path?.StartsWith("$.domainGlossary", StringComparison.Ordinal) == true
             || ex.Path?.StartsWith("$.plan.fitness", StringComparison.Ordinal) == true || ex.Path?.StartsWith("$.fitness", StringComparison.Ordinal) == true; }
         catch (InvalidDataException) { return false; } // Use the ordinary JSON repair path.
     }

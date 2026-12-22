@@ -437,6 +437,18 @@ When the project lock is free, refresh quality analysis in operator mode or use 
 .\factory.cmd quality web-shop1 --allow-exec
 ```
 
+## Project domain glossary
+
+The Architect establishes the project's vocabulary during planning, using the owner's requirements and the Business Analyst's decision. For an existing plan without a glossary, the Architect creates it at the next sprint planning session. The host merges new and revised definitions by preferred term, keeps existing entries, and stores the glossary in `docs/domain-glossary.md` and `.factory/history/domain-glossary.json`.
+
+Each new architecture decision record (ADR) lists its canonical `domainTerms` and uses them in the title, context or decision. The host checks both the names and their use before accepting the record. Past ADRs remain unchanged.
+
+Open **Słownik domenowy** in the project panel to search names, aliases and definitions or follow links to related decisions. To refresh the vocabulary between sprints, choose **Aktualizuj słownik** or run the command below while the project lock is free. This can incur BA and Architect model charges. It leaves the plan and sprint unchanged.
+
+```powershell
+.\factory.cmd glossary web-shop1 --allow-exec
+```
+
 ## Deployment verification
 
 The Deployer writes a time-limited test harness in `scripts/verify-launch.mjs` and returns `status=needsVerification`, `messages=[]`, and a `deployment.launchVerification` command of `node scripts/verify-launch.mjs`. The host runs the harness **before review**, records the results, and passes them to the Reviewer with open bugs. Each harness command has a maximum of 900 seconds. Missing tests, missing evidence, or a nonzero result prevent acceptance.

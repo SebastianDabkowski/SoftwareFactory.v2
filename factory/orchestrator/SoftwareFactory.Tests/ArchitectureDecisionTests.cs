@@ -49,7 +49,8 @@ public sealed class ArchitectureDecisionTests
         var history = f.Store.HistoryPath("proj1");
         using var journal = new EventJournal(history) { SprintId = "sprint-0001" };
         var team = new AgentCoordinator(f.Store, new FactoryOptions(), f.Agents, journal);
-        var json = Json.Serialize(new AgentResult { Summary = "Queue", ArchitectureDecisions = [Entry] });
+        var json = Json.Serialize(new AgentResult { Summary = "Queue", ArchitectureDecisions = [Entry with { DomainTerms = ["Import"] }],
+            DomainGlossary = [new("Import", "Przeniesienie katalogu produktów z pliku dostawcy.")] });
         f.Agents.OnRun = request => Task.FromResult(request.Role == AgentRole.Architect
             ? PiAgentRunner.ParseResult(json) : f.Agents.Default(request));
         await team.ExecuteAsync(AgentRole.Architect, "task-101", f.Store.ProjectPath("proj1"), "Design", default);

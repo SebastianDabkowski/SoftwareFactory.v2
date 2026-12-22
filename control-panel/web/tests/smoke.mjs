@@ -897,7 +897,7 @@ test('token and cost accounting combines historical Pi and current records once,
 async function seedAdr(name) {
   const dir = join(root, 'projects', name, '.factory');
   await mkdir(join(dir, 'history'), { recursive: true });
-  await writeFile(join(dir, 'state.json'), JSON.stringify({ name, status: 'completed', plan: {
+  await writeFile(join(dir, 'state.json'), JSON.stringify({ name, goal: 'Import danych', status: 'completed', plan: {
     tasks: [{ id: 'task-101', title: 'Import danych', status: 'done' }],
   } }));
   const log = join(dir, 'history', 'events.jsonl');
@@ -958,6 +958,89 @@ test('ADR detail after usage, task dialog and mobile layout', { skip: process.en
       await page.locator('.kanban-dialog[open]').waitFor();
       assert.match(await page.locator('#kanban-card-title').innerText(), /Import danych/);
       await page.keyboard.press('Escape');
+      assert.equal(await item.locator('.adr-terms').count(), 0);
+      const glossary = page.locator('.domain-glossary');
+      await glossary.locator('summary').click();
+      assert.match(await glossary.innerText(), /Architekt przygotuje pierwsze pojęcia/);
+      assert.equal(await glossary.locator('a').count(), 0);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+async function seedGlossary(name) {
+  const { log, row } = await seedAdr(name);
+  const project = join(root, 'projects', name);
+  const glossary = { updatedAt: '2026-12-19T13:45:00Z', terms: [
+    { term: 'Przesyłka', definition: 'Archiwum plików przekazanych do importu.', aliases: [] },
+    { term: 'Zlecenie importu', definition: 'Wniosek o przetworzenie przesyłki.', aliases: ['Import wsadowy'] },
+  ] };
+  await writeFile(join(project, '.factory', 'history', 'domain-glossary.json'), JSON.stringify(glossary));
+  await mkdir(join(project, 'docs'), { recursive: true });
+  await writeFile(join(project, 'docs', 'domain-glossary.md'), '# Słownik domenowy\n\n## Zlecenie importu\n');
+  await appendFile(log, JSON.stringify({ ...row, invocationId: 'with-term', data: { status: 'complete',
+    architectureDecisions: [{ ...row.data.architectureDecisions[0], title: 'Zlecenie importu w tle',
+      decision: 'Zlecenie importu trafia do kolejki.', domainTerms: ['Zlecenie importu'] }] } }) + '\n');
+  return glossary;
+}
+
+test('domain glossary exposes project terms, protected Markdown and ADR references, requires consent', async () => {
+  const name = 'domain-api';
+  const glossary = await seedGlossary(name);
+  const url = api + '/api/projects/' + name;
+  assert.equal((await rawFetch(url + '/domain-glossary')).status, 401);
+  assert.equal((await fetch(api + '/api/projects/sample-app/domain-glossary')).status, 404);
+  const detail = await (await fetch(url)).json();
+  assert.deepEqual(detail.domainGlossary.terms, glossary.terms);
+  assert.equal(Date.parse(detail.domainGlossary.updatedAt), Date.parse(glossary.updatedAt));
+  assert.deepEqual(detail.decisions[0].domainTerms, ['Zlecenie importu']);
+  assert.equal(detail.decisions[1].domainTerms, undefined);
+  const report = await fetch(url + '/domain-glossary');
+  assert.equal(report.status, 200);
+  assert.match(report.headers.get('content-type'), /text\/plain/);
+  assert.match(await report.text(), /## Zlecenie importu/);
+  const denied = await post('/projects/' + name + '/actions', { action: 'glossary', confirmExecution: false });
+  assert.equal(denied.status, 400);
+  assert.match((await denied.json()).title, /zgoda/);
+});
+
+test('domain glossary search, links to decisions and update dialog on desktop and mobile', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'domain-ui';
+  const { terms } = await seedGlossary(name);
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 360 ? 'dark' : 'light' });
+      page.setDefaultTimeout(7500);
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      const panel = page.locator('.domain-glossary');
+      await panel.locator('summary').click();
+      const search = panel.getByRole('searchbox', { name: 'Szukaj w słowniku' });
+      assert.deepEqual(await panel.locator('dt').allTextContents(), terms.map(t => t.term));
+      assert.equal(await panel.getByRole('link', { name: 'Otwórz Markdown' }).getAttribute('href'), '/api/projects/' + name + '/domain-glossary');
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (process.env.PANEL_TEST_SCREENSHOTS) await panel.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'domain-glossary-' + width + '.png') });
+      for (const [query, result] of [['przesylka', 'Przesyłka'], ['WNIOSEK', 'Zlecenie importu'], ['wsadowy', 'Zlecenie importu']]) {
+        await search.fill(query);
+        assert.deepEqual(await panel.locator('dt').allTextContents(), [result]);
+        assert.match(await panel.getByRole('status').innerText(), /1 z 2/);
+      }
+      await search.fill('nieznane');
+      assert.match(await panel.getByRole('status').innerText(), /Brak pasujących pojęć/);
+      await search.clear();
+      await panel.getByRole('button', { name: 'ADR-0004' }).click();
+      const entry = page.locator('#decision-ADR-0004');
+      await entry.locator('.adr-terms').getByText(terms[1].definition).waitFor();
+      assert.equal(await entry.locator('.adr-terms dt').innerText(), terms[1].term);
+      assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (process.env.PANEL_TEST_SCREENSHOTS) await entry.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'domain-adr-' + width + '.png') });
+      await panel.getByRole('button', { name: 'Aktualizuj słownik' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Aktualizuj słownik' });
+      assert.match(await dialog.innerText(), /nie uruchamia sprintu/);
+      const consent = dialog.getByRole('checkbox', { name: /płatne użycie modeli przez Architekta i analityka/ });
+      assert.ok(await consent.evaluate(el => el.required && !el.checked));
+      await dialog.getByRole('button', { name: 'Anuluj' }).click();
       await page.close();
     }
   } finally { await browser.close(); }
@@ -3015,6 +3098,73 @@ test('admin edits an agent model from the portal and sees it after reload', { sk
   }
 });
 
+test('GitHub sync has a separate admin panel, setup guide and independent save feedback', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  const file = join(root, 'factory.json');
+  const original = await readFile(file, 'utf8');
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, colorScheme: 'dark' });
+    page.setDefaultTimeout(7500);
+    await gotoAsAdmin(page, api + '/#/settings');
+    const models = page.getByRole('region', { name: 'Modele agentów' });
+    const github = page.getByRole('region', { name: 'Synchronizacja z GitHubem' });
+    const enable = github.getByRole('button', { name: 'Włącz synchronizację' });
+    const pause = github.getByRole('button', { name: 'Wstrzymaj synchronizację' });
+    await enable.waitFor();
+    assert.equal(await models.getByLabel('Profil').inputValue(), 'defaults');
+    assert.equal(await github.evaluate(panel => panel.previousElementSibling?.getAttribute('aria-labelledby')), 'agent-model-settings-title');
+    assert.equal(await github.getByRole('link', { name: 'Historia Self Fix' }).getAttribute('href'), '#/self-fix/history');
+    const instructions = github.locator(':scope > details');
+    await instructions.locator(':scope > summary').click();
+    const guide = await instructions.innerText();
+    assert.match(guide, /Settings → Deploy keys → Add deploy key/);
+    assert.match(guide, /SELF_FIX_LOCAL=1/);
+    for (const setting of ['SELF_FIX_GITHUB_OUTBOX=1', 'SELF_FIX_GITHUB_REPO', 'SELF_FIX_GITHUB_BRANCH', 'SELF_FIX_ENABLED=1', 'SELF_FIX_VERIFY', 'SELF_FIX_DEPLOY'])
+      assert.ok(guide.includes(setting), setting);
+    await instructions.locator('details summary').click();
+    for (const setting of ['SELF_FIX_REPO', 'SELF_FIX_BRANCH', 'SELF_FIX_LOCAL=0', 'SELF_FIX_PREFLIGHT'])
+      assert.ok((await instructions.innerText()).includes(setting), setting);
+    await instructions.locator('details summary').click();
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.emulateMedia({ colorScheme: width === 320 ? 'light' : 'dark' });
+      assert.ok(await github.evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await github.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'github-sync-' + width + '.png') });
+    }
+
+    await models.getByLabel('Profil').selectOption('selffix');
+    assert.equal(await models.getByText('Synchronizacja z GitHubem').count(), 0);
+    const model = models.getByLabel('Model', { exact: true });
+    await model.fill('pending-self-fix-model');
+    await enable.click();
+    await pause.waitFor();
+    await github.getByRole('status').waitFor();
+    assert.equal(await models.getByRole('status').count(), 0);
+    assert.equal(await model.inputValue(), 'pending-self-fix-model');
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).agentProfiles, JSON.parse(original).agentProfiles);
+    await models.getByRole('button', { name: 'Zapisz ustawienia modeli' }).click();
+    await models.getByRole('status').waitFor();
+    assert.doesNotMatch(await github.innerText(), /Zapisano konfigurację modeli/);
+    await page.reload();
+    await pause.waitFor();
+    await appendFile(file, '\n');
+    await pause.click();
+    await github.getByRole('alert').waitFor();
+    assert.equal(await models.getByRole('alert').count(), 0);
+    await github.getByRole('button', { name: 'Wczytaj ponownie' }).click();
+    await pause.click();
+    await enable.waitFor();
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(stored.selfFixGitHubSync, false);
+    assert.equal(stored.agentProfiles.selfFix.model, 'pending-self-fix-model');
+  } finally {
+    await browser.close();
+    await writeFile(file, original);
+  }
+});
+
 test('admin can configure Snyk from settings without any secret being shown after save', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
@@ -3494,7 +3644,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Słownik domenowy 0', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();

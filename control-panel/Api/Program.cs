@@ -291,6 +291,7 @@ api.MapGet("/projects/{name}/sprints/{sprintId}/diagnostics", async (string name
 api.MapGet("/projects/{name}/code-quality", (string name, FactoryStore store) => QualityReportFile(store, name, null));
 api.MapGet("/projects/{name}/fitness", (string name, FactoryStore store) => FitnessFile(store, name, false));
 api.MapGet("/projects/{name}/fitness-policy", (string name, FactoryStore store) => FitnessFile(store, name, true));
+api.MapGet("/projects/{name}/domain-glossary", (string name, FactoryStore store) => GlossaryFile(store, name));
 api.MapGet("/projects/{name}/tasks/{taskId}/code-quality", (string name, string taskId, FactoryStore store) => QualityReportFile(store, name, taskId));
 
 api.MapGet("/projects/{name}/tasks/{taskId}/scope-review", async (string name, string taskId, ScopeApproval scope, CancellationToken ct) =>
@@ -341,7 +342,7 @@ api.MapPost("/projects/{name}/actions", async (string name, HttpRequest request,
     ActionRequest? body;
     try { body = await request.ReadFromJsonAsync<ActionRequest>(ct); }
     catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
-    if (body?.Action is not ("start" or "retry" or "runtime-repair" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality")) return Error(400, "Nieznana operacja.");
+    if (body?.Action is not ("start" or "retry" or "runtime-repair" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality" or "glossary")) return Error(400, "Nieznana operacja.");
     if (body.Action is not ("stop" or "stage-stop") && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu i użycie modeli.");
     if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) return Error(404, "Nie znaleziono projektu.");
     if (body.Action == "runtime-repair")
@@ -376,6 +377,21 @@ static object SnykSettings(FactoryStore store, CodeQualityOptions options) => ne
 };
 static bool IsSettingsError(Exception e) => e is InvalidDataException or IOException or UnauthorizedAccessException
     or CryptographicException or System.Text.Json.JsonException;
+static IResult GlossaryFile(FactoryStore store, string name)
+{
+    if (!ValidId(name)) return Error(400, "Nieprawidłowy identyfikator projektu.");
+    try
+    {
+        _ = store.Load(name);
+        var root = store.ProjectPath(name);
+        if (DomainGlossary.Read(root) is null) return Error(404, "Brak słownika domenowego projektu.");
+        var path = FactoryStore.SafePath(root, DomainGlossary.ReportPath);
+        return File.Exists(path) ? Results.File(path, "text/plain; charset=utf-8") : Error(404, "Brak pliku słownika domenowego.");
+    }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
+    catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+    { return Error(409, "Nie można bezpiecznie odczytać słownika domenowego."); }
+}
 static IResult FitnessFile(FactoryStore store, string name, bool policy)
 {
     if (!ValidId(name)) return Error(400, "Nieprawidłowy identyfikator projektu.");

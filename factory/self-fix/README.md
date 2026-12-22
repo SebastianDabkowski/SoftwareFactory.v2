@@ -39,6 +39,25 @@ Failed repairs do not repeat every minute. Inspect journald for softwarefactory-
 
 Self Fix can prepare changes to `factory/public-router/router.mjs` and `router.test.mjs`. It runs the router tests in a temporary directory, runs the configured verifier, and saves the tested patch as `candidate-<incident>.json` in the Self Fix state directory. The history shows `awaitingRouterApproval` and lists the changed files. The operator reviews the saved patch and deploys an approved version through the normal router release process. The GitHub synchronization setting does not publish router candidates.
 
+## Model and GitHub synchronization
+
 In the administrator panel, open Settings → Agent models → Self Fix to set the provider, model and reasoning. Empty overrides inherit the factory defaults. The service reads the profile from factory.json before the next Pi invocation.
 
-GitHub synchronization is off by default. A verified patch waits in the service state directory. Enable synchronization from the Self Fix profile to retry verification and push it during the next eligible scan. Publication requires the same base commit and a sprint that still needs retry. If GitHub has moved, the saved patch stays pending for operator review. To retry a failed publication after resolving the cause, remove only that candidate's .publish receipt.
+Open **Settings → Synchronizacja z GitHubem** to allow or pause publishing independently of the selected model. The switch is off by default and records permission to publish. It does not configure or test repository access.
+
+### Publish after local verification and deployment preparation
+
+Keep the local deployment configuration above. Enable `SELF_FIX_GITHUB_OUTBOX=1` in `/etc/softwarefactory-self-fix.env`. Create `/var/lib/softwarefactory-self-fix/github-outbox` as `factory:factory` with mode 0750. New verified repairs enter this queue after successful local deployment preparation. Previously saved candidates are excluded. Pausing publication leaves queued patches on the VPS and keeps local recovery running.
+
+1. Create a separate branch, for example `self-fix/ovh`, from the corresponding factory release. Give a dedicated [GitHub deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys) write access to this repository. GitHub grants access at repository scope. The publisher accepts only a `self-fix/<name>` target and never force-pushes.
+2. Keep the key and verified GitHub host keys in `/etc/softwarefactory-github/id_ed25519` and `/etc/softwarefactory-github/known_hosts`. Restrict this directory to root. Create `publish.env` there with `SELF_FIX_GITHUB_REPO=git@github.com:owner/repository.git` and `SELF_FIX_GITHUB_BRANCH=self-fix/ovh`. The optional web build variable `VITE_SELF_FIX_GITHUB_TARGET=owner/repository/self-fix/ovh` displays a link to this public branch.
+3. Install `github-publish.py` next to the worker in `/opt/softwarefactory/self-fix` and install the two `softwarefactory-github` units in `/etc/systemd/system`. Run `systemctl daemon-reload` and `systemctl enable --now softwarefactory-github.timer`. The separate service reads the current switch and key through systemd credentials. The model and build do not receive the key.
+4. Review `journalctl -u softwarefactory-github.service` and the target branch. The publisher applies only the new delta to the remote branch, without the private baseline. A conflict or failed push keeps the patch pending and stops later patches in that run. Reconcile the branch before retrying. Receipts under `/var/lib/softwarefactory-github` prevent repeated publication.
+
+Run `python3 factory/self-fix/test_github_publish.py` on Linux for isolated Git tests.
+
+### Publish before deployment
+
+For this alternative, set `SELF_FIX_ENABLED=1`, `SELF_FIX_LOCAL=0`, `SELF_FIX_REPO` and `SELF_FIX_BRANCH` in `/etc/softwarefactory-self-fix.env`. The service account needs non-interactive clone and push access to the factory branch. Configure absolute executable paths for `SELF_FIX_VERIFY`, `SELF_FIX_PREFLIGHT` (compare the live base before pushing) and `SELF_FIX_DEPLOY` (deploy the published commit). Check that `softwarefactory-self-fix.timer` is active.
+
+When publishing is paused in GitHub mode, verified patches wait in the service state directory. Enabling synchronization allows verification and a direct push during the next eligible scan. Publication requires the same base commit and a sprint that still needs retry. If the branch has moved, the saved patch stays pending for operator review. Check Self Fix history and the target branch for the resulting commit.

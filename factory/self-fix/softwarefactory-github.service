@@ -1,0 +1,28 @@
+[Unit]
+Description=Publish verified Software Factory fixes to the dedicated GitHub branch
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+SupplementaryGroups=factory
+UMask=0077
+StateDirectory=softwarefactory-github
+StateDirectoryMode=0700
+Environment=SELF_FIX_GITHUB_QUEUE=/var/lib/softwarefactory-self-fix/github-outbox
+EnvironmentFile=/etc/softwarefactory-github/publish.env
+LoadCredential=identity:/etc/softwarefactory-github/id_ed25519
+LoadCredential=known_hosts:/etc/softwarefactory-github/known_hosts
+LoadCredential=settings:/opt/softwarefactory/SoftwareFactory.v2/factory/factory.json
+ExecStart=/usr/bin/python3 -IB /opt/softwarefactory/self-fix/github-publish.py
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

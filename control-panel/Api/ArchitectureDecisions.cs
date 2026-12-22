@@ -1,8 +1,10 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using SoftwareFactory.Core;
 
 internal sealed record DecisionRecord(string Number, DateTimeOffset At, string Title, string? Context,
-    string Decision, string[] Pros, string[] Cons, string? Consequences, string[] TaskIds, string? SprintId, bool Archived);
+    string Decision, string[] Pros, string[] Cons, string? Consequences, string[] TaskIds, string? SprintId, bool Archived,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? DomainTerms = null);
 
 internal sealed class ArchitectureDecisions
 {
@@ -33,7 +35,8 @@ internal sealed class ArchitectureDecisions
             if (adr?.IsComplete() != true) continue;
             var ids = (adr.TaskIds ?? []).Prepend(taskId).Distinct(StringComparer.Ordinal).ToArray();
             _records.Add(new(NextNumber(), at, adr.Title, adr.Context, adr.Decision, adr.Pros, adr.Cons,
-                adr.Consequences, ids, sprint, false));
+                adr.Consequences, ids, sprint, false, adr.DomainTerms?.Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Take(8).ToArray()));
         }
     }
 

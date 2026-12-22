@@ -1,16 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { postJson, request, type AgentModelConfiguration, type AgentProfile } from './api';
+import { GitHubSyncSettings } from './GitHubSyncSettings';
 
 const path = '/admin/agent-models';
 const defaults = 'defaults';
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Nie udało się połączyć z panelem.';
 
-export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
+// Both panels write to factory.json. Keep one revision so consecutive saves never use a stale copy.
+export function AgentSettingsPanels({ onSaved }: { onSaved: () => void }) {
   const [settings, setSettings] = useState<AgentModelConfiguration>();
   const [scope, setScope] = useState(defaults);
   const [draft, setDraft] = useState<AgentProfile>();
   const [reload, setReload] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState<'model' | 'github'>();
+  const busy = saving !== undefined;
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
@@ -31,9 +34,9 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
     setMessage('');
   };
 
-  function loadAgain() {
+  function loadAgain(keepDraft = false) {
     setSettings(undefined);
-    setDraft(undefined);
+    if (!keepDraft) setDraft(undefined);
     setError('');
     setMessage('');
     setReload(value => value + 1);
@@ -42,7 +45,7 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!settings || !fields || !changed || busy) return;
-    setBusy(true);
+    setSaving('model');
     setError('');
     setMessage('');
     try {
@@ -51,25 +54,20 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
       setMessage('Zapisano konfigurację modeli. Zostanie użyta przy następnym uruchomieniu fabryki.');
       onSaved();
     } catch (err) { setError(errorText(err)); }
-    finally { setBusy(false); }
+    finally { setSaving(undefined); }
   }
 
   async function saveSync() {
     if (!settings || busy) return;
-    setBusy(true);
-    setError('');
-    setMessage('');
+    setSaving('github');
     try {
-      const updated = await postJson<AgentModelConfiguration>(`${path}/self-fix-github`, {
+      setSettings(await postJson<AgentModelConfiguration>(`${path}/self-fix-github`, {
         revision: settings.revision, enabled: !settings.selfFixGitHubSync,
-      });
-      setSettings(updated);
-      setMessage(updated.selfFixGitHubSync ? 'Włączono synchronizację zweryfikowanych poprawek.' : 'Wstrzymano synchronizację z GitHubem.');
-    } catch (err) { setError(errorText(err)); }
-    finally { setBusy(false); }
+      }));
+    } finally { setSaving(undefined); }
   }
 
-  return <section className="panel inset settings-panel" aria-labelledby="agent-model-settings-title">
+  const modelPanel = <section className="panel inset settings-panel" aria-labelledby="agent-model-settings-title">
     <h2 id="agent-model-settings-title">Modele agentów</h2>
     <p className="muted">Ustaw dostawcę, model i poziom rozumowania dla całej fabryki lub wybranej roli.</p>
     {settings && fields ? <form className="settings-form" onSubmit={save}>
@@ -99,16 +97,15 @@ export function AgentModelSettings({ onSaved }: { onSaved: () => void }) {
           {settings.reasoningLevels.map(level => <option key={level} value={level}>{level}</option>)}
         </select>
       </label>
-      <div className="buttons"><button className="button primary" type="submit" disabled={busy || !changed}>{busy ? 'Zapisuję…' : 'Zapisz ustawienia modeli'}</button></div>
+      <div className="buttons"><button className="button primary" type="submit" disabled={busy || !changed}>{saving === 'model' ? 'Zapisuję…' : 'Zapisz ustawienia modeli'}</button></div>
     </form> : !error && <p>Wczytuję konfigurację modeli…</p>}
-    {settings && role?.id === 'selffix' && <div className="settings-form">
-      <h3>Synchronizacja z GitHubem</h3>
-      <p className="muted">Self Fix publikuje poprawkę po przejściu weryfikacji. Synchronizacja wymaga skonfigurowanego repozytorium i usługi Self Fix na VPS.</p>
-      <div className="buttons"><button className="button" type="button" disabled={busy} onClick={saveSync}>
-        {settings.selfFixGitHubSync ? 'Wstrzymaj synchronizację' : 'Włącz synchronizację'}
-      </button></div>
-    </div>}
-    {error && <div className="notice"><p role="alert">{error}</p><button className="button" type="button" onClick={loadAgain} disabled={busy}>Wczytaj ponownie</button></div>}
+    {error && <div className="notice"><p role="alert">{error}</p><button className="button" type="button" onClick={() => loadAgain()} disabled={busy}>Wczytaj ponownie</button></div>}
     {message && <p className="notice" role="status">{message}</p>}
   </section>;
+
+  return <>
+    {modelPanel}
+    <GitHubSyncSettings enabled={settings?.selfFixGitHubSync} busy={busy} saving={saving === 'github'}
+      loadFailed={!settings && Boolean(error)} onToggle={saveSync} onReload={() => loadAgain(true)} />
+  </>;
 }

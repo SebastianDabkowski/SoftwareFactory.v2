@@ -58,7 +58,7 @@ internal sealed class SplitPlanning
 
     internal static string Instructions(string purpose) =>
         "SPLIT PLANNING. This response replaces the full initial plan template for this call. "
-        + "Return one short JSON object with status=complete, approved=false, summary, messages=[], architectureDecisions and plan. "
+        + "Return one short JSON object with status=complete, approved=false, summary, messages=[], domainGlossary, architectureDecisions and plan. "
         + "Use status=blocked for genuine blockers. Read-only. Do not execute commands, edit files or delegate. "
         + (purpose == Outline
             ? "OUTLINE ONLY. Give plan.architecture (concise contracts, shared paths, setup and test layout), "

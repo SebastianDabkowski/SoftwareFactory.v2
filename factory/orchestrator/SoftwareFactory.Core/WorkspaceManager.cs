@@ -229,6 +229,7 @@ public sealed class WorkspaceManager(FactoryStore store)
     private static bool OwnsChange(WorkItem owner, string path)
     {
         if (path.Equals(DesignStage.Path, StringComparison.OrdinalIgnoreCase) || path.Equals(FitnessPolicy.ReportPath, StringComparison.OrdinalIgnoreCase)
+            || path.Equals(DomainGlossary.ReportPath, StringComparison.OrdinalIgnoreCase)
             || path.StartsWith("docs/quality/", StringComparison.OrdinalIgnoreCase)) return false;
         if (owner.ProjectWideAccess) return true;
         var hiddenBrowserFile = path.StartsWith("tests/browser/", StringComparison.OrdinalIgnoreCase)

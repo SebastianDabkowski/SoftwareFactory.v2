@@ -22,7 +22,8 @@ public static class PlanValidator
             FactoryStore.ValidateId(task.Id);
             if (task.Id.Equals("business", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("deployment", StringComparison.OrdinalIgnoreCase)
                 || task.Id.Equals("sprint-planning", StringComparison.OrdinalIgnoreCase) || task.Id.Equals("design-system", StringComparison.OrdinalIgnoreCase)
-                || task.Id.Equals("fitness-policy", StringComparison.OrdinalIgnoreCase))
+                || task.Id.Equals("fitness-policy", StringComparison.OrdinalIgnoreCase)
+                || task.Id.Equals(DomainGlossary.Assignment, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Reserved stage identifier: {task.Id}");
             if (!ids.Add(task.Id)) throw new InvalidDataException($"Duplicate task: {task.Id}");
         }
@@ -79,6 +80,7 @@ public static class PlanValidator
         && !path.Any(c => char.IsControl(c) || c is ':' or '\\')
         && !PathsOverlap(path, "goal.md") && !PathsOverlap(path, ".factory") && !PathsOverlap(path, ".pi") && !PathsOverlap(path, ".git")
         && !PathsOverlap(path, "docs/quality") && !PathsOverlap(path, FitnessPolicy.ReportPath) && !PathsOverlap(path, "docs/feedback-images")
+        && !PathsOverlap(path, DomainGlossary.ReportPath)
         && !PathsOverlap(path, "docs/tasks") && !PathsOverlap(path, "docs/architecture.md") && !FactoryMetadata.IsSprintCommunicationPath(path)
         && !PathsOverlap(path, "docs/goal.md") && !PathsOverlap(path, "docs/business") && !PathsOverlap(path, "docs/sprints");
 

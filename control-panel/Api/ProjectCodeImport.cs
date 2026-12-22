@@ -34,7 +34,7 @@ internal static class ProjectCodeImport
     };
     private static readonly HashSet<string> FactoryDocs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "goal.md", "architecture.md", "feedback", "feedback.md", "feedback-images", "tasks", "sprints",
+        "goal.md", "architecture.md", "domain-glossary.md", "feedback", "feedback.md", "feedback-images", "tasks", "sprints",
         "business", "quality", "application-version.json", "raport-koncowy.html"
     };
     private static readonly HashSet<string> ProjectRoots = new(StringComparer.OrdinalIgnoreCase)

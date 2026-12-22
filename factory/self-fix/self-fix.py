@@ -606,6 +606,23 @@ def verify_router(checkout):
              "--experimental-test-isolation=none", "--test", "router.test.mjs"], sandbox, env=env)
 
 
+def queue_github_patch(checkout, base, commit, cache):
+    """Export just the verified change, never the private local baseline or its Git history."""
+    data = subprocess.run(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                           base, commit, "--"], cwd=checkout, capture_output=True, check=True, timeout=30).stdout
+    directory = cache / "github-outbox"
+    directory.mkdir(mode=0o750, exist_ok=True)
+    if directory.is_symlink() or not data or len(data) > 256000:
+        raise ValueError("Invalid publication queue or patch")
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+        output.write(data)
+        output.flush()
+        os.fchmod(output.fileno(), 0o640)
+        os.fsync(output.fileno())
+    os.replace(output.name, directory / f"{time.time_ns()}-{digest}.patch")
+
+
 def repair(incident, root, candidate_path, report, decision=None):
     decision = {} if decision is None else decision
     project, sprint, task, attempts, category = incident
@@ -759,6 +776,13 @@ def repair(incident, root, candidate_path, report, decision=None):
             status = result.strip()
             if status not in ("prepared", "queued", "superseded"):
                 raise ValueError("Unknown local deployment result")
+            # Do not backfill saved candidates created before publication was configured.
+            if status != "superseded" and not saved and os.environ.get("SELF_FIX_GITHUB_OUTBOX") == "1":
+                try:
+                    queue_github_patch(checkout, base, commit, candidate_path.parent)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # The verified deployment is already prepared. Never fail its recovery on a Git error.
+                    print(f"GitHub queue failed for {commit}: {type(error).__name__}", file=sys.stderr, flush=True)
             outcome = await_resume(resume_receipt, report) if status == "prepared" else (
                 "resumed" if status == "queued" else "superseded")
             record_history(candidate_path.parent, incident, outcome, summary, paths, decision=decision)

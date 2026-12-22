@@ -135,14 +135,18 @@ export type Submission = { id: string; kind: FeedbackKind; title: string; descri
 export type RequirementArea = { key: string; analysis: string | null; goal: string | null };
 export type DesignQuestion = { requestId: string; question: string };
 export type RuntimeRepair = { bugIds: string[]; phase: 'pending' | 'stopping' | 'starting' | 'failed' | 'manual'; canResume: boolean };
+export type DomainTerm = { term: string; definition: string; aliases?: string[] | null };
+export type DomainGlossary = { updatedAt: string; terms: DomainTerm[] };
 export type DecisionRecord = {
   number: string; at: string; title: string; context: string | null; decision: string;
   pros: string[]; cons: string[]; consequences: string | null; taskIds: string[]; sprintId: string | null; archived: boolean;
+  domainTerms?: string[] | null;
 };
 export type ProjectDetail = { project: Project; goal: string; importAnalysis?: string | null; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
   architecture?: ArchitectureSnapshot | null;
   fitness?: FitnessReport | null;
   decisions?: DecisionRecord[];
+  domainGlossary?: DomainGlossary | null;
   runtimeRepair?: RuntimeRepair | null;
   requirements?: RequirementArea[];
   designQuestion?: DesignQuestion | null;
@@ -160,7 +164,7 @@ export type Agent = { id: string; name: string; description: string; hasDefiniti
 export type AgentProfile = { provider: string | null; model: string | null; thinking: string | null };
 export type AgentModelConfiguration = { revision: string; defaults: AgentProfile; reasoningLevels: string[]; selfFixGitHubSync: boolean;
   roles: { id: string; name: string; overrides: AgentProfile }[] };
-export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality';
+export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality' | 'glossary';
 export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null };
 export type ImportJob = Job & { importedFiles?: number; skippedFiles?: number };
 export type SelfFixStatus = {

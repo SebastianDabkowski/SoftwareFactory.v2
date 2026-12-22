@@ -12,6 +12,23 @@ public sealed class EventJournal(string directory, Action<string>? onActivity = 
     public const string MessagesFile = "agent-messages.jsonl";
     public const string TokensFile = "token-usage.jsonl";
 
+    // The host journal, never a candidate workspace or a model-supplied path, identifies the project.
+    internal string? ProjectRoot(FactoryStore store)
+    {
+        var history = new DirectoryInfo(directory);
+        if (history.Parent is not { Name: ".factory", Parent: { } project } || history.Name != "history") return null;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return project.FullName.Equals(store.ProjectPath(project.Name), comparison) ? project.FullName : null;
+    }
+
+    internal async Task PublishGlossaryAsync(string root, DomainGlossary initial, AgentResult result, CancellationToken ct)
+    {
+        // Concurrent consultations may have read the same version. Merge under the project journal gate.
+        await _gate.WaitAsync(ct);
+        try { DomainGlossary.Publish(root, initial, result); }
+        finally { _gate.Release(); }
+    }
+
     public async Task AppendAsync(string kind, string taskId, string agent, object data, string? invocationId = null)
     {
         // Log public text and tool activity, never provider thinking blocks/signatures.

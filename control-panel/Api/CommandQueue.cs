@@ -148,7 +148,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             };
             var args = process.StartInfo.ArgumentList;
             foreach (var arg in new[] { executable, command, job.Project, "--root", store.Root }) args.Add(arg);
-            if (step is "start" or "retry" or "launch" or "stage-launch" or "quality") args.Add("--allow-exec");
+            if (step is "start" or "retry" or "launch" or "stage-launch" or "quality" or "glossary") args.Add("--allow-exec");
             if (step == "retry") args.Add("--retry-failed");
             if (deploymentSelfFix is not null)
             {

@@ -16,7 +16,7 @@ internal static class FactoryCli
             if (args.Length == 0 || args[0] is "help" or "--help" or "-h") { Help(); return 0; }
             var command = args[0];
             var hasProjectArgument = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal)
-                && command is "create" or "start" or "design-answer" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
+                && command is "create" or "start" or "design-answer" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "glossary" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
             var flags = Parse(args.Skip(hasProjectArgument ? 2 : 1).ToArray());
             if (hasProjectArgument && !flags.TryAdd("project", args[1])) throw new ArgumentException("Project specified twice.");
             var allowed = command switch
@@ -37,7 +37,7 @@ internal static class FactoryCli
                 "stage-run" => ["root", "project", "release", "session", "allow-exec"],
                 "stop" => ["root", "project"],
                 "logs" => ["root", "project", "tail"],
-                "analyze-logs" or "quality" => ["root", "project", "allow-exec"],
+                "analyze-logs" or "quality" or "glossary" => ["root", "project", "allow-exec"],
                 "status" or "report" => ["root", "project"],
                 "history" => ["root", "project", "tail", "agent", "messages", "tokens"],
                 "bugs" => ["root", "project", "id", "sync"],
@@ -341,6 +341,13 @@ internal static class FactoryCli
                         if (analysisState.Runtime.LogMonitor.Error is { } error) throw new InvalidOperationException(error);
                     }
                     break;
+                case "glossary":
+                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Updating the domain glossary consumes model tokens and requires --allow-exec.");
+                    var glossaryProject = ResolveProject(flags, store);
+                    EnsureRoleFiles(store);
+                    await CreateOrchestrator().RefreshDomainGlossaryAsync(glossaryProject, true, ct);
+                    Console.WriteLine(Path.Combine(store.ProjectPath(glossaryProject), DomainGlossary.ReportPath));
+                    return 0;
                 case "quality":
                     if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Code Quality requires --allow-exec.");
                     var qualityProject = ResolveProject(flags, store);
@@ -657,6 +664,7 @@ internal static class FactoryCli
         plan <project> [--file plan.json] Advanced: Architect only or manual plan import
         run <project> --allow-exec [--parallel 1..5]  Implementation only (no BA/deployer)
         quality <project> --allow-exec  Refresh Code Quality reports; no deployment or test rerun
+        glossary <project> --allow-exec Refresh the domain glossary with the Architect and BA without starting a sprint (tokens)
         status [project]                Saved stages/tasks/runtime (no model calls)
         report <project>                Export/refresh the completed project's HTML report (no model calls)
         history <project> [--messages | --tokens] [--tail 30] [--agent ba|designsystem|deployer|architect|developer|frontenddeveloper|qa|reviewer|loganalyst|codequality]

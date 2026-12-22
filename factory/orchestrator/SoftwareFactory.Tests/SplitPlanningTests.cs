@@ -20,7 +20,8 @@ public sealed class SplitPlanningTests
     private static AgentResult Outline(int count = 5) => new()
     {
         Summary = "Overview",
-        ArchitectureDecisions = [new("API", "Context", "Contract", ["Pro"], ["Con"], "Effect")],
+        DomainGlossary = [new("Zlecenie", "Praca powierzona wykonawcy.")],
+        ArchitectureDecisions = [new("API", "Zlecenie", "Contract", ["Pro"], ["Con"], "Effect", DomainTerms: ["Zlecenie"])],
         Plan = new()
         {
             Architecture = "Shared API",
@@ -65,6 +66,7 @@ public sealed class SplitPlanningTests
             Assert.Contains("READ_ONLY_CONSULTATION", r.Instructions);
             if (r.Purpose == SplitPlanning.Outline) return Task.FromResult(Outline());
             Assert.Equal(SplitPlanning.Part, r.Purpose);
+            Assert.Contains("Zlecenie", r.Prompt);
             sizes.Add(Ids(r).Length);
             if (sizes.Count == 1) throw new InvalidDataException(PiAgentRunner.OutputLimitError);
             return Task.FromResult(Details(r));

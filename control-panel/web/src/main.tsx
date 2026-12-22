@@ -5,6 +5,7 @@ import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWor
 import { Kanban } from './Kanban';
 import type { BoardCard } from './api';
 import { DecisionPanel } from './DecisionPanel';
+import { DomainGlossaryPanel } from './DomainGlossaryPanel';
 import { QualityPanel } from './QualityPanel';
 import { MetricHints } from './MetricInfo';
 import { ArchitecturePanel } from './ArchitecturePanel';
@@ -56,7 +57,7 @@ const labels: Record<string, string> = {
   stopped: 'Zatrzymana', starting: 'Rozruch', failed: 'Niepowodzenie', pending: 'Oczekuje', done: 'Gotowe',
   needsRework: 'Do poprawy', interrupted: 'Przerwany', unconfirmed: 'Niepotwierdzona', succeeded: 'Zakończono',
 };
-const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', 'runtime-repair': 'Naprawa aplikacji', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Uruchom stage', 'stage-stop': 'Zatrzymaj stage', quality: 'Odśwież analizę jakości' };
+const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', 'runtime-repair': 'Naprawa aplikacji', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Uruchom stage', 'stage-stop': 'Zatrzymaj stage', quality: 'Odśwież analizę jakości', glossary: 'Aktualizuj słownik' };
 const date = (value: string | null) => value ? new Date(value).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 const time = (value: string) => new Date(value).toLocaleTimeString('pl-PL');
 const href = (name: string) => `#/projects/${encodeURIComponent(name)}`;
@@ -72,6 +73,7 @@ function ProcessBadge({ project, jobs, warning }: { project: Project; jobs: Job[
   if (project.awaitingDesign) return <Badge status="awaitingDesign" />;
   if (warning) return <Badge status={warning.planning ? 'running' : 'unconfirmed'} text={warning.badge} />;
   const active = jobs.find(job => job.project === project.name && job.status === 'running');
+  if (active?.action === 'glossary') return <Badge status="running" text="Aktualizacja słownika" />;
   if (active?.action === 'runtime-repair') return <Badge status="running" text={active.step === 'stop' ? 'Zatrzymywanie Dev' : 'Naprawa aplikacji'} />;
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
@@ -796,7 +798,9 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
         : <p className="muted">Brak planu stage. Wdrożeniowiec przygotuje go podczas kolejnego przygotowania wdrożenia.</p>}
     </details>
     <UsagePanel report={data.usage} />
-    <DecisionPanel records={data.decisions ?? []} cards={board.cards} openTask={setSelectedCard} />
+    <DecisionPanel records={data.decisions ?? []} terms={data.domainGlossary?.terms ?? []} cards={board.cards} openTask={setSelectedCard} />
+    <DomainGlossaryPanel project={project.name} glossary={data.domainGlossary} records={data.decisions ?? []}
+      canRefresh={enabled && !busy && project.lock === 'free'} refresh={() => open('glossary')} />
     <details className="panel sprint-history"><summary className="section-head section-toggle"><h2>Historia sprintów <span className="count">{sprints.length}</span></h2></summary>
       {sprints.length ? sprints.map(sprint => <SprintRow key={sprint.id} sprint={sprint} project={project.name} bugs={bugs} />) : <p className="empty">Brak zapisanych sprintów dla tego projektu.</p>}
     </details>
@@ -1146,6 +1150,7 @@ function CommandDialog({ action, name, close, submitted }: { action: Action; nam
     <form onSubmit={send}><header className="dialog-head"><div><p className="eyebrow">OPERACJA FABRYKI</p><h2 id="dialog-title">{actions[action]}</h2></div><button type="button" className="icon-button" aria-label="Zamknij" onClick={close} disabled={busy}><Icon name="close" /></button></header>
       {name && <p>Projekt: <strong>{name}</strong></p>}
       {action === 'runtime-repair' && <p>Fabryka tymczasowo zatrzyma działającą aplikację Dev i uruchomi sprint naprawczy. Agenci poprawią kod i wykonają testy. Po akceptacji fabryka ponownie wdroży aplikację.</p>}
+      {action === 'glossary' && <p>Architekt skonsultuje pojęcia z analitykiem biznesowym i zaktualizuje słownik tego projektu. Operacja nie uruchamia sprintu ani nie zmienia wcześniejszych decyzji ADR.</p>}
       {action === 'create' && <>
         <label className="field">Identyfikator projektu<input name="name" autoFocus required disabled={busy} maxLength={64} pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="np. katalog-produktow" /></label>
         <label className="field">Cel projektu<textarea name="goal" required disabled={busy} maxLength={8000} rows={4} placeholder="Co ma zbudować lub zmienić fabryka? Nie wpisuj sekretów." /></label>
@@ -1157,6 +1162,7 @@ function CommandDialog({ action, name, close, submitted }: { action: Action; nam
       </>}
       {needsConsent && <label className="consent"><input type="checkbox" name="consent" ref={consent} required disabled={busy} /> <span>{action === 'quality'
         ? 'Zezwalam na analizę projektu przez MSBuild, skan zależności Snyk i użycie agenta, zgodnie z ustawieniami fabryki. Analiza nie uruchamia aplikacji ani nie ponawia testów.'
+        : action === 'glossary' ? 'Zezwalam na płatne użycie modeli przez Architekta i analityka biznesowego (BA) do aktualizacji słownika.'
         : 'Zezwalam na wykonywanie zaufanego kodu, użycie modeli (koszty) i uruchomienie usług na hoście. Fabryka nie jest sandboxem.'}</span></label>}
       {(action === 'stop' || action === 'stage-stop') && <p className="muted">Polecenie zgłosi zatrzymanie bieżącej sesji aplikacji. Nie przerwie sprintu.</p>}
       {error && <p className="notice" role="alert">{error}</p>}

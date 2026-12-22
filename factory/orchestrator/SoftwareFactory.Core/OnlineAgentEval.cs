@@ -55,7 +55,11 @@ internal static class OnlineAgentEval
             && !string.IsNullOrWhiteSpace(result.Summary) && result.Messages is { Count: 0 });
 
         if (request.Role == AgentRole.Architect)
+        {
             yield return new("Kompletne uzasadnienia decyzji architektonicznych", ArchitectureDecision.ValidReport(request, result));
+            if (request.Glossary != null)
+                yield return new("Słownik projektu i pojęcia domenowe w ADR", DomainGlossary.ValidResponse(request, result));
+        }
         switch (request.Purpose)
         {
             case "business-research" or "import-requirements":

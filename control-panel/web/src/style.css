@@ -262,6 +262,20 @@ tr:hover td { background: light-dark(#fbfcff, var(--hover)); }
 .account-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid var(--line); padding: 8px 0; font-size: 13px; }
 .settings-panel .notice input { width: 100%; }
 .settings-panel .notice button { margin-top: 6px; }
+.github-sync { overflow-wrap: anywhere; }
+.github-sync-head, .github-sync-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 14px; }
+.github-sync-actions { margin-top: 16px; gap: 12px 18px; font-size: 13px; font-weight: 580; }
+.github-sync-saved { color: var(--success); }
+.github-sync details { margin-top: 18px; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.55; }
+.github-sync summary { padding-top: 14px; font-weight: 620; }
+.github-sync summary::marker, .github-sync li::marker { color: var(--accent); font-weight: 700; }
+.github-sync li { margin-top: 12px; color: var(--muted); }
+.github-sync :is(ol, ul) { padding-left: 1.4em; margin: 0; }
+.github-sync ul li { margin-top: 4px; }
+.github-sync li { padding-left: 4px; }
+.github-sync strong, .github-sync code { color: var(--ink); }
+.github-sync code { font-size: 13px; }
+.github-sync pre { margin: 10px 0; padding: 12px 14px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 9px; white-space: pre-wrap; }
 .attachment { font-size: 13px; margin: 7px 0; overflow-wrap: anywhere; }
 .prose { overflow-wrap: anywhere; }
 .prose { white-space: pre-wrap; line-height: 1.55; }

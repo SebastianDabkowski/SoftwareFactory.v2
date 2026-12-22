@@ -189,6 +189,8 @@ public sealed class AgentResult
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<ArchitectureDecision>? ArchitectureDecisions { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<DomainTerm>? DomainGlossary { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public FitnessPolicy? Fitness { get; set; }
     public DeploymentSourceRegression? SourceRegression { get; set; }
     public RuntimeLogReview? LogReview { get; set; }
@@ -200,7 +202,8 @@ public sealed class AgentResult
 public sealed record TaskScopeRequest(List<string> Paths, string Reason, string? BugId = null);
 
 public sealed record ArchitectureDecision(string Title, string Context, string Decision, string[] Pros,
-    string[] Cons, string Consequences, string[]? TaskIds = null)
+    string[] Cons, string Consequences, string[]? TaskIds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? DomainTerms = null)
 {
     public bool IsComplete()
     {
@@ -214,7 +217,7 @@ public sealed record ArchitectureDecision(string Title, string Context, string D
         request.Role != AgentRole.Architect || request.Purpose is null || result.Status != "complete"
         || result.ArchitectureDecisions is { } records && records.All(record => record?.IsComplete() == true)
             && (records.Count > 0 || request.Purpose == SplitPlanning.Part
-                || (result.Plan is null && request.Purpose is "consultation" or "sprint-planning"));
+                || (result.Plan is null && request.Purpose is "consultation" or "sprint-planning" or DomainGlossary.Assignment));
 }
 public sealed record DeploymentSourceRegression(string BugId, string TestPath);
 
@@ -303,6 +306,7 @@ public sealed class ApplicationRuntime
 public sealed record AgentRequest(AgentRole Role, string TaskId, string WorkingDirectory,
     string Instructions, string Prompt)
 {
+    internal DomainGlossary? Glossary { get; init; }
     public string InvocationId { get; } = Guid.NewGuid().ToString("N");
     public string? Purpose { get; init; }
     public string? RelatedMessageId { get; init; }

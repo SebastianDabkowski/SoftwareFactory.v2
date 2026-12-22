@@ -7,6 +7,54 @@ namespace SoftwareFactory.Tests;
 public sealed class FactoryTests
 {
     [Fact]
+    public async Task QaAndReviewerReceiveFreshValidatedSourceScope()
+    {
+        using var f = new Fixture();
+        var options = new FactoryOptions { ProjectWideTaskAccess = false, PregrantProjectFiles = false };
+        var orchestrator = new FactoryOrchestrator(f.Store, options, f.Agents, f.Commands);
+        var project = f.Store.ProjectPath("proj1");
+        const string database = "tests/browser/.e2e-data/session.db";
+        const string source = "src/task-101/PROJECT_WIDE_SCOPE.txt";
+        const string spec = "tests/browser/qa.spec.ts";
+        int checks = 0;
+        f.Commands.OnRun = (_, root) =>
+        {
+            if (root == project) return new(0, "canonical");
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(root, database), "temporary");
+            return new(0, $"candidate check {++checks}");
+        };
+        f.Agents.OnRun = r =>
+        {
+            if (r.Role == AgentRole.Developer)
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, source), "source");
+            if (r.Role is AgentRole.Qa or AgentRole.Reviewer)
+                Assert.Contains($"full source snapshot: {WorkspaceManager.Hashes(r.WorkingDirectory).Count} files;", r.Prompt);
+            if (r.Role == AgentRole.Qa)
+                FactoryStore.AtomicWrite(FactoryStore.SafePath(r.WorkingDirectory, spec), "scenario");
+            return Task.FromResult(f.Agents.Default(r));
+        };
+
+        await orchestrator.PlanAsync("proj1");
+        var result = await orchestrator.RunAsync("proj1", true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        var qa = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Qa);
+        var reviewer = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
+        foreach (var request in new[] { qa, reviewer })
+        {
+            Assert.Contains(source, request.Prompt);
+            Assert.Contains("; 0 entries under tests/browser/.e2e-data/", request.Prompt);
+            Assert.DoesNotContain(database, request.Prompt);
+            Assert.DoesNotContain("PROJECT_WIDE_SCOPE OVERRIDE", request.Instructions);
+        }
+        Assert.Contains("candidate check 1", qa.Prompt);
+        Assert.DoesNotContain(spec, qa.Prompt);
+        Assert.Contains("candidate check 2", reviewer.Prompt);
+        Assert.Contains(spec, reviewer.Prompt);
+        Assert.True(File.Exists(FactoryStore.SafePath(project, spec)));
+        Assert.False(File.Exists(FactoryStore.SafePath(project, database)));
+    }
+
+    [Fact]
     public async Task BrowserTestsAreSharedAndPriorScopeBlockedWorkspaceIsRestored()
     {
         using var f = new Fixture();

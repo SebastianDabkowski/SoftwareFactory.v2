@@ -337,7 +337,7 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
         }
         if (taskId == "fitness-policy" || purpose is "design-system" or "consultation" or "scope-review" or QaPreviewPlanningPurpose or BusinessDecisionPurpose or "import-analysis" or "import-requirements" or SplitPlanning.Outline or SplitPlanning.Part)
             instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
-        else if (prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
+        else if (options.ProjectWideTaskAccess && prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
             instructions += "\nPROJECT_WIDE_SCOPE OVERRIDE: the operator grants access to all project source files in this isolated workspace, including hidden files and files named in other tasks. Do not request scope for them. Do not access factory state, history, generated runtime data or other workspaces. Keep work relevant and preserve review and verification.";
         var request = new AgentRequest(role, taskId, workspace, instructions, prompt)
         {

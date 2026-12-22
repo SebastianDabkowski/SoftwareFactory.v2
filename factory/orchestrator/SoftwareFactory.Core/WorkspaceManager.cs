@@ -16,10 +16,15 @@ public sealed class UnownedPathException(string taskId, string path) : InvalidOp
     public string Path { get; } = path;
 }
 public sealed record FileChange(string Path, string? OriginalHash, string? NewHash);
+internal sealed record CandidateScope(List<FileChange> Changes, int SourceFiles, int BrowserDataFiles);
 public sealed record IntegrationBackup(string TaskId, Dictionary<string, string?> OriginalFiles);
 
 public sealed class WorkspaceManager(FactoryStore store)
 {
+    internal const string BrowserDataDirectory = "tests/browser/.e2e-data";
+    private static bool IsBrowserDataFile(string path) =>
+        path.StartsWith(BrowserDataDirectory + "/", StringComparison.OrdinalIgnoreCase);
+
     private static readonly HashSet<string> IgnoredDirectories = new(StringComparer.OrdinalIgnoreCase)
         { "bin", "obj", "node_modules", "dist", "build", ".git", ".factory", ".pi", "coverage", ".next",
           "App_Data", ".artifacts", "test-results", "playwright-report" };
@@ -170,7 +175,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
         }
-        var changes = UnvalidatedChanges(workspace);
+        var changes = UnvalidatedChanges(workspace, Hashes(workspace.Root));
         var current = Hashes(store.ProjectPath(project));
         foreach (var change in changes)
             if (current.GetValueOrDefault(change.Path) != change.OriginalHash)
@@ -200,6 +205,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                 if (FactoryMetadata.IsSprintCommunicationPath(relative)) continue;
                 if (Directory.Exists(entry))
                 {
+                    if (relative.Equals(BrowserDataDirectory, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!IgnoredDirectories.Contains(Path.GetFileName(entry)) && relative is not ("docs/tasks" or "docs/sprints")) Walk(entry);
                 }
                 else
@@ -217,8 +223,19 @@ public sealed class WorkspaceManager(FactoryStore store)
     }
 
     public static List<FileChange> Changes(WorkspaceSnapshot workspace, WorkItem task, IEnumerable<WorkItem>? completedTasks = null)
+        => ValidatedChanges(workspace, task, Hashes(workspace.Root), completedTasks);
+
+    internal static CandidateScope InspectCandidate(WorkspaceSnapshot workspace, WorkItem task, CancellationToken ct)
     {
-        var changes = UnvalidatedChanges(workspace);
+        var current = Hashes(workspace.Root, null, ct);
+        var changes = ValidatedChanges(workspace, task, current);
+        return new(changes, current.Count, current.Keys.Count(IsBrowserDataFile));
+    }
+
+    private static List<FileChange> ValidatedChanges(WorkspaceSnapshot workspace, WorkItem task,
+        Dictionary<string, string> current, IEnumerable<WorkItem>? completedTasks = null)
+    {
+        var changes = UnvalidatedChanges(workspace, current);
         var completedOwners = (completedTasks ?? []).Where(t => t.Status == WorkStatus.Done).ToList();
         foreach (var change in changes)
             if (!OwnsChange(task, change.Path) && !completedOwners.Any(owner => OwnsChange(owner, change.Path)))
@@ -238,13 +255,13 @@ public sealed class WorkspaceManager(FactoryStore store)
             && (path.Equals(p, StringComparison.OrdinalIgnoreCase) || path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase)));
     }
 
-    private static List<FileChange> UnvalidatedChanges(WorkspaceSnapshot workspace)
+    private static List<FileChange> UnvalidatedChanges(WorkspaceSnapshot workspace, Dictionary<string, string> current)
     {
-        var current = Hashes(workspace.Root);
         return workspace.BaseHashes.Keys.Union(current.Keys, StringComparer.OrdinalIgnoreCase)
             // Old snapshots may predate runtime-artifact exclusions. Never interpret those
             // files as source deletions or resurrect local databases during rework.
             .Where(path => !FactoryMetadata.IsSprintCommunicationPath(path) && !path.Split('/').SkipLast(1).Any(IgnoredDirectories.Contains)
+                && !IsBrowserDataFile(path)
                 && !path.StartsWith("docs/tasks/", StringComparison.OrdinalIgnoreCase)
                 && !path.StartsWith("docs/sprints/", StringComparison.OrdinalIgnoreCase))
             .Select(path => new FileChange(path, workspace.BaseHashes.GetValueOrDefault(path), current.GetValueOrDefault(path)))

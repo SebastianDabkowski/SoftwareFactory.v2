@@ -65,14 +65,20 @@ public static class SprintPlanner
         var number = 1;
         while (plan.Tasks.Any(t => t.Id == $"repair-{number:D4}") || state.RetiredTasks.Any(t => t.Task.Id == $"repair-{number:D4}")) number++;
         var paths = plan.Tasks.Where(t => !t.IsRepair).SelectMany(t => t.OwnedPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        if (deploymentTestPath is not null)
+        var framework = deploymentTestPath?.EndsWith(".csproj", StringComparison.Ordinal) == true;
+        if (framework)
+            paths = [deploymentTestPath!];
+        else if (deploymentTestPath is not null)
             paths = paths.Where(path => path.StartsWith("src/", StringComparison.Ordinal)
                 || state.Business.Import is { } import && PlanValidator.IsImportedTaskPath(path, import)).Append(deploymentTestPath).ToList();
         paths = paths.Where(path => !paths.Any(other => other != path && path.StartsWith(other + "/", StringComparison.OrdinalIgnoreCase))).ToList();
         var repair = new WorkItem
         {
-            Id = $"repair-{number:D4}", Title = deploymentTestPath is null ? "Naprawic regresje koncowej weryfikacji MVP" : "Zbadac i naprawic regresje E2E wykryta podczas wdrozenia", IsRepair = true,
+            Id = $"repair-{number:D4}", IsRepair = true,
+            Title = framework ? "Naprawić konfigurację projektu testowego .NET (NETSDK1013)"
+                : deploymentTestPath is null ? "Naprawic regresje koncowej weryfikacji MVP" : "Zbadac i naprawic regresje E2E wykryta podczas wdrozenia",
             Description = (deploymentTestPath is null ? "The host's final regression failed after accepted tasks. "
+                : framework ? $"The deployment gate reproduced NETSDK1013 in {deploymentTestPath}. Check MSBuild property inheritance and restore the target framework using the established project configuration. Verify dotnet test on a clean copy without bin/obj and confirm tests actually ran. Do not change application behavior or suppress tests. "
                 : $"The deployment test wrapper failed in the accepted browser scenario {deploymentTestPath}. Determine whether application behavior or the regression test is at fault. Preserve keyboard navigation, route and acceptance assertions; do not skip tests, disable default tracing or raise timeouts to mask the failure. ")
                 + "Inspect the current accepted implementation and fix this specific defect incrementally. "
                 + "Do not rebuild the application, remove regression tests, weaken checks or add unrelated features. Details are in the linked bug ticket.\n"

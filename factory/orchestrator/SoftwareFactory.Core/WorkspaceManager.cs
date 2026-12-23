@@ -20,6 +20,10 @@ public sealed record IntegrationBackup(string TaskId, Dictionary<string, string?
 
 public sealed class WorkspaceManager(FactoryStore store)
 {
+    internal const string BrowserDataDirectory = "tests/browser/.e2e-data";
+    private static bool IsBrowserDataFile(string path) =>
+        path.StartsWith(BrowserDataDirectory + "/", StringComparison.OrdinalIgnoreCase);
+
     private static readonly HashSet<string> IgnoredDirectories = new(StringComparer.OrdinalIgnoreCase)
         { "bin", "obj", "node_modules", "dist", "build", ".git", ".factory", ".pi", "coverage", ".next",
           "App_Data", ".artifacts", "test-results", "playwright-report" };
@@ -200,6 +204,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                 if (FactoryMetadata.IsSprintCommunicationPath(relative)) continue;
                 if (Directory.Exists(entry))
                 {
+                    if (relative.Equals(BrowserDataDirectory, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!IgnoredDirectories.Contains(Path.GetFileName(entry)) && relative is not ("docs/tasks" or "docs/sprints")) Walk(entry);
                 }
                 else
@@ -246,6 +251,7 @@ public sealed class WorkspaceManager(FactoryStore store)
             // Old snapshots may predate runtime-artifact exclusions. Never interpret those
             // files as source deletions or resurrect local databases during rework.
             .Where(path => !FactoryMetadata.IsSprintCommunicationPath(path) && !path.Split('/').SkipLast(1).Any(IgnoredDirectories.Contains)
+                && !IsBrowserDataFile(path)
                 && !path.StartsWith("docs/tasks/", StringComparison.OrdinalIgnoreCase)
                 && !path.StartsWith("docs/sprints/", StringComparison.OrdinalIgnoreCase))
             .Select(path => new FileChange(path, workspace.BaseHashes.GetValueOrDefault(path), current.GetValueOrDefault(path)))

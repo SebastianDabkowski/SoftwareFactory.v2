@@ -250,6 +250,10 @@ public sealed class DeploymentStage
     public string? ReworkWorkspace { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DeploymentSourceRegression? SourceRegression { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RejectedCandidateHash { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int IdenticalReviewRejections { get; set; }
     public LocalDeployment? Plan { get; set; }
     public TaskExecution Execution { get; set; } = new();
 }

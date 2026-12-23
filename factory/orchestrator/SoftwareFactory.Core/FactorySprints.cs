@@ -218,6 +218,16 @@ public sealed partial class FactoryOrchestrator
                 state.Error = ex.Message;
                 store.Save(state);
                 await journal.AppendAsync("sprint.needsrework", "sprint", "orchestrator", sprint);
+                if (phase == "deployment" && ex.ReportedBy == AgentRole.Reviewer
+                    && state.Deployment.IdenticalReviewRejections >= 2)
+                {
+                    state.Error = "Reviewer dwukrotnie odrzucił tę samą wersję plików i planu wdrożenia. Zachowano poprawki. "
+                        + "Przed wznowieniem uzupełnij brakujące dowody lub popraw skrypty. " + ex.Message;
+                    store.Save(state);
+                    await journal.AppendAsync("deployment.repeated_review.stopped", "deployment", "orchestrator",
+                        new { state.Deployment.IdenticalReviewRejections, state.Deployment.RejectedCandidateHash, state.Deployment.ReworkWorkspace });
+                    return state;
+                }
                 if (phase == "deployment" && state.Bugs.Any(b => BugTracker.IsRepeatedDeploymentFailure(b, ex.Message)))
                 {
                     state.Error = "Powtarzający się błąd wdrożenia nie został usunięty. Sprawdź istniejący błąd oraz decyzję architekta przed wznowieniem.";

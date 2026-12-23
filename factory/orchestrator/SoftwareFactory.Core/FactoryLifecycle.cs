@@ -249,6 +249,7 @@ public sealed partial class FactoryOrchestrator
                     "DEPLOYMENT FAILURE TRIAGE. Inspect the accepted application and the evidence below, read-only. "
                     + "Decide the concrete corrective approach and explain which component must change: deployment scripts, application source, host verification or external configuration. "
                     + "Identify the exact cause supported by evidence, how to verify the correction, and whether operator input or credentials are required. "
+                    + DeploymentEvidenceContract
                     + DeploymentProbeBootstrapContract
                     + "For a bootstrap validation failure, distinguish a newly rejected candidate from revalidation of a saved plan only if supported by evidence; otherwise say what is missing. "
                     + "Compare only the declared key names and loginFormat against the accepted backend's configuration reads and login validation. Do not read credential values or .env files. If the backend reads only unsupported keys, report the mismatch without proposing fictitious aliases. "
@@ -266,6 +267,11 @@ public sealed partial class FactoryOrchestrator
                 + $"Final verification commands:\n{Json.Serialize(state.Plan.Verification)}\n"
                 + (state.CodeQuality is { } quality ? $"Latest host Code Quality report in the project (not part of this workspace): {quality.Path} ({quality.At:O}, {quality.Findings} advisory findings).\n" : "")
                 + $"Previous deployment outcome (not an approval):\n{previousOutcome ?? "First preparation"}\nRestored checkpoint: {workspace.ReworkFrom ?? "none"}. Preserve existing correct scripts and regression checks.\n"
+                + DeploymentEvidenceContract
+                + (File.Exists(Path.Combine(workspace.Root, "scripts", "verify-release.mjs"))
+                    ? "The restored project includes scripts/verify-release.mjs. Inspect this finite release check and include node scripts/verify-release.mjs from . as a separate launchVerification command in addition to the required wrapper harness. Preserve its assertions.\n" : "")
+                + (state.Deployment.IdenticalReviewRejections > 0
+                    ? "The last deployment was rejected. Address each unresolved issue in scripts, runbook or verification commands now. If a browser check is missing, provide an executable finite check on the actual advertised URLs. Repeating an unchanged candidate cannot supply missing evidence.\n" : "")
                 + (architectDecision is null ? "" : $"ARCHITECT DECISION FOR THIS FAILURE:\n{architectDecision}\nFollow this diagnosis within your permitted scope. If it asks for host-owned stage evidence and you can supply a runnable plan, hand it off as needsVerification; the host obtains that evidence after your response. Report a blocker only if no runnable plan can be handed off.\n")
                 + "OPEN DEPLOYMENT BUG TICKETS (fix the existing ticket incrementally; use its latest failure comments and preserve already verified behavior):\n"
                 + Json.Serialize(state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList()) + "\n"
@@ -292,6 +298,7 @@ public sealed partial class FactoryOrchestrator
                 + "Do NOT start persistent services through agent tools. This is NOT a ban on finite startup tests: return their commands in launchVerification; the HOST executes them BEFORE Reviewer approval, records stdout/exit codes, then stops all probe processes. "
                 + "Do not return blocked merely because the host has not yet executed your candidate probes. Do not request execution from Architect/team consultation (read-only). Return blocked only for a genuine external/source blocker. "
                 + "If you reproduced a browser regression in accepted tests/ already recorded by the host in an OPEN deployment ticket, return status=blocked, approved=false, messages=[], sourceRegression:{bugId,testPath}. Use the exact ticket ID and project-relative .spec file, describe the assertion and observed behavior, and retain the full scripts. Do not use this field for Docker, missing tools or other environment blockers. The host will corroborate against its own failure evidence; this is never an approval. "
+                + "Also use this handoff for a host-recorded NETSDK1013 empty TargetFramework reproduced by dotnet test in a clean copy without bin/obj. Set testPath to the exact tests/...csproj from the plan, include NETSDK1013 and the command in the summary, and leave the project file to the Developer. "
                 + "After host checks, Reviewer and integration pass, the host performs the separate persistent launch. No push, admin privileges, production or secrets.", ct, feedbackImages: feedbackImages);
             state.Deployment.Execution.DeveloperSummary = result.Summary;
             var deployment = result.Deployment ?? throw new InvalidDataException("Deployer must return deployment.");
@@ -311,38 +318,48 @@ public sealed partial class FactoryOrchestrator
             catch (InvalidDataException ex) { throw new RevisionRequiredException("Deployment launch verification: " + ex.Message); }
             state.Deployment.Execution.Phase = WorkPhase.ReadyToTest;
             store.SaveStateSnapshot(state);
+            var candidateHash = DeploymentReviewProgress.Fingerprint(workspace.Root, deployment);
+            var artifacts = DeploymentArtifactEvidence.Begin(store, state.Name, workspace.Root);
             var evidence = await VerifyAsync(deployment.Verification, workspace.Root, "deployment", journal, ct, state.Deployment.Execution.Checks);
             state.Deployment.Execution.Phase = WorkPhase.Testing;
             store.SaveStateSnapshot(state);
             var serviceEvidence = await VerifyServiceLaunchAsync(deployment, workspace.Root, journal, ct, state.Deployment.Execution.Checks);
-            var stageServiceEvidence = await VerifyStageServiceLaunchAsync(state.Name, stage, workspace.Root, journal, ct, state.Deployment.Execution.Checks);
+            var stageServiceEvidence = await VerifyStageServiceLaunchAsync(state.Name, stage, workspace.Root, journal, ct, state.Deployment.Execution.Checks, artifacts);
             await journal.AppendAsync("deployment.launch_verification.started", "deployment", "orchestrator", new { workspace.Root });
             var launchEvidence = await VerifyAsync(deployment.LaunchVerification, workspace.Root, "deployment", journal, ct, state.Deployment.Execution.Checks);
             await journal.AppendAsync("deployment.launch_verification.finished", "deployment", "orchestrator", new { evidence = launchEvidence });
+            var artifactEvidence = artifacts.Complete();
+            await journal.AppendAsync("deployment.artifacts.verified", "deployment", "orchestrator", new { phase = "candidate", artifactEvidence });
             var reviewHandoff = await team.RecordHandoffAsync(AgentRole.Deployer, AgentRole.Reviewer, "deployment", result.Summary);
             var review = await team.ExecuteAsync(AgentRole.Reviewer, "deployment", workspace.Root,
                 "Read-only review of local launch/test scripts. Verify actual behavior, path independence, fail-fast exit codes, cleanup, loopback-only services and compatibility with accepted application. "
                 + "Check docs/run.md, scripts/*.ps1/*.sh, supervisor and verify-launch.mjs itself. Launch evidence below was run by the host BEFORE this review; inspect it for actual wrapper scenarios, not just direct service declarations or syntax checks. If present, launchEvidence[].launchResult is the harness's current structured stdout result, captured before the diagnostic log was shortened. "
                 + "Do not accept forced process-tree kill as proof of graceful Ctrl+C handling. Unsupported other-OS runtime must be explicitly documented as unverified; do not demand a persistent post-approval launch as a precondition for reviewing a finite probe. "
-                + "Keep all outstanding bug findings unless actual evidence resolves them. Return approved only with adequate evidence.\n"
+                + DeploymentEvidenceContract
+                + "Compare current artifactEvidence, serviceEvidence, stageServiceEvidence and ALL launchEvidence commands to the actual acceptance criteria. Explain how each prior finding was resolved or why it still applies. Do not equate development servers with production builds. Return approved only with adequate evidence.\n"
                 + "serviceEvidence covers the exact development services. stageServiceEvidence separately covers the exact stage services from a clean prepared snapshot. Each host result includes the timed observation after readiness, process liveness, HTTP targets and teardown. Use both records to assess outstanding evidence requirements. Forced teardown does NOT prove wrapper Ctrl+C/cleanup.\n"
-                + JsonSerializer.Serialize(new { changes, deployment, deployerSummary = result.Summary, evidence, launchEvidence = Json.Parse<JsonElement>(launchEvidence), serviceEvidence = Json.Parse<JsonElement>(serviceEvidence),
+                + JsonSerializer.Serialize(new { artifactEvidence, changes, deployment, deployerSummary = result.Summary, evidence, launchEvidence = Json.Parse<JsonElement>(launchEvidence), serviceEvidence = Json.Parse<JsonElement>(serviceEvidence),
                     stageServiceEvidence = Json.Parse<JsonElement>(stageServiceEvidence),
                     openBugs = state.Bugs.Where(b => b.TaskId == "deployment" && b.Status != BugStatus.Resolved).ToList(),
                     currentPlatform = System.Runtime.InteropServices.RuntimeInformation.OSDescription }, Json.OptionsWithoutIndent), ct, reviewHandoff.Id, feedbackImages);
             state.Deployment.Execution.ReviewerSummary = review.Summary;
             if (!review.Approved)
             {
+                DeploymentReviewProgress.RecordRejection(state.Deployment, candidateHash);
                 await tracker.ReportAsync(state, task, AgentRole.Reviewer, review.Summary);
-                throw new RevisionRequiredException("Deployment reviewer rejected scripts: " + review.Summary);
+                throw new RevisionRequiredException("Deployment reviewer rejected scripts: " + review.Summary, AgentRole.Reviewer);
             }
+            DeploymentReviewProgress.Clear(state.Deployment);
             async Task VerifyAndSaveAsync()
             {
                 var acceptedRoot = store.ProjectPath(state.Name);
+                var acceptedArtifacts = DeploymentArtifactEvidence.Begin(store, state.Name, acceptedRoot);
                 await VerifyAsync(deployment.Verification, acceptedRoot, "deployment", journal, ct, state.Deployment.Execution.Checks);
                 await VerifyServiceLaunchAsync(deployment, acceptedRoot, journal, ct, state.Deployment.Execution.Checks);
-                await VerifyStageServiceLaunchAsync(state.Name, stage, acceptedRoot, journal, ct, state.Deployment.Execution.Checks);
+                await VerifyStageServiceLaunchAsync(state.Name, stage, acceptedRoot, journal, ct, state.Deployment.Execution.Checks, acceptedArtifacts);
                 await VerifyAsync(deployment.LaunchVerification, acceptedRoot, "deployment", journal, ct, state.Deployment.Execution.Checks);
+                var acceptedReport = acceptedArtifacts.Complete();
+                await journal.AppendAsync("deployment.artifacts.verified", "deployment", "orchestrator", new { phase = "integrated", artifactEvidence = acceptedReport });
                 state.Deployment.Plan = deployment;
                 state.Deployment.Status = WorkStatus.Done;
                 state.Deployment.Execution.Phase = null;
@@ -421,14 +438,22 @@ public sealed partial class FactoryOrchestrator
         }
     }
 
+    private const string DeploymentEvidenceContract =
+        "The host records SHA-256 inventories of test data and SQLite sidecars in both accepted checkout and candidate before verification and after probe teardown. "
+        + "artifactEvidence reports those comparisons and the actual Stage source manifest captured by CopySource before preparation. These are stored in project history by run ID. "
+        + "Stage uses a source snapshot. It does not publish a ZIP or copy an existing dist directory. Identify the actual build, mount and input using the declared services and the finite release checks. "
+        + "An additional browser journey or build hash check needs a concrete finite launchVerification command in scripts/. The host will run it and supply its output, but does not invent the check. "
+        + "Preserve unresolved findings. Distinguish user requirements and actual security issues from speculative packaging steps introduced by generated documentation.\n";
+
     private async Task<string> VerifyStageServiceLaunchAsync(string project, LocalDeployment stage, string source,
-        EventJournal journal, CancellationToken ct, List<VerificationRecord> checks)
+        EventJournal journal, CancellationToken ct, List<VerificationRecord> checks, DeploymentArtifactEvidence artifacts)
     {
         var snapshot = Directory.CreateTempSubdirectory("sf-stage-verification-");
         try
         {
             var root = snapshot.FullName;
             var sourceHashes = StageReleaseSnapshots.CopySource(source, root);
+            artifacts.RecordStage(sourceHashes);
             var publicBasePath = FrontendMount.SupportsBasePath(root, stage.Services) ? FrontendMount.PathFor(project, "stage") : null;
             var buildBasePath = FrontendMount.PublicBuildDirectory(store, project) is null ? publicBasePath : FrontendMount.PathFor(project, "stage");
             if (stage.StagePreparation.Count > 0)

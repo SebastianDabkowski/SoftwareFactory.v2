@@ -7,6 +7,10 @@ public sealed class DeploymentRegressionTests
 {
     private const string Spec = "tests/e2e/specs/post-contract.spec.ts";
     private const string Repair = "repair-0001";
+    private const string ProjectFile = "tests/backend/Sample.Tests/Sample.Tests.csproj";
+    private const string MissingFramework = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>";
+    private const string FrameworkBlock = $"Reproduced bug-0001 on a clean copy. dotnet test {ProjectFile} failed with NETSDK1013.";
+    private const string FrameworkError = $"sdk.targets(109,5): error NETSDK1013: The TargetFramework value '' was not recognized. [/tmp/clean source/{ProjectFile}]";
     private const string Marker = "scripts/retained.txt";
     private const string BrowserFailure = """
           x  2 specs\post-contract.spec.ts:42:1 › post authorization and discovery
@@ -129,6 +133,118 @@ public sealed class DeploymentRegressionTests
         Assert.Empty(f.Agents.Calls);
         Assert.Empty(f.Commands.Calls);
         Assert.Null(Assert.Single(f.Store.Load("proj1").Bugs).SourceRepairTaskId);
+    }
+
+    [Fact]
+    public async Task CleanBuildFailureContinuesThroughDeveloperQaAndDeploymentWithoutAnOperatorRetry()
+    {
+        using var f = new Fixture();
+        f.Plan.Tasks[0].OwnedPaths.Add(ProjectFile);
+        f.Plan.Verification.Add(new("dotnet", ["test", ProjectFile]));
+        var deployments = 0;
+        const string correction = "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
+        f.Agents.OnRun = request =>
+        {
+            if (request is { Role: AgentRole.Developer, TaskId: Repair })
+            {
+                Assert.Contains("NETSDK1013", request.Prompt);
+                Write(request.WorkingDirectory, ProjectFile, correction);
+                return Task.FromResult(new AgentResult { Summary = "Restore test project target" });
+            }
+            if (request is { Role: AgentRole.Developer, TaskId: "task-101" })
+                Write(request.WorkingDirectory, ProjectFile, MissingFramework);
+            var response = f.Agents.Default(request);
+            if (request.Role == AgentRole.Deployer && ++deployments == 2)
+            {
+                response.Status = "blocked";
+                response.Summary = FrameworkBlock;
+                response.SourceRegression = new("bug-0001", ProjectFile);
+            }
+            return Task.FromResult(response);
+        };
+        f.Commands.OnRun = (command, _) => DeploymentValidator.IsLaunchHarness(command) && deployments == 1
+            ? new(1, FrameworkError) : new(0, "pass");
+
+        var state = await Factory(f, sprints: 3).StartAsync("proj1", true);
+
+        Assert.Equal(ProjectStatus.Completed, state.Status);
+        Assert.Equal(3, deployments);
+        Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Qa, TaskId: Repair });
+        Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Reviewer, TaskId: Repair });
+        Assert.Equal(BugStatus.Resolved, Assert.Single(state.Bugs).Status);
+        Assert.Equal(correction, File.ReadAllText(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), ProjectFile)));
+    }
+
+    [Fact]
+    public async Task EmptyFrameworkInCleanCopyRoutesOnlyTheTestProjectOnce()
+    {
+        using var f = new Fixture();
+        var state = await SeedFrameworkBlock(f);
+        var checkpoint = state.Deployment.ReworkWorkspace;
+        var route = DeploymentRegressionRecovery.TryRoute(f.Store, state);
+
+        Assert.NotNull(route);
+        Assert.Contains("NETSDK1013", route.Summary);
+        Assert.Equal(WorkStatus.Pending, state.Deployment.Status);
+        Assert.Equal(checkpoint, state.Deployment.ReworkWorkspace);
+        var repair = Assert.Single(state.Plan!.Tasks, t => t.IsRepair);
+        Assert.Equal(ProjectFile, Assert.Single(repair.OwnedPaths));
+        Assert.Contains("bin/obj", repair.Description);
+        Assert.Contains(repair.Verification, c => c.Arguments is ["test", ProjectFile]);
+        var bug = Assert.Single(state.Bugs);
+        Assert.Equal(BugStatus.Open, bug.Status);
+        Assert.Equal(repair.Id, bug.SourceRepairTaskId);
+        state.Deployment.Status = WorkStatus.Failed;
+        Assert.Null(DeploymentRegressionRecovery.TryRoute(f.Store, state));
+        Assert.Single(state.Plan.Tasks, t => t.IsRepair);
+    }
+
+    [Theory]
+    [InlineData("already-fixed")]
+    [InlineData("different-project")]
+    [InlineData("wrong-error")]
+    [InlineData("nonempty-framework")]
+    [InlineData("missing-test-command")]
+    [InlineData("unowned")]
+    [InlineData("not-host")]
+    [InlineData("unknown-command")]
+    public async Task EmptyFrameworkNeedsMatchingEvidenceAndAnUnfixedProject(string reason)
+    {
+        using var f = new Fixture();
+        var state = await SeedFrameworkBlock(f);
+        var notes = state.Bugs[0].Comments;
+        var evidence = notes[^1];
+        switch (reason)
+        {
+            case "already-fixed": Write(f.Store.ProjectPath("proj1"), ProjectFile, "<Project><Import Project=\"../../../src/backend/Directory.Build.props\"/></Project>"); break;
+            case "different-project": notes[^1] = evidence with { Body = evidence.Body.Replace(ProjectFile, "tests/Other.csproj") }; break;
+            case "wrong-error": notes[^1] = evidence with { Body = evidence.Body.Replace("NETSDK1013", "NETSDK1045") }; break;
+            case "nonempty-framework": notes[^1] = evidence with { Body = evidence.Body.Replace("value ''", "value 'invalid'") }; break;
+            case "missing-test-command": state.Plan!.Verification.RemoveAll(c => c.FileName == "dotnet"); break;
+            case "unowned": state.Plan!.Tasks[0].OwnedPaths.Remove(ProjectFile); break;
+            case "not-host": notes[^1] = evidence with { Author = AgentRole.Deployer }; break;
+            case "unknown-command": notes[^1] = evidence with { Body = evidence.Body.Replace("verify-launch.mjs", "other.mjs") }; break;
+        }
+        Assert.Null(DeploymentRegressionRecovery.TryRoute(f.Store, state));
+        Assert.Null(state.Bugs[0].SourceRepairTaskId);
+        Assert.Equal(WorkStatus.Failed, state.Deployment.Status);
+    }
+
+    private static async Task<ProjectState> SeedFrameworkBlock(Fixture f)
+    {
+        var state = await SeedLegacyBlock(f);
+        state.Plan!.Tasks[0].OwnedPaths.Add(ProjectFile);
+        state.Plan.Verification.Add(new("dotnet", ["test", ProjectFile]));
+        Write(f.Store.ProjectPath("proj1"), ProjectFile, MissingFramework);
+        state.Deployment.Error = "Deployer blocked: " + FrameworkBlock;
+        var command = new CommandSpec("node", [DeploymentValidator.LaunchHarnessFile]);
+        var failure = "Verification failed (1): node\nCommand: " + Json.Serialize(command)
+            + "\n[verify-launch] clean-copy test diagnostic: " + Json.Serialize(new {
+                phase = $"dotnet test {ProjectFile}", exit = 1,
+                stdout = FrameworkError
+            }).Replace(@"\u0027", "'");
+        state.Bugs[0].Comments.Add(new("host-test", DateTimeOffset.UtcNow, null, "changesRequested", failure, 1));
+        return state;
     }
 
     private static async Task<ProjectState> SeedLegacyBlock(Fixture f)

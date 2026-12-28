@@ -160,6 +160,21 @@ public sealed class PiTransportTests
     }
 
     [Fact]
+    public void SchemaRetryRecognizesResolvedResultWrappedInProseEvenWhenJsonObjectProbeFails()
+    {
+        var response = "Progress update.\n```\n{\"status\":\"resolved\",\"summary\":\"Line one\nLine two\",\"approved\":false,\"messages\":[]}\n```";
+        Assert.False(PiAgentRunner.IsJsonObject(response));
+        Assert.Equal("resolved", PiAgentRunner.ParseResult(response).Status);
+        Assert.True(PiAgentRunner.IsAgentResultText(response));
+        Assert.True(PiAgentRunner.ShouldRetrySchema(response, 0));
+        Assert.True(PiAgentRunner.ShouldRetrySchema(response, 1));
+        Assert.False(PiAgentRunner.ShouldRetrySchema(response, 2));
+        const string plain = "{\"status\":\"resolved\",\"summary\":\"Ticket closed\",\"approved\":false,\"messages\":[]}";
+        Assert.True(PiAgentRunner.IsJsonObject(plain));
+        Assert.True(PiAgentRunner.ShouldRetrySchema(plain, 0));
+    }
+
+    [Fact]
     public async Task RepeatedOutputTokenLimitDoesNotAcceptTruncatedApproval()
     {
         using var f = new Fixture();

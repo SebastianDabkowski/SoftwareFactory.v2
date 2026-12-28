@@ -6,6 +6,45 @@ namespace SoftwareFactory.Tests;
 
 public sealed class BugTicketTests
 {
+    [Theory]
+    [InlineData("tests/browser/.e2e-data-old/app.db")]
+    [InlineData("tests/other/.e2e-data/app.db")]
+    [InlineData("tests/browser/.env")]
+    [InlineData("tests/browser/check.spec.ts")]
+    public void DeploymentIgnoresOnlyDisposableBrowserData(string unowned)
+    {
+        using var f = new Fixture();
+        var task = new WorkItem { Id = "deployment", Title = "Deploy", OwnedPaths = ["scripts", "docs/run.md"] };
+        var workspace = new WorkspaceManager(f.Store).Create("proj1", task);
+        var database = FactoryStore.SafePath(workspace.Root, "tests/browser/.e2e-data/app.db");
+        FactoryStore.AtomicWrite(database, "first");
+        Assert.Empty(WorkspaceManager.Changes(workspace, task));
+        File.WriteAllText(database, "second");
+        Assert.Empty(WorkspaceManager.Changes(workspace, task));
+        File.Delete(database);
+        Assert.Empty(WorkspaceManager.Changes(workspace, task));
+
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(workspace.Root, unowned), "outside scope");
+        Assert.Equal(unowned, Assert.Throws<UnownedPathException>(() => WorkspaceManager.Changes(workspace, task)).Path);
+    }
+
+    [Fact]
+    public void StageSourceCopyKeepsBrowserSpecsButExcludesDisposableData()
+    {
+        using var f = new Fixture();
+        var root = f.Store.ProjectPath("proj1");
+        var stage = Path.Combine(f.Store.Root, "stage");
+        const string spec = "tests/browser/check.spec.ts";
+        const string data = "tests/browser/.e2e-data";
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, spec), "scenario");
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(root, data + "/nested/app.db"), "local");
+
+        var hashes = StageReleaseSnapshots.CopySource(root, stage);
+        Assert.DoesNotContain(hashes.Keys, path => path.StartsWith(data + "/", StringComparison.OrdinalIgnoreCase));
+        Assert.False(Directory.Exists(FactoryStore.SafePath(stage, data)));
+        Assert.Equal("scenario", File.ReadAllText(FactoryStore.SafePath(stage, spec)));
+    }
+
     [Fact]
     public async Task RepeatedDirectProbeExceptionReusesOpenTicket()
     {
@@ -280,13 +319,21 @@ public sealed class BugTicketTests
         File.Delete(FactoryStore.SafePath(previous.Root, "src/task-101/delete.txt"));
         FactoryStore.AtomicWrite(FactoryStore.SafePath(previous.Root, "src/task-101/new.txt"), "fix");
         FactoryStore.AtomicWrite(FactoryStore.SafePath(previous.Root, "src/task-101/App_Data/shop.db"), "runtime database");
+        const string database = "tests/browser/.e2e-data/run/app.db";
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(previous.Root, database), "updated database");
         // Simulate a legacy baseline that used to include runtime data.
-        var oldBaseline = new Dictionary<string, string>(previous.BaseHashes) { ["src/task-101/App_Data/shop.db"] = "legacy hash" };
+        var oldBaseline = new Dictionary<string, string>(previous.BaseHashes)
+        {
+            ["src/task-101/App_Data/shop.db"] = "legacy hash",
+            [database] = "legacy hash",
+            ["tests/browser/.e2e-data/deleted.db"] = "legacy hash"
+        };
         FactoryStore.AtomicWrite(previous.Root + ".baseline.json", Json.Serialize(oldBaseline));
         var rework = manager.Create("proj1", task, Path.GetFileName(previous.Root));
         Assert.False(File.Exists(FactoryStore.SafePath(rework.Root, "src/task-101/delete.txt")));
         Assert.Equal("fix", File.ReadAllText(FactoryStore.SafePath(rework.Root, "src/task-101/new.txt")));
         Assert.False(File.Exists(FactoryStore.SafePath(rework.Root, "src/task-101/App_Data/shop.db")));
+        Assert.False(Directory.Exists(FactoryStore.SafePath(rework.Root, "tests/browser/.e2e-data")));
         Assert.Equal(2, WorkspaceManager.Changes(rework, task).Count);
     }
 

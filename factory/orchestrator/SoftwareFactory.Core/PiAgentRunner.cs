@@ -276,7 +276,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                         {
                             // A syntactically valid but wrong-shaped response is often an unfinished
                             // progress update. Continue the SAME session; never invent its meaning.
-                            if (IsJsonObject(finalText) && responseRetries < 2)
+                            if (ShouldRetrySchema(finalText, responseRetries))
                             {
                                 responseRetries++;
                                 await journal.AppendAsync("agent.response.retry", request.TaskId, request.Role.ToString(),
@@ -290,6 +290,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                                     + "Return exactly one JSON object with status complete, blocked or needsInput (needsVerification only for Deployer deployment), "
                                     + "summary as a string, approved as a boolean, and messages as an array of objects {to,body} with a valid team role; "
                                     + "use messages:[] if you are not requesting a teammate's input. Never put progress text in messages as strings. "
+                                    + "A bug ticket lifecycle (Open, InProgress, Resolved) is not an agent result status; use complete when the work is finished. "
                                     + "Use blocked for unresolved blockers; do not invent facts, evidence or approvals." });
                                 continue;
                             }
@@ -308,10 +309,11 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 ValidateResult(result, request.Role, request.TaskId);
                 return result;
             }
-            catch (Exception ex) when (!repair && responseRetries > 0 && IsJsonObject(finalText)
+            catch (Exception ex) when (!repair && responseRetries > 0 && IsAgentResultText(finalText)
                 && ex is System.Text.Json.JsonException or InvalidDataException)
             {
-                throw new InvalidDataException($"Agent response still does not match the required schema after {responseRetries} retries: {ex.Message}", ex);
+                throw new InvalidDataException($"Agent response still does not match the required schema after {responseRetries} retries "
+                    + $"(allowed statuses: complete, blocked, needsInput, needsVerification only for Deployer deployment): {ex.Message}", ex);
             }
             catch (Exception ex) when (!repair && ex is System.Text.Json.JsonException or InvalidDataException)
             {
@@ -424,7 +426,16 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             throw new InvalidDataException("Agent status does not match its messages or deployment handoff.");
     }
 
-    private static bool IsJsonObject(string text)
+    internal static bool ShouldRetrySchema(string text, int retries) => retries < 2 && IsAgentResultText(text);
+
+    internal static bool IsAgentResultText(string text)
+    {
+        if (IsJsonObject(text)) return true;
+        try { _ = ParseResult(text); return true; }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException) { return false; }
+    }
+
+    internal static bool IsJsonObject(string text)
     {
         try
         {

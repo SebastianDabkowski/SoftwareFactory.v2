@@ -175,7 +175,7 @@ public sealed class AgentResult
 {
     // Supplied only by the host's independent Playwright observer, never by model JSON.
     internal List<PlaywrightRun>? PlaywrightRuns { get; set; }
-    public string Status { get; set; } = "complete"; // complete | needsInput | needsVerification (Deployer handoff only) | blocked
+    public string Status { get; set; } = "complete"; // complete | blocked | needsInput | needsVerification (Deployer deployment handoff only); not the bug lifecycle (Open/InProgress/Resolved)
     public string Summary { get; set; } = "";
     public bool Approved { get; set; }
     public List<OutgoingMessage> Messages { get; set; } = [];

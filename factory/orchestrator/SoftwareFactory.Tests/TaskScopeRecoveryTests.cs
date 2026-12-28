@@ -572,8 +572,10 @@ public sealed class TaskScopeRecoveryTests
                 : f.Agents.Default(r);
         };
         var factory = new FactoryOrchestrator(f.Store, new FactoryOptions { MaxParallelDevelopers = 2, MaxAttempts = 1, PregrantProjectFiles = false, ProjectWideTaskAccess = false }, f.Agents, f.Commands,
-            activity => { if (activity.Contains("task.scope.")) scopeSettled.TrySetResult(); });
-        state = await factory.StartAsync("proj1", true);
+            // Both tasks receive the shared browser folder before QA requests the contested file.
+            activity => { if (activity.EndsWith("task.scope.denied", StringComparison.Ordinal)) scopeSettled.TrySetResult(); });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        state = await factory.StartAsync("proj1", true, ct: timeout.Token);
         Assert.Equal(SprintStatus.Blocked, Assert.Single(state.Sprints).Status);
         Assert.Equal(FailureKind.ScopeBlocked, state.Plan!.Tasks[1].FailureKind);
         Assert.Contains("cannot safely follow", state.Plan.Tasks[1].Error);

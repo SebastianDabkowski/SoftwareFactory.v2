@@ -222,7 +222,12 @@ public sealed class QaPreviewHost : IAsyncDisposable
                         lastProbe += $" ({code})";
                 }
                 catch (HttpRequestException ex) { lastProbe = ex.Message; }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    if (deadline.IsCancellationRequested) break;
+                    // The per-request HTTP timeout can expire before the service startup deadline.
+                    lastProbe = "HTTP readiness probe timed out";
+                }
                 try { await Task.Delay(200, deadline.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
             }
             ct.ThrowIfCancellationRequested();
@@ -344,26 +349,35 @@ public sealed class QaPreviewHost : IAsyncDisposable
     {
         foreach (var child in children)
         {
-            if (!child.Process.HasExited && !child.Output.IsFaulted && !child.Error.IsFaulted) continue;
+            var exited = child.Process.HasExited;
+            var readerFaulted = child.Output.IsFaulted || child.Error.IsFaulted;
+            if (!exited && !readerFaulted) continue;
+            // A launcher or wrapper (dotnet run, a script, setsid's child) may exit 0
+            // while the real service keeps running in the same process group.
+            var liveDescendants = exited && child.Scope.HasDescendants;
+            if (exited && !readerFaulted && child.Process.ExitCode == 0 && liveDescendants) continue;
             // Give the pipe readers a bounded chance to collect the final crash output.
-            if (child.Process.HasExited)
+            if (exited)
                 try { Task.WhenAll(child.Output, child.Error).Wait(TimeSpan.FromMilliseconds(500)); }
                 catch (AggregateException) { }
-            throw new IOException("QA preview service failed. " + Describe(child));
+            throw new IOException("QA preview service failed. " + Describe(child, noLiveDescendants: exited && !liveDescendants));
         }
     }
 
-    private string Describe(Child child)
+    private string Describe(Child child, bool noLiveDescendants = false)
     {
         var process = child.Process;
         var readerError = child.Output.Exception?.GetBaseException().Message ?? child.Error.Exception?.GetBaseException().Message;
-        var state = process.HasExited ? $"exited with code {process.ExitCode}"
+        var state = process.HasExited
+            ? $"exited with code {process.ExitCode}"
             : readerError is not null ? "output reader failed" : "still running";
+        var command = Redact(string.Join(" ", new[] { child.Service.Command.FileName }.Concat(child.Service.Command.Arguments)));
         var stdout = Redact(child.Stdout.ToString());
         var stderr = Redact(child.Stderr.ToString());
         if (stdout.Length > 3000) stdout = stdout[^3000..];
         if (stderr.Length > 3000) stderr = stderr[^3000..];
         return $"Service: {child.Service.Name}; PID: {process.Id}; {state}."
+            + (noLiveDescendants ? $"\nNo live descendant process remains in the service process group.\nCommand: {command}" : "")
             + (readerError is null ? "" : " Reader error: " + Redact(readerError))
             + (stdout.Length == 0 ? "" : "\nRecent stdout:\n" + stdout)
             + (stderr.Length == 0 ? "" : "\nRecent stderr:\n" + stderr);

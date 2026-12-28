@@ -429,6 +429,87 @@ public sealed class QaPreviewHostTests
         Assert.DoesNotContain("private-value", failure.Message);
     }
 
+    [Fact]
+    public async Task ReadinessRetriesTimedOutProbeWithinStartupDeadline()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return;
+        using var f = new Fixture();
+        var candidate = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "slow.mjs"), """
+            import http from 'node:http';
+            let first = true;
+            http.createServer((request, response) => {
+                if (first) { first = false; return; }
+                response.end('ready');
+            }).listen(Number(process.argv[2]), '127.0.0.1');
+            """);
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["slow.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 12)];
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        preview.EnsureAlive();
+    }
+
+    [Fact]
+    public async Task WrapperExitZeroKeepsPreviewAliveWhileChildServesHealth()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return;
+        using var f = new Fixture();
+        var candidate = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "server.mjs"), """
+            import http from 'node:http';
+            http.createServer((q,s)=>s.end('child ready')).listen(Number(process.argv[2]),'127.0.0.1');
+            """);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "wrapper.mjs"), """
+            import { spawn } from 'node:child_process';
+            // On Windows let the server outlive Node's wrapper, still inside the host's job.
+            const child = spawn(process.execPath, ['server.mjs', process.argv[2]], {
+                stdio: 'inherit', detached: process.platform === 'win32', windowsHide: true
+            });
+            child.on('spawn', () => process.exit(0));
+            child.on('error', error => { console.error(error); process.exit(1); });
+            """);
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["wrapper.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 10)];
+
+        await using (var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None))
+            preview.EnsureAlive();
+
+        using var after = new TcpListener(IPAddress.Loopback, port); after.Start();
+    }
+
+    [Fact]
+    public async Task ExitZeroWithoutLiveDescendantsStillReportsFailure()
+    {
+        using var f = new Fixture();
+        var candidate = FactoryStore.SafePath(f.Store.ProjectPath("proj1"), "candidate");
+        Directory.CreateDirectory(candidate);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(candidate, "exit.mjs"), """
+            import http from 'node:http';
+            const server = http.createServer((q,s)=>s.end('ok')).listen(Number(process.argv[2]),'127.0.0.1');
+            setTimeout(() => { server.close(); process.exit(0); }, 1200);
+            """);
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+        var plan = FakeAgents.TestDeployment();
+        plan.Services = [new("backend", new("node", ["exit.mjs", port.ToString()]), $"http://127.0.0.1:{port}/", 10)];
+
+        await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", candidate, plan, f.Commands, CancellationToken.None);
+        await Task.Delay(1800);
+        var failure = Assert.Throws<IOException>(() => preview.EnsureAlive());
+        Assert.Contains("Service: backend", failure.Message);
+        Assert.Contains("exited with code 0", failure.Message);
+        Assert.Contains("PID:", failure.Message);
+        Assert.Contains("No live descendant process remains", failure.Message);
+        Assert.Contains("Command: node exit.mjs", failure.Message);
+    }
+
     [Theory]
     [InlineData(404, "ok", true)]
     [InlineData(404, "unhealthy", false)]

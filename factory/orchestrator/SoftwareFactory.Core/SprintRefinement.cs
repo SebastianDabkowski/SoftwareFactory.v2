@@ -40,7 +40,8 @@ public sealed partial class FactoryOrchestrator
         {
             Id = "sprint-planning", Attempts = state.Sprints.Select(s => s.Number).DefaultIfEmpty(0).Max() + 1
         });
-        var result = await new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null).ExecuteAsync(AgentRole.Architect, "sprint-planning", workspace.Root,
+        var needs = receipt != null && receipt.Notes.Any(n => n.Submission?.Kind == "need") ? new NeedReview(receipt) : null;
+        var result = await new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null).RefineAsync(workspace.Root,
             "Refine the NEXT sprint, read-only. Do not rewrite architecture, accepted tasks or global verification. "
             + (inputPlan.Fitness == null ? FitnessPolicy.RequestTag + ". This existing project needs a top-level fitness policy. " : "Preserve the existing fitness policy. ")
             + "Select a coherent observable USER OUTCOME (a small vertical slice: needed API + UI + tests), not an arbitrary count of tasks. "
@@ -59,9 +60,10 @@ public sealed partial class FactoryOrchestrator
             + "Use FeedbackHistory to interpret answers to earlier needsClarification decisions; it is context, not a request to schedule acknowledged notes again. Full receipts can be read at ReportPath when excerpts are insufficient. "
             + "Cover EVERY note exactly once. Accepted decisions must link unfinished/new tasks; alreadyDone needs concrete code/test evidence. Every new task must be linked to an accepted note. "
             + "When no notes, return newTasks=[],feedbackDecisions=[]. When the backlog is fully done and feedback needs no work, taskIds=[] is allowed. "
+            + (needs is null ? "" : NeedReview.ArchitectInstructions)
             + state.Design.Context
             + "Provide the goal, demonstration and explanations in Polish.\nINPUT_JSON:\n" + Json.Serialize(input), ct,
-            feedbackImages: PanelFeedback.ImagesFor(store, state.Name, input.Notes));
+            PanelFeedback.ImagesFor(store, state.Name, input.Notes), needs);
         var proposal = result.SprintProposal ?? throw new InvalidDataException("Architect must return sprintProposal for sprint refinement.");
         var candidate = ValidateSprintProposal(state, proposal, receipt, readyCorrections.Count > 0);
         if (candidate.Fitness is null && result.Fitness is { } fitness)
@@ -85,6 +87,7 @@ public sealed partial class FactoryOrchestrator
         if (receipt is not null)
         {
             inbox.AssertUnchangedPrefix(state, receipt);
+            needs?.Apply(store, state, proposal);
             receipt.Analysis = proposal.FeedbackAnalysis;
             receipt.Decisions = proposal.FeedbackDecisions;
             receipt.NewTaskIds = proposal.NewTasks.Select(t => t.Id).ToList();

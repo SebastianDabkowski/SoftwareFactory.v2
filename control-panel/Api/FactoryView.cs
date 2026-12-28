@@ -158,7 +158,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             usage = new { usage.Total, usage.Other, usage.Partial, usage.Timing },
             decisions = usage.Decisions,
             domainGlossary = DomainGlossary.Read(store.ProjectPath(name)),
-            board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions,
+            board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions, board.Needs,
             bugs = state.Bugs.Where(b => bugIds.Contains(b.Id)).Select(b => new { b.Id, b.Title, description = FactoryDiagnostics.Clip(b.Description) }),
             sprints = state.Sprints.OrderByDescending(s => s.Number).Select(sprint => new
             {

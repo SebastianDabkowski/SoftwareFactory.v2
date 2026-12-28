@@ -48,12 +48,51 @@ public sealed class FeedbackInbox(FactoryStore store)
 
     private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
+    // Older sprint processes understand only tasks and bugs. Keep new needs private until
+    // a compatible planner can consume them. The feedback.md lease serializes both files.
+    private string NeedsPath(string project) => FactoryStore.SafePath(store.ProjectPath(project), ".factory/pending-needs.json");
+
+    private List<PanelSubmission> PendingNeeds(string project)
+    {
+        var path = NeedsPath(project);
+        if (!File.Exists(path)) return [];
+        var items = Json.Parse<List<PanelSubmission>>(File.ReadAllText(path));
+        if (items.Count > NoteLimit || items.Any(n => n is not { Kind: "need", ImageMimeType: null, ReplyTo: null,
+            ReplyContext: null, Description.Length: > 0 and <= 3000 } || !Guid.TryParseExact(n.Id, "N", out _)))
+            throw new InvalidDataException("Invalid pending project needs.");
+        return items;
+    }
+
+    private string CaptureSource(ProjectState state)
+    {
+        var project = state.Name;
+        if (!File.Exists(NeedsPath(project))) return ReadFile(project);
+        using var file = Open(PathFor(project), FileAccess.ReadWrite);
+        var text = ReadText(file);
+        if (!text.StartsWith(AcknowledgedPrefix(state, text), StringComparison.Ordinal))
+            throw new IOException("Zmieniono przeanalizowaną część docs/feedback.md. Zachowano oczekujące potrzeby.");
+        // A crash after flush but before deleting the private queue must not duplicate notes.
+        var seen = text.Split('\n').Select(PanelFeedback.Parse).OfType<PanelSubmission>().Select(n => n.Id).ToHashSet();
+        var tail = string.Concat(PendingNeeds(project).Where(n => seen.Add(n.Id)).Select(n => "\n" + PanelFeedback.Format(n) + "\n"));
+        if (tail.Length > 0)
+        {
+            var bytes = Encoding.UTF8.GetBytes(tail);
+            if (file.Length + bytes.Length + 1024 > FileLimit) throw new IOException("Skrzynka feedbacku jest pełna.");
+            file.Seek(0, SeekOrigin.End);
+            file.Write(bytes);
+            file.Flush(flushToDisk: true);
+        }
+        File.Delete(NeedsPath(project));
+        return text + tail;
+    }
+
     public PanelSubmission Submit(string project, string? kind, string? title, string? description, string? mimeType, byte[]? image,
         string? replyTo = null, string? replyContext = null)
     {
         var item = PanelFeedback.Create(kind, title, description, mimeType, image);
         if (replyTo is not null)
         {
+            if (item.Kind == "need") throw new ArgumentException("Potrzebę dodaj jako osobne zgłoszenie.");
             FactoryStore.ValidateId(replyTo);
             if (replyContext is { Length: > 6000 }) throw new ArgumentException("Kontekst komentarza jest zbyt długi.");
             item = item with { ReplyTo = replyTo, ReplyContext = replyContext };
@@ -68,11 +107,27 @@ public sealed class FeedbackInbox(FactoryStore store)
         var prefix = AcknowledgedPrefix(state, text);
         if (!text.StartsWith(prefix, StringComparison.Ordinal))
             throw new IOException("Zmieniono przeczytaną część docs/feedback.md. Przywróć ją przed dodaniem zgłoszenia.");
-        var unread = (text[prefix.Length..] + tail).Trim();
+        var staged = PendingNeeds(project);
+        if (item.Kind == "need")
+        {
+            // Check under the same exclusive file lease as the append. A retry of a pending
+            // request gets its original ID, but the owner may ask again after analysis.
+            var pending = text[prefix.Length..].Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(PanelFeedback.Parse).Concat(staged).FirstOrDefault(n => n is { Kind: "need" } && n.Description == item.Description);
+            if (pending is not null) return pending;
+        }
+        var reserved = string.Concat(staged.Select(n => "\n" + PanelFeedback.Format(n) + "\n"));
+        var unread = (text[prefix.Length..] + reserved + tail).Trim();
         const int markerAllowance = 1024;
-        if (file.Length + bytes.Length + markerAllowance > FileLimit || unread.Length > NoteBudget
+        if (file.Length + Encoding.UTF8.GetByteCount(reserved) + bytes.Length + markerAllowance > FileLimit || unread.Length > NoteBudget
             || unread.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length > NoteLimit)
             throw new IOException("Skrzynka feedbacku jest pełna. Przetwórz oczekujące zgłoszenia lub sprawdź limit pliku docs/feedback.md.");
+        if (item.Kind == "need")
+        {
+            staged.Add(item);
+            FactoryStore.AtomicWrite(NeedsPath(project), Json.Serialize(staged));
+            return item;
+        }
         if (image is not null)
         {
             var imagePath = PanelFeedback.ImagePath(store, project, item.Id, item.ImageMimeType!);
@@ -94,7 +149,7 @@ public sealed class FeedbackInbox(FactoryStore store)
         // A concurrent deletion must not be undone by a project detail read.
         using var input = File.Exists(file) ? Open(file, FileAccess.Read) : null;
         var current = input is not null ? ReadText(input).Split('\n').Select(PanelFeedback.Parse).OfType<PanelSubmission>() : [];
-        return saved.Concat(current).DistinctBy(n => n.Id).OrderByDescending(n => n.CreatedAt).ToArray();
+        return saved.Concat(current).Concat(PendingNeeds(state.Name)).DistinctBy(n => n.Id).OrderByDescending(n => n.CreatedAt).ToArray();
     }
 
     private static string AcknowledgedPrefix(ProjectState state, string text) => state.Feedback.ConsumedPrefix.Length == 0
@@ -103,7 +158,7 @@ public sealed class FeedbackInbox(FactoryStore store)
     public FeedbackReceipt? Capture(ProjectState state)
     {
         Recover(state);
-        var text = ReadFile(state.Name);
+        var text = CaptureSource(state);
         var prefix = AcknowledgedPrefix(state, text);
         if (!text.StartsWith(prefix, StringComparison.Ordinal))
             throw new IOException("feedback.md changed above the acknowledged marker. Restore the acknowledged prefix from .factory/state.json, and append corrections below the last marker; no notes were discarded.");
@@ -125,6 +180,7 @@ public sealed class FeedbackInbox(FactoryStore store)
 
     public bool HasUnread(ProjectState state)
     {
+        if (File.Exists(NeedsPath(state.Name))) return true;
         var text = ReadFile(state.Name);
         var prefix = AcknowledgedPrefix(state, text);
         return !text.StartsWith(prefix, StringComparison.Ordinal) || !string.IsNullOrWhiteSpace(text[prefix.Length..]);

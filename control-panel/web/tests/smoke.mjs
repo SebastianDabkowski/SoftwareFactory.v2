@@ -3644,7 +3644,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Słownik domenowy 0', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Potrzeby projektu', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Słownik domenowy 0', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();
@@ -3837,6 +3837,56 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       assert.deepEqual(errors, []);
       await page.close();
     }
+  } finally { await browser.close(); }
+});
+
+test('project needs can be submitted during a sprint and link to tasks only after analysis', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage();
+    const detail = await (await fetch(api + '/api/projects/sample-app')).json();
+    Object.assign(detail.project, { status: 'running', lock: 'held', activeSprintId: 'sprint-0002' });
+    const description = 'Księgowa potrzebuje eksportu danych.\nPlik powinien otwierać się w arkuszu.';
+    const requests = [];
+    detail.needs = [];
+    await page.route('**/api/projects/sample-app', route => route.fulfill({ json: detail }));
+    await page.route('**/api/projects/sample-app/needs', async route => {
+      requests.push(route.request().postDataJSON());
+      if (requests.length === 1) return route.fulfill({ status: 409, json: { title: 'Zapisywanie chwilowo niedostępne' } });
+      detail.needs.push({ id: 'one', createdAt: new Date().toISOString(), description, outcome: null, reason: null, taskIds: [] });
+      await route.fulfill({ json: { id: 'one' } });
+    });
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    const panel = page.getByRole('region', { name: 'Potrzeby projektu' });
+    const field = panel.getByLabel('Opis potrzeby');
+    const submit = panel.getByRole('button', { name: 'Dodaj do analizy' });
+    await field.waitFor();
+    assert.equal(await field.getAttribute('rows'), '8');
+    assert(await panel.evaluate(el => el.previousElementSibling.textContent.includes('Stan projektu') &&
+      el.nextElementSibling.textContent.includes('Cel projektu')));
+    await field.fill('  ');
+    assert(await submit.isDisabled());
+    await field.fill(description);
+    await submit.click();
+    await panel.getByText('Zapisywanie chwilowo niedostępne').waitFor();
+    assert.equal(await field.inputValue(), description);
+    await submit.click();
+    await panel.getByText('Czeka na analizę', { exact: true }).waitFor();
+    assert.equal(await field.inputValue(), '');
+    assert.deepEqual(requests, [{ description }, { description }]);
+    await field.fill(description);
+    assert(await submit.isDisabled());
+    await field.fill('Kolejna potrzeba');
+    Object.assign(detail.needs[0], { outcome: 'accepted', reason: 'BA potwierdził zakres', taskIds: ['task-050'] });
+    await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await panel.getByText('Przyjęta', { exact: true }).click();
+    assert.equal(await field.inputValue(), 'Kolejna potrzeba');
+    await panel.getByText('BA potwierdził zakres').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await panel.getByRole('button', { name: 'task-050' }).click();
+    await page.getByRole('dialog', { name: 'Eksport danych' }).waitFor();
   } finally { await browser.close(); }
 });
 

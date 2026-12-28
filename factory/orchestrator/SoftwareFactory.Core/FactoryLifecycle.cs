@@ -88,6 +88,7 @@ public sealed partial class FactoryOrchestrator
     private ProjectState SynchronizeGoal(string project)
     {
         var state = store.Load(project);
+        NeedReview.PublishGoal(store, state);
         var goal = store.ReadGoal(project);
         if (goal == state.Goal.Trim()) return state;
         if (state.Plan?.Tasks.Any(t => t.Attempts > 0) == true || state.Deployment.Attempts > 0)

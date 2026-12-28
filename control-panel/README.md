@@ -1,5 +1,13 @@
 # SoftwareFactory.v2 — panel operacyjny
 
+## Potrzeby projektu
+
+Między stanem projektu a jego celem opisz oczekiwany efekt w polu **Opis potrzeby** (do 3000 znaków) i wybierz **Dodaj do analizy**. Nie wpisuj haseł ani danych dostępowych. Ponowne wysłanie tego samego oczekującego opisu zwraca ten sam wpis. Samo zgłoszenie nie zwiększa liczby zadań na tablicy.
+
+Przy kolejnym planowaniu Architekt konsultuje zakres z BA. BA określa cel biznesowy, wymaganie i kryterium akceptacji. Po walidacji planu fabryka uzupełnia cel i wymagania oraz łączy potrzebę z pasującymi zadaniami lub dodaje nowe. Zespół podejmuje je zgodnie z zależnościami i dostępnością. **Historia potrzeb** pokazuje uzasadnienie, pytania o szczegóły i powiązane zadania. Przyjęcie potrzeby oznacza zgodę na realizację. Postęp prac można sprawdzić na tablicy.
+
+W trakcie sprintu zgłoszenie czeka na kolejne planowanie. Dla projektu z gotowym planem lub zakończonego panel może automatycznie uruchomić płatne wywołania agentów. Jeśli działa Dev, zgłoszenie czeka na jego zatrzymanie. Projekt zablokowany wymaga usunięcia blokady i wznowienia. W trakcie aktualizacji starszy proces kończy pracę bez przejmowania nowych potrzeb. Przetworzy je kolejny przebieg na zaktualizowanym silniku.
+
 ## Słownik domenowy
 
 W szczegółach projektu pod decyzjami ADR otwórz **Słownik domenowy**. Wyszukaj pojęcie, inną nazwę lub fragment definicji. Numer ADR prowadzi do decyzji, w której użyto tego pojęcia. **Otwórz Markdown** pokazuje dokument `docs/domain-glossary.md`.

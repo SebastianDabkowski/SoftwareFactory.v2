@@ -137,13 +137,14 @@ public sealed partial class FactoryStore(string root)
     {
         foreach (var sprint in state.Sprints) SprintReports.Capture(this, state, sprint);
         SaveStateSnapshot(state);
+        NeedReview.PublishGoal(this, state);
         RefreshReports(state);
         foreach (var receipt in state.Feedback.Receipts)
         {
             ValidateId(receipt.Id);
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/feedback/{receipt.Id}.json"), Json.Serialize(new
             {
-                receipt.Id, receipt.ReadAt, receipt.Notes, receipt.Analysis, receipt.Decisions, receipt.NewTaskIds, receipt.SprintId, receipt.MarkerWritten
+                receipt.Id, receipt.ReadAt, receipt.Notes, receipt.Analysis, receipt.Decisions, receipt.NeedDecisions, receipt.NewTaskIds, receipt.SprintId, receipt.MarkerWritten
             }));
             AtomicWrite(SafePath(ProjectPath(state.Name), $"docs/feedback/{receipt.Id}.md"),
                 $"# {receipt.Id} — analiza uwag\n\nOdczyt: {receipt.ReadAt:O}\nSprint: {receipt.SprintId}\nZnacznik zapisany: {receipt.MarkerWritten}\n\n{receipt.Analysis}\n\n"

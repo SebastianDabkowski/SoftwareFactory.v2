@@ -152,6 +152,9 @@ try
         && !Json.Serialize(repairs).Contains("private summary") && (await Evals(role: "SelfFix", project: "alpha")).Recent.Length == 0,
         "Self Fix measures only known projects and validation states without incident contents");
     Console.WriteLine("Agent eval dashboard checks passed.");
+
+    ProjectNeedChecks.Run(store);
+    Console.WriteLine("Project need checks passed.");
 }
 finally
 {

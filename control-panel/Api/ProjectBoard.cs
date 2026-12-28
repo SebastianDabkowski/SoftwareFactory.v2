@@ -35,7 +35,16 @@ internal static class ProjectBoard
         var decisions = state.Feedback.Receipts.SelectMany(receipt => receipt.Notes.Where(n => n.Submission is not null)
             .Select(n => (n.Submission!.Id, Receipt: receipt, Decision: receipt.Decisions.FirstOrDefault(d => d.NoteId == n.Id))))
             .GroupBy(pair => pair.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal);
-        var submissions = entries.Where(item => item.ReplyTo is null).Select(item =>
+        var needs = entries.Where(item => item.Kind == "need").Select(item =>
+        {
+            var (_, receipt, decision) = decisions.GetValueOrDefault(item.Id);
+            var business = receipt?.NeedDecisions?.FirstOrDefault(d => d.NoteId == decision?.NoteId);
+            var reason = !string.IsNullOrWhiteSpace(business?.Reason) && business.Reason != decision?.Reason
+                ? $"BA — {business.Reason}\nArchitekt — {decision?.Reason}" : decision?.Reason;
+            return new ProjectNeed(item.Id, item.Description, item.CreatedAt, decision?.Outcome, FactoryDiagnostics.Clip(reason),
+                decision?.TaskIds ?? [], FactoryDiagnostics.Clip(receipt?.Analysis));
+        }).ToArray();
+        var submissions = entries.Where(item => item.Kind != "need" && item.ReplyTo is null).Select(item =>
         {
             var saved = decisions.GetValueOrDefault(item.Id);
             var reply = entries.Where(entry => entry.ReplyTo == "owner-" + item.Id).OrderByDescending(entry => entry.CreatedAt).FirstOrDefault();
@@ -56,7 +65,9 @@ internal static class ProjectBoard
             var linked = acceptedByTask[task.Id].ToArray();
             foreach (var request in linked.Where(s => s.Kind == "task")) represented.Add(request.Id);
             // A request merged into an existing task does not retroactively change its author.
-            var author = task.FeedbackId is not null ? "Owner" : task.IsRepair ? "Host" : "Architect";
+            var fromNeed = task.FeedbackId is not null && needs.Any(need => need.TaskIds.Contains(task.Id)
+                && decisions.GetValueOrDefault(need.Id).Receipt?.Id == task.FeedbackId);
+            var author = task.FeedbackId is not null && !fromNeed ? "Owner" : task.IsRepair ? "Host" : "Architect";
             var sprint = sprints.FirstOrDefault(s => s.TaskIds.Contains(task.Id));
             var related = bugs.Where(b => b.TaskId == task.Id || b.SourceRepairTaskId == task.Id).Select(b => b.Id).ToArray();
             cards.Add(new(task.Id, task.Id, "task", task.Title, FactoryDiagnostics.Clip(task.Description), Column(task.Status, task.Execution.Phase),
@@ -126,7 +137,7 @@ internal static class ProjectBoard
             return card with { Comments = (card.Comments ?? []).Concat(discussion).OrderBy(comment => comment.At).ToArray(),
                 NeedsReply = latestDecision?.Outcome == FeedbackOutcome.NeedsClarification };
         }).ToList();
-        return new(cards, Count("task"), Count("bug"), submissions);
+        return new(cards, Count("task"), Count("bug"), submissions, needs);
 
         WorkStatus StatusOf(string id) => id == "deployment" ? state.Deployment.Status : tasksById.GetValueOrDefault(id)?.Status ?? WorkStatus.Pending;
         WorkPhase? PhaseOf(string id) => id == "deployment" ? state.Deployment.Execution.Phase : tasksById.GetValueOrDefault(id)?.Execution.Phase;
@@ -180,6 +191,9 @@ internal sealed record BoardCard(string Id, string Number, string Kind, string T
     IReadOnlyList<BoardComment>? Comments = null, bool NeedsReply = false);
 internal sealed record BoardComment(string Id, DateTimeOffset? At, string Author, string Kind, string Body, int? Attempt);
 internal sealed record BoardCounts(int Open, int Total, int Completed);
-internal sealed record BoardView(IReadOnlyList<BoardCard> Cards, BoardCounts Tasks, BoardCounts Bugs, IReadOnlyList<BoardSubmission> Submissions);
+internal sealed record BoardView(IReadOnlyList<BoardCard> Cards, BoardCounts Tasks, BoardCounts Bugs, IReadOnlyList<BoardSubmission> Submissions,
+    IReadOnlyList<ProjectNeed> Needs);
+internal sealed record ProjectNeed(string Id, string Description, DateTimeOffset CreatedAt, FeedbackOutcome? Outcome, string? Reason,
+    IReadOnlyList<string> TaskIds, string? Analysis);
 internal sealed record BoardSubmission(string Id, string Kind, string Title, string Description, DateTimeOffset CreatedAt, bool HasScreenshot,
     FeedbackOutcome? Outcome, string? Reason, IReadOnlyList<string> TaskIds, bool Done, bool AwaitingReply);

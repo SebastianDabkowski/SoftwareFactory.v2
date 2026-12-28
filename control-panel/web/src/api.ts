@@ -132,6 +132,9 @@ export type BoardCounts = { open: number; total: number; completed: number };
 export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: BoardCounts };
 export type Submission = { id: string; kind: FeedbackKind; title: string; description: string; createdAt: string; hasScreenshot: boolean;
   outcome: 'accepted' | 'alreadyDone' | 'notRelevant' | 'needsClarification' | null; reason: string | null; taskIds: string[]; done: boolean; awaitingReply?: boolean };
+export type ProjectNeed = Pick<Submission, 'id' | 'description' | 'createdAt' | 'outcome' | 'reason' | 'taskIds'> & {
+  analysis?: string | null;
+};
 export type RequirementArea = { key: string; analysis: string | null; goal: string | null };
 export type DesignQuestion = { requestId: string; question: string };
 export type RuntimeRepair = { bugIds: string[]; phase: 'pending' | 'stopping' | 'starting' | 'failed' | 'manual'; canResume: boolean };
@@ -149,6 +152,7 @@ export type ProjectDetail = { project: Project; goal: string; importAnalysis?: s
   domainGlossary?: DomainGlossary | null;
   runtimeRepair?: RuntimeRepair | null;
   requirements?: RequirementArea[];
+  needs?: ProjectNeed[];
   designQuestion?: DesignQuestion | null;
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
   publicAppOrigin?: string | null;
@@ -216,6 +220,10 @@ export function postJson<T>(path: string, body: object = {}) {
 
 export function renameProject(project: string, displayName: string) {
   return postJson<{ displayName: string }>(`/projects/${encodeURIComponent(project)}/display-name`, { displayName });
+}
+
+export function submitNeed(project: string, description: string) {
+  return postJson<{ id: string }>(`/projects/${encodeURIComponent(project)}/needs`, { description });
 }
 
 export function answerDesign(project: string, requestId: string, answer: string) {

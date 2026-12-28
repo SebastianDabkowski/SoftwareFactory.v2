@@ -10,6 +10,7 @@ import { QualityPanel } from './QualityPanel';
 import { MetricHints } from './MetricInfo';
 import { ArchitecturePanel } from './ArchitecturePanel';
 import { DesignQuestionForm, RequirementsPanel } from './RequirementsPanel';
+import { ProjectNeedsPanel } from './ProjectNeedsPanel';
 import { ProjectCodeInput, type CodeSelection } from './ProjectCodeInput';
 import { ProjectDeletion } from './ProjectDeletion';
 import { importProjectCode, type ImportJob, type RuntimeRepair } from './api';
@@ -280,6 +281,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
             onFeedbackSaved={() => {
               notify('Zapisano zgłoszenie', 'Fabryka przekaże je agentom w kolejnym sprincie.');
               detail.refresh.current();
+            }}
+            onNeedSaved={() => {
+              notify('Dodano potrzebę do analizy');
+              detail.refresh.current(); overview.refresh.current();
             }}
             onScopeApproved={scope => {
               notify('Zapisano zgodę', `${scope.taskId} · ${scope.path}. Użyj „Wznów po błędzie”, aby rozpocząć nową próbę.`);
@@ -684,10 +689,11 @@ function RuntimeRepairStatus({ repair, disabled, resume }: { repair: RuntimeRepa
   </div>;
 }
 
-function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNameSaved, onDesignSaved, onDeleted }: {
+function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open, onScopeApproved, onFeedbackSaved, onNeedSaved, onNameSaved, onDesignSaved, onDeleted }: {
   warnings: ProjectWarning[];
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action) => void;
   onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void; onDesignSaved: () => void;
+  onNeedSaved: () => void;
   onDeleted: (cleanupIncomplete: boolean) => void;
 }) {
   const { project, sprints, board, blockers = [], bugs = [], submissions = [] } = data;
@@ -771,6 +777,8 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, open,
         </div>
       </section>
     </div>
+    <ProjectNeedsPanel project={project} needs={data.needs} cards={board.cards} enabled={enabled}
+      saved={onNeedSaved} openTask={setSelectedCard} />
     <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
     {data.importAnalysis && <details className="panel inset goal">
       <summary className="section-toggle">Analiza zaimportowanego kodu</summary>

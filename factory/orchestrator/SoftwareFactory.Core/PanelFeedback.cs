@@ -19,6 +19,12 @@ public static class PanelFeedback
     {
         title = title?.Trim();
         description = description?.Trim();
+        if (kind == "need")
+        {
+            if (string.IsNullOrWhiteSpace(description) || description.Length > 3000 || mimeType is not null || image is not null)
+                throw new ArgumentException("Opisz potrzebę w maksymalnie 3000 znakach, bez załączników.");
+            return new(Guid.NewGuid().ToString("N"), kind, "Potrzeba projektowa", description.ReplaceLineEndings("\n"), DateTimeOffset.UtcNow, null);
+        }
         if (kind is not ("task" or "bug") || string.IsNullOrWhiteSpace(title) || title.Length > 140 || title.Any(char.IsControl)
             || string.IsNullOrWhiteSpace(description) || description.Length > 3000)
             throw new ArgumentException("Wybierz typ, podaj tytuł do 140 znaków i opis do 3000 znaków.");
@@ -35,16 +41,26 @@ public static class PanelFeedback
         try
         {
             var item = JsonSerializer.Deserialize<PanelSubmission>(line[Prefix.Length..], Json.Options);
-            return item is { Kind: "task" or "bug", Title.Length: > 0 and <= 140, Description.Length: > 0 and <= 3000,
-                ImageMimeType: null or "image/png" or "image/jpeg" } && Guid.TryParseExact(item.Id, "N", out _) ? item : null;
+            if (item is not { Title.Length: > 0 and <= 140, Description.Length: > 0 and <= 3000 }
+                || !Guid.TryParseExact(item.Id, "N", out _)) return null;
+            return item switch
+            {
+                { Kind: "task" or "bug", ImageMimeType: null or "image/png" or "image/jpeg" } => item,
+                { Kind: "need", ImageMimeType: null, ReplyTo: null, ReplyContext: null } when !string.IsNullOrWhiteSpace(item.Description) => item,
+                _ => null
+            };
         }
         catch (JsonException) { return null; }
     }
 
-    internal static string Text(PanelSubmission item) => (item.ReplyTo is null
-        ? $"{(item.Kind == "bug" ? "Błąd" : "Nowe zadanie")} [zgłoszenie {item.Id}]: {item.Title}\n{item.Description}"
-        : $"Komentarz właściciela do {item.ReplyTo}: {item.Title}\nKontekst: {item.ReplyContext}\nOdpowiedź: {item.Description}")
-        + (item.ImageMimeType is null ? "" : "\nZgłoszenie zawiera zrzut ekranu.");
+    internal static string Text(PanelSubmission item)
+    {
+        if (item.Kind == "need") return $"Potrzeba projektowa [zgłoszenie {item.Id}]\n{item.Description}";
+        return (item.ReplyTo is null
+            ? $"{(item.Kind == "bug" ? "Błąd" : "Nowe zadanie")} [zgłoszenie {item.Id}]: {item.Title}\n{item.Description}"
+            : $"Komentarz właściciela do {item.ReplyTo}: {item.Title}\nKontekst: {item.ReplyContext}\nOdpowiedź: {item.Description}")
+            + (item.ImageMimeType is null ? "" : "\nZgłoszenie zawiera zrzut ekranu.");
+    }
 
     internal static string ImagePath(FactoryStore store, string project, string id, string mimeType)
     {

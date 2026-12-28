@@ -1,0 +1,28 @@
+.project-needs { overflow-wrap: anywhere; }
+.project-needs .field { margin-top: 16px; gap: 7px; }
+.project-needs .field textarea { width: 100%; line-height: 1.5; font-size: 14px; }
+.project-needs .field textarea::placeholder { color: var(--muted); }
+.need-actions, .need-tasks { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.need-actions { font-size: 12px; }
+.need-actions p { flex: 1 1 260px; }
+.need-actions span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.need-history { margin-top: 18px; border-top: 1px solid var(--line); font-size: 13px; }
+.need-history h3 { margin: 14px 0 6px; font-size: 14px; }
+.need-history details + details { border-top: 1px solid var(--line); }
+.need-history summary { display: flex; align-items: center; gap: 12px; padding: 10px 0; cursor: pointer; }
+.need-history summary::before { content: ''; width: 6px; height: 6px; flex: none; margin-inline: 3px;
+  border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); }
+.need-history details[open] summary::before { transform: rotate(45deg); }
+.need-history time { font-size: 12px; white-space: nowrap; }
+.need-description { font-weight: 600; flex: 1; min-width: 0; }
+.need-history details:not([open]) .need-description { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.need-history details[open] .need-description, .need-history p { white-space: pre-wrap; }
+.need-history p, .need-tasks { margin: 0 0 10px 26px; }
+.need-tasks button { color: light-dark(#2956cb, var(--accent)); padding: 4px 0; text-underline-offset: 3px; }
+@media (max-width: 680px) {
+  .need-actions p { flex-basis: 100%; }
+  .need-actions .button { margin-left: auto; }
+  .need-history summary { flex-wrap: wrap; gap: 8px 12px; }
+  .need-description { flex-basis: 100%; order: 1; margin-left: 26px; }
+  .need-history time { margin-left: auto; }
+}

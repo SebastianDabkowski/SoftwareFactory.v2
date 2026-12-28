@@ -71,6 +71,8 @@ public sealed class FeedbackState
 }
 public sealed class FeedbackReceipt
 {
+    public List<NeedDecision>? NeedDecisions { get; set; }
+    public string? PreviousGoalHash { get; set; }
     public string Id { get; set; } = "";
     public DateTimeOffset ReadAt { get; set; } = DateTimeOffset.UtcNow;
     public List<FeedbackNote> Notes { get; set; } = [];

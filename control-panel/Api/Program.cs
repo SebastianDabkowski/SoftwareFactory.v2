@@ -68,6 +68,7 @@ builder.Services.AddSingleton(sp => new CommandQueue(cli, sp.GetRequiredService<
     sp.GetRequiredService<ILogger<CommandQueue>>(), selfFixDirectory,
     Environment.GetEnvironmentVariable("FACTORY_AUTO_RUNTIME_REPAIR") == "1"));
 builder.Services.AddHostedService<RuntimeRepairMonitor>();
+builder.Services.AddHostedService<ProjectNeedMonitor>();
 builder.Services.AddHostedService(sp => new InterruptedRunMonitor(sp.GetRequiredService<FactoryStore>(), sp.GetRequiredService<CommandQueue>(), cli is not null && Environment.GetEnvironmentVariable("FACTORY_AUTO_RECOVERY") != "0", sp.GetRequiredService<ILogger<InterruptedRunMonitor>>()));
 if (cli is not null && selfFixDirectory is not null)
     builder.Services.AddHostedService(sp => new SelfFixResumeMonitor(
@@ -195,6 +196,24 @@ api.MapPost("/projects/{name}/design-answer", async (string name, HttpRequest re
     { return Error(409, "Nie można teraz zapisać odpowiedzi. Sprawdź, czy projekt jest wolny, i spróbuj ponownie."); }
 });
 
+api.MapPost("/projects/{name}/needs", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
+{
+    if (RequireControls() is { } rejected) return rejected;
+    if (!ValidId(name)) return Error(400, "Nieprawidłowa nazwa projektu.");
+    try
+    {
+        var body = await request.ReadFromJsonAsync<ProjectNeedRequest>(ct);
+        var item = ProjectNeeds.Submit(store, name, body?.Description);
+        return Results.Json(new { item.Id }, statusCode: StatusCodes.Status201Created);
+    }
+    catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane potrzeby."); }
+    catch (ArgumentException e) { return Error(400, e.Message); }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
+    catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+    { return Error(409, e.Message.StartsWith("Skrzynka", StringComparison.Ordinal) || e.Message.StartsWith("Zmieniono", StringComparison.Ordinal)
+        ? e.Message : "Nie można teraz zlecić analizy potrzeby. Odśwież projekt i spróbuj ponownie."); }
+});
+
 api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
 {
     if (RequireControls() is { } rejected) return rejected;
@@ -208,7 +227,7 @@ api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request
     try
     {
         var body = await request.ReadFromJsonAsync<FeedbackRequest>(ct);
-        if (body is null) return Error(400, "Podaj dane zgłoszenia.");
+        if (body?.Kind is not ("task" or "bug")) return Error(400, "Wybierz zadanie lub błąd.");
         byte[]? image = null;
         if (body.Screenshot is { } screenshot)
         {
@@ -450,6 +469,7 @@ internal sealed record CleanupRequest(string? PreviewId, bool ConfirmDelete);
 internal sealed record ScopeRequest(string? RequestId, bool ConfirmScope);
 internal sealed record CreateRequest(string? Name, string? Goal, bool StartAfterCreate, bool ConfirmExecution);
 internal sealed record ActionRequest(string? Action, bool ConfirmExecution);
+internal sealed record ProjectNeedRequest(string? Description);
 internal sealed record FeedbackRequest(string? Kind, string? Title, string? Description, ScreenshotRequest? Screenshot, bool ConfirmImageSharing);
 internal sealed record TicketCommentRequest(string? Text);
 internal sealed record ProjectDisplayNameRequest(string? DisplayName);

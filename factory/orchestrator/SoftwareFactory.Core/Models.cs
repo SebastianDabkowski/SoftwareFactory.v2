@@ -182,6 +182,8 @@ public sealed class AgentResult
     public FactoryPlan? Plan { get; set; }
     public BusinessResearch? BusinessResearch { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<NeedDecision>? NeedDecisions { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DesignProposal? DesignSystem { get; set; }
     public LocalDeployment? Deployment { get; set; }
     public SprintProposal? SprintProposal { get; set; }

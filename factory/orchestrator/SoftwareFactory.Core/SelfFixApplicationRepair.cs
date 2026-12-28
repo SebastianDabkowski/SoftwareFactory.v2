@@ -105,6 +105,6 @@ public sealed partial class FactoryOrchestrator
             if (Directory.Exists(directory)) return directory;
         }
         // Keep planning snapshots out of the task's attempt history, including on legacy projects.
-        return workspaces.Create(project, new WorkItem { Id = "self-fix-review", Attempts = task.Attempts }).Root;
+        return workspaces.CreateForInspection(project, new WorkItem { Id = "self-fix-review", Attempts = task.Attempts }).Root;
     }
 }

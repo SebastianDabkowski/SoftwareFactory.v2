@@ -6,6 +6,9 @@ namespace SoftwareFactory.Core;
 
 public sealed record WorkspaceSnapshot(string Root, Dictionary<string, string> BaseHashes, string? ReworkFrom = null)
 {
+    internal GitWorkspace? Git { get; init; }
+    internal string? GitMerge { get; set; }
+    internal List<FileChange>? IntegratedChanges { get; set; }
     public List<string> RefreshPaths { get; } = [];
     internal bool RejectedReferences { get; init; }
 }
@@ -16,7 +19,7 @@ public sealed class UnownedPathException(string taskId, string path) : InvalidOp
     public string Path { get; } = path;
 }
 public sealed record FileChange(string Path, string? OriginalHash, string? NewHash);
-public sealed record IntegrationBackup(string TaskId, Dictionary<string, string?> OriginalFiles);
+public sealed record IntegrationBackup(string TaskId, Dictionary<string, string?> OriginalFiles, string? PreviousMain = null, string? Merge = null);
 
 public sealed class WorkspaceManager(FactoryStore store)
 {
@@ -32,6 +35,9 @@ public sealed class WorkspaceManager(FactoryStore store)
         IReadOnlyDictionary<string, string?>? acceptedChanges = null)
         => CreateSnapshot(project, task, reworkFrom, acceptedChanges, null, false);
 
+    internal WorkspaceSnapshot CreateForInspection(string project, WorkItem task)
+        => CreateSnapshot(project, task, null, null, null, true);
+
     public static bool IsReworkConflict(WorkItem task) =>
         !string.IsNullOrWhiteSpace(task.ReworkWorkspace) && task.Error is { } error
         && Regex.IsMatch(error, @"\ARework conflict: \S(?:[^\r\n]*\S)? changed in the accepted project\. Inspect the rejected workspace before retrying\.\z",
@@ -44,19 +50,30 @@ public sealed class WorkspaceManager(FactoryStore store)
     private WorkspaceSnapshot CreateSnapshot(string project, WorkItem task, string? reworkFrom,
         IReadOnlyDictionary<string, string?>? acceptedChanges, ProjectState? reconciliation, bool reviewOnly)
     {
-        var targetTask = reviewOnly ? "self-fix-review" : task.Id;
+        var targetTask = reviewOnly && reconciliation is not null ? "self-fix-review" : task.Id;
         var root = FactoryStore.SafePath(store.WorkspacePath(project, targetTask), $"attempt-{task.Attempts:D2}-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
         var source = store.ProjectPath(project);
-        var baseline = Hashes(source);
-        foreach (var path in baseline.Keys)
+        var baseline = Hashes(source, SourcePolicy.CanVersion, default);
+        GitWorkspace? git = null;
+        if (reviewOnly)
         {
-            var destination = FactoryStore.SafePath(root, path);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(FactoryStore.SafePath(source, path), destination);
+            Directory.CreateDirectory(root);
+            foreach (var path in baseline.Keys)
+            {
+                var destination = FactoryStore.SafePath(root, path);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(FactoryStore.SafePath(source, path), destination);
+            }
+            FactoryStore.AtomicWrite(root + ".baseline.json", Json.Serialize(baseline));
         }
-        FactoryStore.AtomicWrite(Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root) + ".baseline.json"), Json.Serialize(baseline));
-        var snapshot = new WorkspaceSnapshot(root, baseline, reworkFrom) { RejectedReferences = reconciliation is not null };
+        else
+        {
+            if (File.Exists(FactoryStore.SafePath(source, ".factory/integration.json")))
+                throw new IOException("Unrecovered integration transaction.");
+            Directory.CreateDirectory(Path.GetDirectoryName(root)!);
+            git = new GitWorkspace(store, project, task.Id, root, baseline);
+        }
+        var snapshot = new WorkspaceSnapshot(root, baseline, reworkFrom) { RejectedReferences = reconciliation is not null, Git = git };
         if (reworkFrom is not null)
         {
             FactoryStore.ValidateId(reworkFrom);
@@ -78,6 +95,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                     throw new InvalidOperationException($"Rework conflict: {change.Path} changed in the accepted project. Inspect the rejected workspace before retrying.");
                 snapshot.RefreshPaths.Add(change.Path);
             }
+            if (changes.Count > 0) git?.SaveInterruptedEdits(task, previousRoot);
             foreach (var change in changes)
             {
                 if (snapshot.RefreshPaths.Contains(change.Path))
@@ -201,7 +219,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                 var relative = Path.GetRelativePath(root, entry).Replace('\\', '/');
                 if (include != null && !include(relative)) continue;
                 _ = FactoryStore.SafePath(root, relative);
-                if (FactoryMetadata.IsSprintCommunicationPath(relative)) continue;
+                if (FactoryMetadata.IsSprintCommunicationPath(relative) || Path.GetFileName(entry).Equals(".git", StringComparison.OrdinalIgnoreCase)) continue;
                 if (Directory.Exists(entry))
                 {
                     if (relative.Equals(BrowserDataDirectory, StringComparison.OrdinalIgnoreCase)) continue;
@@ -250,7 +268,7 @@ public sealed class WorkspaceManager(FactoryStore store)
         return workspace.BaseHashes.Keys.Union(current.Keys, StringComparer.OrdinalIgnoreCase)
             // Old snapshots may predate runtime-artifact exclusions. Never interpret those
             // files as source deletions or resurrect local databases during rework.
-            .Where(path => !FactoryMetadata.IsSprintCommunicationPath(path) && !path.Split('/').SkipLast(1).Any(IgnoredDirectories.Contains)
+            .Where(path => !path.Equals(".git", StringComparison.OrdinalIgnoreCase) && !FactoryMetadata.IsSprintCommunicationPath(path) && !path.Split('/').SkipLast(1).Any(IgnoredDirectories.Contains)
                 && !IsBrowserDataFile(path)
                 && !path.StartsWith("docs/tasks/", StringComparison.OrdinalIgnoreCase)
                 && !path.StartsWith("docs/sprints/", StringComparison.OrdinalIgnoreCase))
@@ -258,27 +276,53 @@ public sealed class WorkspaceManager(FactoryStore store)
             .Where(c => c.OriginalHash != c.NewHash).ToList();
     }
 
-    public async Task IntegrateAsync(string project, WorkItem task, WorkspaceSnapshot workspace,
-        Func<Task> verifyAndSave, CancellationToken ct, IEnumerable<WorkItem>? completedTasks = null,
-        Dictionary<string, string?>? acceptedChanges = null)
+    internal static string? Checkpoint(WorkspaceSnapshot workspace, WorkItem task, string phase, string? summary,
+        IEnumerable<WorkItem>? completedTasks = null)
     {
         var changes = Changes(workspace, task, completedTasks);
+        var files = new Dictionary<string, string>(workspace.BaseHashes, StringComparer.OrdinalIgnoreCase);
+        foreach (var change in changes)
+            if (change.NewHash == null) files.Remove(change.Path);
+            else files[change.Path] = change.NewHash;
+        return workspace.Git?.Checkpoint(task, files, phase, summary);
+    }
+
+    public async Task IntegrateAsync(string project, WorkItem task, WorkspaceSnapshot workspace,
+        Func<Task> verifyAndSave, CancellationToken ct, IEnumerable<WorkItem>? completedTasks = null,
+        Dictionary<string, string?>? acceptedChanges = null, bool deferCleanup = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        var changes = Changes(workspace, task, completedTasks);
         if (changes.Count == 0) throw new InvalidOperationException($"{task.Id} produced no source changes.");
+        var candidate = workspace.Git ?? throw new InvalidOperationException("Integration requires a managed Git worktree.");
+        var git = candidate.Git;
         var root = store.ProjectPath(project);
-        var current = Hashes(root);
+        var transactionPath = FactoryStore.SafePath(root, ".factory/integration.json");
+        if (File.Exists(transactionPath)) throw new IOException("Unrecovered integration transaction.");
+        candidate.RequireCandidate(store, project, task);
+        if (!deferCleanup) Checkpoint(workspace, task, "Implementation", task.Execution.DeveloperSummary ?? task.Description, completedTasks);
+        candidate.RequireUnchanged();
+        var current = Hashes(root, SourcePolicy.CanVersion, ct);
+        var overlapping = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var change in changes)
         {
             var hash = current.GetValueOrDefault(change.Path);
             if (hash == change.OriginalHash) continue;
-            if (acceptedChanges is not null && acceptedChanges.TryGetValue(change.Path, out var accepted) && accepted == hash)
-                throw new ConcurrentEditException(change.Path);
-            throw new InvalidOperationException($"Integration conflict: {change.Path}; canonical project changed since snapshot.");
+            // Only a proven integration by another task may be merged automatically.
+            if (acceptedChanges == null || !acceptedChanges.TryGetValue(change.Path, out var accepted) || accepted != hash)
+                throw new InvalidOperationException($"Integration conflict: {change.Path}; canonical project changed since snapshot.");
+            overlapping.Add(change.Path);
         }
-        // A durable undo record supports recovery after a crash, before another run starts.
+        // Avoid re-indexing the entire canonical project in the common, uncontended case.
+        // update-ref also checks this exact parent when publishing the verified result.
+        var previous = GitWorkspace.SameFiles(current, workspace.BaseHashes)
+            && git.Run("rev-parse", "--verify", ProjectGit.Main) == candidate.BaseCommit
+            ? candidate.BaseCommit : git.Synchronize(current, project);
+        var tree = git.MergeTree(previous, candidate.Head, overlapping.FirstOrDefault());
+        var merge = git.Commit(tree, GitWorkspace.Description(task, "Merge", task.Execution.ReviewerSummary), previous, candidate.Head);
         var backup = new IntegrationBackup(task.Id, changes.ToDictionary(c => c.Path,
-            c => c.OriginalHash is null ? null : Convert.ToBase64String(File.ReadAllBytes(FactoryStore.SafePath(root, c.Path)))));
-        var transactionPath = FactoryStore.SafePath(root, ".factory/integration.json");
-        if (File.Exists(transactionPath)) throw new IOException("Unrecovered integration transaction.");
+            c => !current.ContainsKey(c.Path) ? null : Convert.ToBase64String(File.ReadAllBytes(FactoryStore.SafePath(root, c.Path)))),
+            previous, merge);
         FactoryStore.AtomicWrite(transactionPath, Json.Serialize(backup));
         try
         {
@@ -290,20 +334,47 @@ public sealed class WorkspaceManager(FactoryStore store)
                 else
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    File.Copy(FactoryStore.SafePath(workspace.Root, change.Path), target, overwrite: true);
+                    if (overlapping.Contains(change.Path)) File.WriteAllBytes(target, git.Blob(tree, change.Path));
+                    else File.Copy(FactoryStore.SafePath(workspace.Root, change.Path), target, overwrite: true);
                 }
             }
+            var integrated = Hashes(root, SourcePolicy.CanVersion, ct);
+            if (git.WriteTree(root, integrated.Keys) != tree)
+                throw new InvalidDataException("Integrated files differ from the scoped Git merge.");
+            workspace.IntegratedChanges = changes.Select(c => new FileChange(c.Path, current.GetValueOrDefault(c.Path),
+                integrated.GetValueOrDefault(c.Path))).ToList();
+            workspace.GitMerge = merge;
             await verifyAndSave();
+            var verified = Hashes(root, SourcePolicy.CanVersion, ct);
+            if (!GitWorkspace.SameFiles(integrated, verified))
+                throw new InvalidDataException("Verification changed the merged source.");
+            git.Advance(ProjectGit.Main, merge, previous);
             File.Delete(transactionPath);
         }
         catch
         {
-            Restore(root, backup);
+            workspace.GitMerge = null;
+            workspace.IntegratedChanges = null;
+            RollBack(project, backup);
             File.Delete(transactionPath);
             throw;
         }
         if (acceptedChanges is not null)
-            foreach (var change in changes) acceptedChanges[change.Path] = change.NewHash;
+            foreach (var change in workspace.IntegratedChanges) acceptedChanges[change.Path] = change.NewHash;
+        if (!deferCleanup)
+            new AttemptCleanup(store).RemoveAttempt(project, task.Id, Path.GetFileName(workspace.Root));
+    }
+
+    private void RollBack(string project, IntegrationBackup backup)
+    {
+        if (backup.PreviousMain is not null && backup.Merge is not null)
+        {
+            var git = new ProjectGit(store, project);
+            var head = git.Run("rev-parse", "--verify", ProjectGit.Main);
+            if (head == backup.Merge) git.Advance(ProjectGit.Main, backup.PreviousMain, backup.Merge);
+            else if (head != backup.PreviousMain) throw new IOException("Cannot roll back an unexpected Git main revision.");
+        }
+        Restore(store.ProjectPath(project), backup);
     }
 
     public string? Recover(string project)
@@ -312,7 +383,7 @@ public sealed class WorkspaceManager(FactoryStore store)
         var transactionPath = FactoryStore.SafePath(root, ".factory/integration.json");
         if (!File.Exists(transactionPath)) return null;
         var backup = Json.Parse<IntegrationBackup>(File.ReadAllText(transactionPath));
-        Restore(root, backup);
+        RollBack(project, backup);
         // Caller first persists the recovered task state, then removes the undo record.
         return backup.TaskId;
     }

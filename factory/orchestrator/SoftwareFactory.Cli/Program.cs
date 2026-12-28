@@ -464,6 +464,7 @@ internal static class FactoryCli
                     }
                     foreach (var role in Enum.GetValues<AgentRole>())
                         if (!File.Exists(Path.Combine(store.AgentsPath, role.ToString().ToLowerInvariant() + ".md"))) throw new FileNotFoundException($"Missing role: {role}. Run init.");
+                    Console.WriteLine(await GitPreflight.CheckAsync(new ProcessCommandRunner(), store.Root, ct));
                     using (var process = new Process { StartInfo = ProcessTools.PiStartInfo(options, store.Root, ["--version"]) })
                     {
                         process.Start();
@@ -672,7 +673,7 @@ internal static class FactoryCli
         sprints <project> [--id sprint-0001] [--sync]  Reports, versions and bugs; sync backfills old Markdown without models
         Feedback: projects/<project>/docs/feedback.md (append below last ____ marker)
         agents                          Show role definitions and configured model/reasoning
-        doctor [--docker [--repair]]    Check config/Pi or Docker writes; opt-in guarded Docker Desktop restart
+        doctor [--docker [--repair]]    Check config, Git 2.38+ and Pi or test Docker writes with optional guarded repair
 
         Old --project <id> syntax remains supported. All commands accept --root <factory>.
         Configure provider/model in factory/factory.json. Authentication belongs to Pi.

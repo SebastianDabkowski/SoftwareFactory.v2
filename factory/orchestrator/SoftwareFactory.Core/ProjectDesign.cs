@@ -129,7 +129,7 @@ public sealed partial class FactoryOrchestrator
         store.Save(state);
         try
         {
-            var snapshot = new WorkspaceManager(store).Create(state.Name, new WorkItem { Id = "design-system", Attempts = design.Attempts });
+            var snapshot = new WorkspaceManager(store).CreateForInspection(state.Name, new WorkItem { Id = "design-system", Attempts = design.Attempts });
             var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
             var prompt = "Prepare this project's design system. Read the goal, any existing application styles and the owner replies. "
                 + "BA recommendations are context, never evidence of owner preferences. "

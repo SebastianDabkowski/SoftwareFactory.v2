@@ -121,7 +121,7 @@ public sealed partial class FactoryOrchestrator
         try
         {
             // BA cannot publish arbitrary files: the host persists only the structured result.
-            var workspace = new WorkspaceManager(store).Create(state.Name, new WorkItem { Id = "business", Attempts = state.Business.Attempts });
+            var workspace = new WorkspaceManager(store).CreateForInspection(state.Name, new WorkItem { Id = "business", Attempts = state.Business.Attempts });
             var imported = IsImported(state.Name);
             var team = new AgentCoordinator(store, options, agents, journal, imported);
             var researchTask = imported
@@ -301,6 +301,7 @@ public sealed partial class FactoryOrchestrator
                 + "Also use this handoff for a host-recorded NETSDK1013 empty TargetFramework reproduced by dotnet test in a clean copy without bin/obj. Set testPath to the exact tests/...csproj from the plan, include NETSDK1013 and the command in the summary, and leave the project file to the Developer. "
                 + "After host checks, Reviewer and integration pass, the host performs the separate persistent launch. No push, admin privileges, production or secrets.", ct, feedbackImages: feedbackImages);
             state.Deployment.Execution.DeveloperSummary = result.Summary;
+            await CommitChangesAsync(journal, workspace, task, AgentRole.Deployer, result.Summary);
             var deployment = result.Deployment ?? throw new InvalidDataException("Deployer must return deployment.");
             DeploymentValidator.Validate(deployment);
             var stage = DeploymentValidator.StagePlan(deployment);
@@ -361,6 +362,8 @@ public sealed partial class FactoryOrchestrator
                 var acceptedReport = acceptedArtifacts.Complete();
                 await journal.AppendAsync("deployment.artifacts.verified", "deployment", "orchestrator", new { phase = "integrated", artifactEvidence = acceptedReport });
                 state.Deployment.Plan = deployment;
+                state.Deployment.Execution.IntegratedChanges = workspace.IntegratedChanges;
+                state.Deployment.Execution.GitMerge = workspace.GitMerge;
                 state.Deployment.Status = WorkStatus.Done;
                 state.Deployment.Execution.Phase = null;
                 state.Deployment.Error = null;
@@ -368,12 +371,16 @@ public sealed partial class FactoryOrchestrator
                 state.Deployment.ReworkWorkspace = null;
                 store.Save(state);
             }
-            state.Deployment.Execution.ChangedFiles = WorkspaceManager.Changes(workspace, task).Select(change => change.Path).ToList();
+            workspace.Git!.RequireUnchanged();
+            state.Deployment.Execution.ChangedFiles = changes.Select(change => change.Path).ToList();
             if (state.Deployment.Execution.ChangedFiles.Count > 0)
-                await manager.IntegrateAsync(state.Name, task, workspace, VerifyAndSaveAsync, ct);
+                await manager.IntegrateAsync(state.Name, task, workspace, VerifyAndSaveAsync, ct, deferCleanup: true);
             else await VerifyAndSaveAsync(); // existing correct scripts may be unchanged after source fixes
             await tracker.TransitionAsync(state, "deployment", BugStatus.Resolved);
             await journal.AppendAsync("deployment.prepared", "deployment", "Deployer", deployment);
+            if (workspace.GitMerge != null)
+                await journal.AppendAsync("git.merge", "deployment", "orchestrator", new { gitMerge = workspace.GitMerge });
+            CleanupAttempt(state.Name, task, workspace, merged: true);
         }
         catch (Exception ex)
         {
@@ -398,7 +405,7 @@ public sealed partial class FactoryOrchestrator
                     state.Deployment.Execution.DeveloperSummary = blocked.Result.Summary;
                     try
                     {
-                        _ = WorkspaceManager.Changes(rejectedWorkspace, task);
+                        await CommitChangesAsync(journal, rejectedWorkspace, task, AgentRole.Deployer, blocked.Result.Summary);
                         DeploymentValidator.ValidateFiles(rejectedWorkspace.Root);
                         if (blocked.Result.Deployment is { } candidate) DeploymentValidator.Validate(candidate);
                         state.Deployment.ReworkWorkspace = Path.GetFileName(rejectedWorkspace.Root);
@@ -414,6 +421,8 @@ public sealed partial class FactoryOrchestrator
             }
             await tracker.TransitionAsync(state, "deployment", BugStatus.Open);
             store.Save(state);
+            if (rejectedWorkspace != null && ex is not OperationCanceledException)
+                CleanupAttempt(state.Name, task, rejectedWorkspace, merged: false);
             throw;
         }
     }

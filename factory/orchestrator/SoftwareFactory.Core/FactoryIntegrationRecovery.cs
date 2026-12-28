@@ -31,6 +31,7 @@ public sealed partial class FactoryOrchestrator
             if (bugs.Any(b => b.Status != BugStatus.Resolved && b.UpdatedAt >= lastVerifiedAt)) continue;
             List<FileChange> changes;
             string attempt;
+            WorkspaceSnapshot workspace;
             try
             {
                 if (workspaces.FindAttempt(state.Name, task.Id, task.Attempts) is not { } exactAttempt) continue;
@@ -38,7 +39,15 @@ public sealed partial class FactoryOrchestrator
                 var taskRoot = store.WorkspacePath(state.Name, task.Id);
                 var attemptRoot = FactoryStore.SafePath(taskRoot, attempt);
                 var baseline = Json.Parse<Dictionary<string, string>>(File.ReadAllText(FactoryStore.SafePath(taskRoot, attempt + ".baseline.json")));
-                changes = WorkspaceManager.Changes(new(attemptRoot, new(baseline, StringComparer.OrdinalIgnoreCase)), task);
+                workspace = new(attemptRoot, new(baseline, StringComparer.OrdinalIgnoreCase));
+                changes = WorkspaceManager.Changes(workspace, task);
+                // Concurrent accepted edits can produce a different merged blob than the reviewed worktree.
+                if (task.Execution.IntegratedChanges is { } integrated)
+                {
+                    if (!changes.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                        .SetEquals(integrated.Select(c => c.Path))) continue;
+                    changes = integrated;
+                }
                 if (!task.Execution.ChangedFiles.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(changes.Select(c => c.Path))
                     || !MatchesIntegratedFiles()) continue;
             }
@@ -63,6 +72,7 @@ public sealed partial class FactoryOrchestrator
             await tracker.TransitionAsync(state, task.Id, BugStatus.Resolved);
             store.Save(state);
             await journal.AppendAsync("integration.commit-recovery.completed", task.Id, "orchestrator", new { attempt, previousError, changedFiles = task.Execution.ChangedFiles });
+            CleanupAttempt(state.Name, task, workspace, merged: true);
             onActivity?.Invoke($"Recovered committed {task.Id} after successful host verification; no new developer attempt.");
 
             bool MatchesIntegratedFiles()

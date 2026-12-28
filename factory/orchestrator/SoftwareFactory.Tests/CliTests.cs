@@ -7,6 +7,18 @@ namespace SoftwareFactory.Tests;
 public sealed class CliTests
 {
     [Fact]
+    public async Task DoctorChecksInstalledGitWithoutCreatingARepository()
+    {
+        using var f = new Fixture();
+        // Node stands in for Pi's --version command. No credentials or model calls.
+        File.WriteAllText(Path.Combine(f.Store.Root, "factory.json"), Json.Serialize(new FactoryOptions { PiExecutable = "node" }));
+        var result = await InvokeAsync(f.Store.Root, "doctor", "--root", f.Store.Root);
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("git version ", result.Output);
+        Assert.False(Directory.Exists(Path.Combine(f.Store.ProjectPath("proj1"), ".factory", "source.git")));
+    }
+
+    [Fact]
     public async Task DesignQuestionSurvivesUnattendedRestartAndCanBeAnsweredWithoutCallingModels()
     {
         using var f = new Fixture();

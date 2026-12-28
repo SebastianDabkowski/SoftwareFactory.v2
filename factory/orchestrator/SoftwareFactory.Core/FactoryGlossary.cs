@@ -10,7 +10,7 @@ public sealed partial class FactoryOrchestrator
         var state = store.Load(project);
         var goal = store.ReadGoal(project);
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
-        var workspace = new WorkspaceManager(store).Create(project, new WorkItem { Id = DomainGlossary.Assignment, Attempts = 1 });
+        var workspace = new WorkspaceManager(store).CreateForInspection(project, new WorkItem { Id = DomainGlossary.Assignment, Attempts = 1 });
         var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
         var context = new
         {

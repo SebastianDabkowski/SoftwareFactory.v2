@@ -14,7 +14,7 @@ The sidebar and project table show **work completed**. In the example, 11 of 17 
 
 ## Quick start
 
-You need a .NET SDK that supports `net10.0`, Node.js, and Pi with a configured model and credentials. React projects also need npm. Use PowerShell on Windows or Bash on Unix. See [configuration](#configuration) for platform and model settings.
+You need a .NET SDK that supports `net10.0`, Git 2.38 or newer on `PATH`, Node.js, and Pi with a configured model and credentials. React projects also need npm. Use PowerShell on Windows or Bash on Unix. See [configuration](#configuration) for platform and model settings.
 
 > [!IMPORTANT]
 > Running `start` authorizes model usage, code execution, web research, and local services. The checked-in configuration enables `allowUnattendedStart` and sets `maxSprints` to `null`. A run can consume tokens across any number of sprints without prompting. Use `--max-sprints 1` to limit your first run to one sprint. Set `allowUnattendedStart` to `false` to require confirmation unless you pass `--allow-exec`.
@@ -87,10 +87,10 @@ flowchart TD
     Engine <--> State[("Project state and history")]
     Engine <--> Team["AgentCoordinator"]
     Team <--> Pi["Pi RPC processes and AI models"]
-    Engine --> Work["Attempt workspaces and QA preview"]
+    Engine --> Work["Git worktrees and QA preview"]
     Work --> Gate{"Tests, QA, and review"}
     Gate -->|Changes requested| Engine
-    Gate -->|Approved| Merge["Integrate changes"]
+    Gate -->|Approved| Merge["Local Git merge and verification"]
     Merge -->|Tasks remaining| Engine
     Merge -->|Scope complete| Release["Regression tests and service plan checks"]
     Release -->|Approved| Runtime["Stage and Dev"]
@@ -105,7 +105,7 @@ The [interactive architecture guide](docs/architektura.html) maps the components
 ### How agents work together
 
 1. **Plan.** The BA defines requirements and acceptance criteria. The Design System agent prepares the project's visual requirements. The Architect consults the BA on business decisions, splits the work into tasks, defines dependencies, and assigns file ownership.
-2. **Implement.** Developers and Frontend Developers share up to five slots per project. Each attempt has its own workspace. Handoff to QA frees a developer slot, while the files stay reserved through verification and integration.
+2. **Implement.** Developers and Frontend Developers share up to five slots per project. Each implementation attempt has its own Git worktree. Handoff to QA frees a developer slot, while the files stay reserved through verification and integration.
 3. **Verify.** A single QA slot per project checks the criteria and records scenario results, including Playwright tests. The Reviewer independently evaluates the changes. When enabled, Code Quality interprets analysis results.
 4. **Release.** The Deployer prepares the service plan and scripts. After verification, the host starts the environments and checks HTTP readiness. The Log Analyst examines selected runtime events. Automatic runs stop short of production.
 5. **Resolve blockers.** Self Fix investigates factory failures and proposes fixes for verification. Application changes go to the Architect and BA.
@@ -132,7 +132,7 @@ The preferred application stack is **ASP.NET Core, React, TypeScript, and Vite**
 
 ## Configuration
 
-`.\factory init` creates missing directories, configuration, and role definitions while preserving existing files. The `start` command also adds missing role definitions. Run `.\factory doctor` to check configuration, role files, and Pi startup. Verify your Pi credentials and model separately with `pi --version`, `pi --list-models`, and interactive Pi or `pi auth login <provider>`.
+`.\factory init` creates missing directories, configuration, and role definitions while preserving existing files. The `start` command also adds missing role definitions. Run `.\factory doctor` to check configuration, role files, the Git version, and Pi startup. Verify your Pi credentials and model separately with `pi --version`, `pi --list-models`, and interactive Pi or `pi auth login <provider>`.
 
 These example settings illustrate the structure of [factory/factory.json](factory/factory.json). Check that file for the active role profiles and limits.
 
@@ -645,6 +645,7 @@ factory/
 │   ├── docs/run.md
 │   └── .factory/
 │       ├── state.json
+│       ├── source.git/
 │       ├── deployment.json
 │       ├── project.lock
 │       ├── runtime/<session>/{logs.jsonl,console.log,ack.json,stop.request}
@@ -663,12 +664,28 @@ With project controls enabled, an administrator can open **Sterowanie → Usuń 
 
 Deletion permanently removes the local project, its history, Dev and Stage files, and agent workspaces. External repositories, services and database volumes remain intact. Factory archives PostgreSQL credentials under `factory/.secrets/postgres/deleted/` so a new project cannot silently inherit them. Use a different project ID for a fresh database. If cleanup is incomplete, check the panel server logs for the directory under `factory/.deleting-*` that needs attention.
 
+### Local Git history and cleanup
+
+The orchestrator keeps a private bare Git repository in `factory/projects/<project>/.factory/source.git`. The `main` branch records accepted source versions. Each implementation or deployment attempt gets a separate worktree and a branch named `factory/<task>/<attempt>`. The orchestrator creates a descriptive commit whenever a Developer, QA or Deployer handoff changes source files. A handoff without changes adds no commit. The factory manages this history locally and never pushes it to a remote.
+
+After review, the host uses `git merge-tree --write-tree` to combine compatible changes. It verifies the integrated project before accepting the merge. Once the host saves the result and records completion, it removes the completed worktree, its branch and obsolete attempts for the same task. The host can discard `bin`, `obj` and `node_modules` from failed attempts while retaining source files for inspection and retry. Each active worktree still needs space for its own build outputs.
+
+Inspect the history of `my-project` from the factory root with these read-only commands.
+
+```sh
+git --git-dir=factory/projects/my-project/.factory/source.git log --graph --oneline main
+git --git-dir=factory/projects/my-project/.factory/source.git worktree list
+git --git-dir=factory/projects/my-project/.factory/source.git for-each-ref refs/factory/archive/
+```
+
+Back up the project directory including `.factory/source.git` if you need the commit history. The source ZIP excludes factory metadata. Removing a worktree leaves accepted commits accessible from `main` and preserves unmerged checkpoints under `refs/factory/archive/`. Keep credentials and sensitive data out of source files and commit descriptions.
+
 ### Concurrency and file ownership
 
 - The host validates the task graph and rejects cycles, unknown dependencies, duplicates, empty criteria, and missing commands.
 - `maxParallelDevelopers` limits the shared pool to five. Use `--parallel 1` for sequential work or `--parallel 2` through `--parallel 5` for a single run. Legacy limits of 6–16 are capped at five.
 - Tasks wait for accepted dependencies and available files and directories. Implementation slots reopen at test handoff. QA checks one candidate at a time while other tasks can proceed through development or review. With parallelism above one, up to two extra tasks can be in post-implementation stages.
-- Each attempt starts from a fresh snapshot. Integration is sequential. In full-access mode, if two tasks change the same undeclared file, the host protects the accepted version. For recognized conflicts within the same run and attempt budget, it restores nonconflicting changes, supplies the current file to the Developer, and repeats tests, QA, and review.
+- Integration is sequential. Git can combine edits to different parts of a file. If concurrent edits conflict, the host protects the accepted version. For recognized conflicts within the same run and attempt budget, it restores nonconflicting changes, supplies the current file to the Developer, and repeats tests, QA, and review.
 - Implementation tasks normally write only their `ownedPaths` under `src/`, `tests/`, and `docs/`. The host reserves `docs/business`, `docs/sprints`, `docs/summary-sprint*`, `docs/feedback/`, and `docs/application-version.json`. The user owns `docs/feedback.md`. The Deployer writes only `scripts/` and `docs/run.md`.
 - SHA-256 checks detect changes since the snapshot. The undo manifest supports recovery after a failed or interrupted integration.
 

@@ -5,21 +5,6 @@ using SoftwareFactory.Core;
 
 internal static class ProjectCodeArchive
 {
-    private static readonly HashSet<string> ExcludedNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".secrets", ".npmrc", ".envrc", ".ssh", ".aws", ".azure", ".netrc", ".git-credentials",
-        ".git", ".factory", ".pi", ".auth", ".playwright", ".vite", ".cache", ".vs", "__pycache__", ".venv",
-        "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa", "secrets.json", "credentials.json", "storageState.json",
-        "auth-state.json", "appsettings.Local.json", "appsettings.Secrets.json"
-    };
-
-    private static readonly HashSet<string> ExcludedExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".db", ".db-shm", ".db-wal", ".sqlite", ".sqlite3", ".sqlite-shm", ".sqlite-wal",
-        ".sqlite3-shm", ".sqlite3-wal", ".db-journal", ".sqlite-journal", ".sqlite3-journal", ".log",
-        ".key", ".pem", ".pfx", ".p12", ".jks", ".keystore", ".kdbx", ".ppk"
-    };
-
     private const string Policy = "project-code-download";
 
     public static void ConfigureLimits(RateLimiterOptions options) =>
@@ -55,7 +40,7 @@ internal static class ProjectCodeArchive
         ct.ThrowIfCancellationRequested();
         var integration = FactoryStore.SafePath(projectRoot, ".factory/integration.json");
         RequireStableSources(integration);
-        var snapshot = WorkspaceManager.Hashes(projectRoot, Include, ct);
+        var snapshot = WorkspaceManager.Hashes(projectRoot, SourcePolicy.CanVersion, ct);
         if (snapshot.Count == 0) return null;
         var options = new FileStreamOptions
         {
@@ -92,7 +77,7 @@ internal static class ProjectCodeArchive
             }
             ct.ThrowIfCancellationRequested();
             RequireStableSources(integration);
-            var current = WorkspaceManager.Hashes(projectRoot, Include, ct);
+            var current = WorkspaceManager.Hashes(projectRoot, SourcePolicy.CanVersion, ct);
             if (current.Count != snapshot.Count
                 || snapshot.Any(file => current.GetValueOrDefault(file.Key) != file.Value))
                 throw new IOException("Accepted project sources changed during archive creation.");
@@ -104,18 +89,6 @@ internal static class ProjectCodeArchive
             await archive.DisposeAsync();
             throw;
         }
-    }
-
-    private static bool Include(string relative)
-    {
-        var name = Path.GetFileName(relative);
-        if (ExcludedNames.Contains(name)) return false;
-        var extension = Path.GetExtension(name);
-        if (ExcludedExtensions.Contains(extension)) return false;
-        return !(name.Equals(".env", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase))
-            || extension.Equals(".example", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".sample", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".template", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void RequireStableSources(string integration)

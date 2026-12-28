@@ -348,6 +348,7 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
             instructions += "\nREAD_ONLY_CONSULTATION: no tools that execute commands or change files.";
         else if (prompt.Contains("PROJECT_WIDE_SCOPE", StringComparison.Ordinal))
             instructions += "\nPROJECT_WIDE_SCOPE OVERRIDE: the operator grants access to all project source files in this isolated workspace, including hidden files and files named in other tasks. Do not request scope for them. Do not access factory state, history, generated runtime data or other workspaces. Keep work relevant and preserve review and verification.";
+        instructions += "\nOnly the factory host manages Git. Never change .git, the index, refs, branches or worktrees. Do not commit, merge or push.";
         var request = new AgentRequest(role, taskId, workspace, instructions, prompt)
         {
             Purpose = purpose ?? ((role, taskId) switch

@@ -23,7 +23,7 @@ public sealed partial class FactoryOrchestrator
         using var journal = new EventJournal(store.HistoryPath(project), onActivity);
         try
         {
-            var workspace = new WorkspaceManager(store).Create(project, new WorkItem { Id = "stage-planning", Attempts = 1 });
+            var workspace = new WorkspaceManager(store).CreateForInspection(project, new WorkItem { Id = "stage-planning", Attempts = 1 });
             var team = new AgentCoordinator(store, options, agents, journal);
             await journal.AppendAsync("stage.plan.started", "stage-planning", "Deployer", new { reason = "legacy deployment has no stage plan" });
             var candidate = await team.ExecuteAsync(AgentRole.Deployer, "deployment", workspace.Root,

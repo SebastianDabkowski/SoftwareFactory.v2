@@ -792,7 +792,7 @@ internal sealed class Fixture : IDisposable
         Id = id, Title = "Implement " + id, Description = "A useful increment", DependsOn = dependencies ?? [],
         OwnedPaths = ["src/" + id], AcceptanceCriteria = ["Works and is tested"], Verification = [new("verify", [])]
     };
-    public void Dispose() { try { Directory.Delete(Store.Root, true); } catch (IOException) { } }
+    public void Dispose() { try { AttemptCleanup.DeleteTree(Store.Root); } catch (IOException) { } }
 }
 
 internal sealed class FakeAgents(FactoryPlan plan) : IAgentRunner

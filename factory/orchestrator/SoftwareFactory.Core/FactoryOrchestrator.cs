@@ -288,6 +288,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                     try
                     {
                         var result = await team.ExecuteAsync(role, task.Id, workspace.Root, prompt + reviewScopePrompt, ct, relatedMessageId, feedbackImages);
+                        if (role == AgentRole.Qa) await CommitChangesAsync(journal, workspace, task, role, result.Summary);
                         if (role == AgentRole.Qa && result.Approved && result.PlaywrightRuns is { } reports)
                         {
                             var specs = QaTestRequirements.NewSpecs(workspace, task);
@@ -298,6 +299,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                 result = await team.ExecuteAsync(role, task.Id, workspace.Root, prompt + reviewScopePrompt
                                     + "\nHOST CHECK: " + issue + "\nRe-run all new specs. Preserve coverage. Report product failures without weakening assertions.",
                                     ct, relatedMessageId, feedbackImages);
+                                await CommitChangesAsync(journal, workspace, task, role, result.Summary);
                                 if (result.Approved && QaTestRequirements.MissingEvidence(task,
                                         specs.Union(QaTestRequirements.NewSpecs(workspace, task)), result.PlaywrightRuns) is { } unresolved)
                                     result = new AgentResult { Approved = false, Summary = unresolved };
@@ -307,7 +309,11 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         return result;
                     }
                     catch (AgentBlockedException blocked) when (blocked.Role == role && blocked.Result is { Approved: false, ScopeRequest: not null, Messages.Count: 0 })
-                    { await RecordCommentAsync(role, blocked.Result, "changesRequested"); return blocked.Result; }
+                    {
+                        if (role == AgentRole.Qa) await CommitChangesAsync(journal, workspace, task, role, blocked.Result.Summary);
+                        await RecordCommentAsync(role, blocked.Result, "changesRequested");
+                        return blocked.Result;
+                    }
                     catch (AgentBlockedException blocked) when (blocked.Role == role)
                     { await RecordCommentAsync(role, blocked.Result, "blocked"); throw; }
                 }
@@ -344,7 +350,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             && blocked.Result is { Approved: false, ScopeRequest: null, Messages.Count: 0 })
                         {
                             task.Execution.QaSummary = blocked.Result.Summary;
-                            _ = WorkspaceManager.Changes(workspace, task);
+                            await CommitChangesAsync(journal, workspace, task, AgentRole.Qa, blocked.Result.Summary);
                             preserveBlockedWorkspace = true;
                             if (!configurationConsulted && IsQaConfigurationBlock(blocked.Result.Summary))
                             {
@@ -560,6 +566,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                                 if (blocked.Result is { Approved: false, ScopeRequest: { } request, Messages.Count: 0 })
                                     await AssessScopeAsync(implementer, request, workspace, context, blocked.Result.Summary);
                                 else preserveBlockedWorkspace = WorkspaceManager.Changes(workspace, task).Count > 0;
+                                await CommitChangesAsync(journal, workspace, task, implementer, blocked.Result.Summary);
                             }
                             catch (UnownedPathException unowned)
                             {
@@ -576,7 +583,7 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         }
                     }
                     task.Execution.DeveloperSummary = developerSummary;
-                    try { _ = WorkspaceManager.Changes(workspace, task); }
+                    try { await CommitChangesAsync(journal, workspace, task, implementer, developerSummary); }
                     catch (UnownedPathException) { unownedDeveloperChange = true; throw; }
                     await PublishPhaseAsync(WorkPhase.ReadyToTest);
                     var developerEvidence = await VerifyAsync(task.Verification, workspace.Root, task.Id, journal, ct, task.Execution.Checks, synchronizeChecks: true);
@@ -701,7 +708,9 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                         await workspaces.IntegrateAsync(project, task, workspace, async () =>
                         {
                             await VerifyAsync(task.Verification, store.ProjectPath(project), task.Id, journal, ct, task.Execution.Checks);
-                            task.Execution.ChangedFiles = WorkspaceManager.Changes(workspace, task).Select(change => change.Path).ToList();
+                            task.Execution.ChangedFiles = changes.Select(change => change.Path).ToList();
+                            task.Execution.IntegratedChanges = workspace.IntegratedChanges;
+                            task.Execution.GitMerge = workspace.GitMerge;
                             task.Execution.Churn = churn;
                             task.Status = WorkStatus.Done;
                             task.StopTiming(DateTimeOffset.UtcNow);
@@ -710,12 +719,16 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             task.ReworkWorkspace = null;
                             task.FailureKind = FailureKind.None;
                             store.Save(state);
-                        }, ct, acceptedChanges: acceptedChanges);
+                        }, ct, acceptedChanges: acceptedChanges, deferCleanup: true);
                         integrationCommitted = true;
                         await bugs.TransitionAsync(state, task.Id, BugStatus.Resolved);
+                        await journal.AppendAsync("task.done", task.Id, "orchestrator", new
+                        {
+                            review.Summary, changedFiles = workspace.IntegratedChanges, gitMerge = workspace.GitMerge
+                        });
+                        CleanupAttempt(project, task, workspace, merged: true);
                     }
                     finally { _stateGate.Release(); }
-                    await journal.AppendAsync("task.done", task.Id, "orchestrator", new { review.Summary, changedFiles = changes });
                     return;
                 }
                 catch (Exception ex)
@@ -828,6 +841,8 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                             new { scopeRequest, alreadyOwned, scopeReporter, architectDecision, scopeRejection, deferredTasks });
                     await journal.AppendAsync("task.failed", task.Id, "orchestrator", new { error, task.Attempts, task.FailureKind, task.ReworkWorkspace });
                     if (ex is OperationCanceledException) throw;
+                    if (!integrationCommitted && lastWorkspace != null)
+                        CleanupAttempt(project, task, lastWorkspace, merged: false);
                     // Structured Developer blockers get the same in-sprint budget as quality revisions,
                     // but do not start a new correction sprint unless the host removed the scope blocker.
                     if ((!developerBlocked && ex is not (RevisionRequiredException or ConcurrentEditException) && !(unownedChange is not null && scopeGranted)) || revision + 1 == options.MaxAttempts) return;
@@ -835,6 +850,21 @@ public sealed partial class FactoryOrchestrator(FactoryStore store, FactoryOptio
                 }
             }
         }
+    }
+
+    private static async Task CommitChangesAsync(EventJournal journal, WorkspaceSnapshot workspace, WorkItem task,
+        AgentRole role, string? summary)
+    {
+        if (WorkspaceManager.Checkpoint(workspace, task, role.ToString(), summary) is { } commit)
+            await journal.AppendAsync("git.commit", task.Id, "orchestrator",
+                new { role, task.Attempts, commit, branch = workspace.Git?.Branch });
+    }
+
+    private void CleanupAttempt(string project, WorkItem task, WorkspaceSnapshot workspace, bool merged)
+    {
+        var cleanup = new AttemptCleanup(store);
+        var warnings = merged ? cleanup.AfterMerge(project, task, workspace) : cleanup.PruneArtifacts(project, task, workspace);
+        foreach (var warning in warnings) System.Diagnostics.Trace.TraceWarning("Workspace cleanup: {0}", warning);
     }
 
     private static bool IsQaConfigurationBlock(string finding)

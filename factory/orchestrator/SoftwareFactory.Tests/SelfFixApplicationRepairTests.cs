@@ -163,7 +163,9 @@ public sealed class SelfFixApplicationRepairTests
         Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
             f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
         Assert.Equal("accepted edit + reviewed edit", File.ReadAllText(accepted));
-        Assert.Equal("rejected edit", File.ReadAllText(FactoryStore.SafePath(rejected, shared)));
+        Assert.False(Directory.Exists(rejected));
+        var archive = $"refs/factory/archive/{task.Id}/{Path.GetFileName(rejected)}";
+        Assert.Equal("rejected edit", new ProjectGit(f.Store, "proj1").Run("show", archive + ":" + shared));
         Assert.False(Directory.Exists(Path.Combine(root, ".artifacts", "rejected-source")));
     }
 

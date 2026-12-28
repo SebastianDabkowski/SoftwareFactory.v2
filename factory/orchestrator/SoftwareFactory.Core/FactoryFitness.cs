@@ -7,7 +7,7 @@ public sealed partial class FactoryOrchestrator
         if (state.Plan is not { Fitness: null } plan) return;
         try
         {
-            var workspace = new WorkspaceManager(store).Create(state.Name, new WorkItem { Id = "fitness-policy", Attempts = 1 });
+            var workspace = new WorkspaceManager(store).CreateForInspection(state.Name, new WorkItem { Id = "fitness-policy", Attempts = 1 });
             var team = new AgentCoordinator(store, options, agents, journal, state.Business.Import is not null);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(options.CodeQuality.AgentTimeoutSeconds));

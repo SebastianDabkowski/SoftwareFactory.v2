@@ -79,6 +79,9 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         if (!string.IsNullOrWhiteSpace(profile.Model)) { args.Add("--model"); args.Add(profile.Model); }
         if (!string.IsNullOrWhiteSpace(profile.Provider)) { args.Add("--provider"); args.Add(profile.Provider); }
         var info = ProcessTools.PiStartInfo(options, request.WorkingDirectory, args);
+        // Keep ordinary Git commands run from Pi tools out of the host-managed repository.
+        if (File.Exists(Path.Combine(request.WorkingDirectory, ".git")))
+            info.Environment["GIT_DIR"] = Path.Combine(request.WorkingDirectory, ".git", "host-only");
         if (capture is not null)
             foreach (var (variable, value) in capture.Environment) info.Environment[variable] = value;
         if (useContext7 && Environment.GetEnvironmentVariable("CONTEXT7_API_KEY")?.Trim() is { Length: > 0 and <= 2048 } key

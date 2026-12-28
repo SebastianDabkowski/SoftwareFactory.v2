@@ -22,6 +22,7 @@ Inspiracje z v1: osobny proces Pi, role, komunikacja przez hosta, historia, bram
 | V2-010 | Integracja i odzyskiwanie | V2-009 | SHA-256, wykrycie konfliktu, undo manifestu, komendy na projekcie kanonicznym, odzyskanie po awarii, końcowa weryfikacja | Gotowe |
 | V2-011 | Testy automatyczne | V2-004…010 | Workflow, zależności, współbieżność, błędy, komunikaty, blokady, rollback, prawdziwe procesy i atrapa RPC bez tokenów | Gotowe |
 | V2-012 | Instrukcja i przykład C#/React | V2-011 | README z komendami i ograniczeniami, gotowy plan Tasks MVP do importu, doctor bez wywołania modelu | Gotowe |
+| V2-017 | Git worktree, commity i lokalny merge | V2-008, V2-010 | Osobny worktree i gałąź na próbę, opisane commity po zmianach Developera, QA i Deployera, weryfikacja po scaleniu, sprzątanie zakończonych prób i zachowanie historii w lokalnym repozytorium projektu. Bez automatycznego push. | Gotowe |
 
 „Gotowe” odnosi się do funkcji kodu i testów tej implementacji, nie do produkcyjnego wdrożenia ani potwierdzonej jakości aplikacji generowanej przez płatny model.
 
@@ -72,7 +73,6 @@ Najkrócej na Windows: `.\create projekt`, edycja `factory/projects/projekt/goal
 | P0 / V2-014 | Jeden kontrolowany E2E z prawdziwym modelem | V2-013 | Mały cel C#/React, ustalony budżet, rzeczywiste build/unit/integration, ręczny przegląd i raport kosztów; bez prod/push |
 | P1 / V2-015 | Ciągły scheduler zamiast barier partii | V2-008 | Zwolniony slot natychmiast pobiera kolejne gotowe zadanie; test braku starvation, limity osobno dla modeli i komend |
 | P1 / V2-016 | Budżet tokenów i kosztów | V2-005 | Usage per rola/zadanie/projekt, twardy budżet przed kolejną turą, jawna pauza; bez deklarowania kosztu na podstawie zgadywania |
-| P1 / V2-017 | Git worktree, commit i lokalny merge | V2-010, V2-013 | Jeden branch/worktree na zadanie, review diff, odtwarzalny commit i kontrolowane konflikty; push pozostaje osobno zatwierdzany |
 | P1 / V2-018 | Retencja i redakcja sekretów | V2-005 | ACL/permissions, konfigurowalna retencja, redakcja znanych formatów sekretów w narzędziach/logach; testy regresji |
 | P1 / V2-019 | Checkpointy pełnych sesji i interaktywny wybór bazy poprawki | V2-009, V2-029 | Ponad gotowe checkpointy plików: podgląd różnic, wybór fresh/rework i bezpieczne wznawianie kontekstu sesji bez automatycznego powielania zewnętrznych efektów |
 | P2 / V2-020 | Dashboard React + read-only API ASP.NET | V2-005, V2-018 | Lista projektów, DAG, zdarzenia live, komunikacja i artefakty; bez automatycznego wykonywania z GET |

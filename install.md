@@ -71,6 +71,7 @@ Dalsze repozytoria zakładają `noble`. Jeśli VPS ma inną wersję Ubuntu, dopa
 sudo apt-get update
 sudo apt-get upgrade
 sudo apt-get install -y ca-certificates curl gnupg git rsync jq unzip util-linux tmux dotnet-sdk-10.0
+git --version
 dotnet --list-sdks
 dotnet --list-runtimes
 command -v setsid
@@ -255,7 +256,9 @@ nano factory/factory.json
 
   Zaloguj się do panelu jako administrator i w **Ustawienia → Snyk** zapisz token konta Snyk uprawnionego do skanowania. Alternatywa: `snyk auth` pod kontem `factory`. `SNYK_TOKEN` ze środowiska ma pierwszeństwo przed zapisem panelu. Domyślne `codeQuality.snykMode: "report"` raportuje wynik lub problem, nie blokując wdrożenia; `"required"` wymaga poprawnego czystego skanu, `"disabled"` go wyłącza.
 
-Sprawdź narzędzia bez uruchamiania modeli:
+Fabryka wymaga Git 2.38 lub nowszego na ścieżce `PATH` konta `factory`. Polecenie `doctor` sprawdza wersję Git. Orkiestrator tworzy osobny katalog roboczy dla każdej próby implementacji i używa `git merge-tree --write-tree` do łączenia zmian. Lokalne repozytorium `factory/projects/<projekt>/.factory/source.git` przechowuje historię także po usunięciu katalogów roboczych. Uwzględnij je w kopiach zapasowych.
+
+Sprawdź narzędzia bez uruchamiania modeli.
 
 ```bash
 bash ./factory.sh doctor

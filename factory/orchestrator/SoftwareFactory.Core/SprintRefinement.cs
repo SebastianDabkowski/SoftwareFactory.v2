@@ -36,7 +36,7 @@ public sealed partial class FactoryOrchestrator
             historyBudget -= length;
             return context;
         }).Reverse().ToList();
-        var workspace = new WorkspaceManager(store).Create(state.Name, new WorkItem
+        var workspace = new WorkspaceManager(store).CreateForInspection(state.Name, new WorkItem
         {
             Id = "sprint-planning", Attempts = state.Sprints.Select(s => s.Number).DefaultIfEmpty(0).Max() + 1
         });

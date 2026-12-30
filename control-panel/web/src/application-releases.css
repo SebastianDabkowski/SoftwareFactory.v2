@@ -1,0 +1,67 @@
+.releases { min-width: 0; container-type: inline-size; }
+.release-title, .release-tests > div, .release-targets {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+}
+.releases h2, .release-title h3 { margin: 0; }
+.releases > p { margin: .55rem 0 0; }
+.release-targets b, .release-status, .release-options small {
+  display: inline-flex; align-items: center; font-size: .75rem; line-height: 1.4; font-weight: 600;
+  color: var(--muted); background: var(--surface-soft); border-radius: 20px; padding: 3px 9px;
+}
+.release-status { margin-left: .5rem; gap: .35rem; font-variant-numeric: tabular-nums; }
+.release-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.release-status.live, .release-targets .production { color: var(--success); background: var(--success-soft); }
+.release-options small { color: var(--accent); background: var(--accent-soft); }
+.release-targets .stage { color: var(--purple); background: var(--purple-soft); }
+.release-grid {
+  display: grid; grid-template-columns: minmax(17rem, .85fr) minmax(0, 1.6fr);
+  margin-top: 1rem; gap: 1rem; align-items: start;
+}
+.release-options {
+  border: 0; min-width: 0; padding: 0 5px 0 0; margin: 0; max-height: 19rem; overflow: auto;
+  display: grid; gap: .45rem; scrollbar-width: thin;
+}
+.release-options label {
+  display: flex; gap: .7rem; align-items: center; padding: .8rem; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 10px; transition: background-color .15s, border-color .15s;
+}
+.release-options label:hover { background: var(--hover); }
+.release-options label.chosen { background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface)); border-color: var(--accent); }
+.release-options label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -3px; }
+.release-options input { accent-color: var(--accent); margin: 0; width: 1rem; height: 1rem; flex-shrink: 0; }
+.release-options strong { font-variant-numeric: tabular-nums; margin-right: .55rem; }
+.release-options time { display: block; color: var(--muted); font-size: .8rem; margin-top: .25rem; }
+.release-targets { margin-left: auto; justify-content: flex-end; gap: .25rem; }
+.release-selection {
+  display: grid; align-content: start; gap: .75rem; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface-soft); padding: 1rem; min-width: 0; overflow-wrap: anywhere;
+}
+.release-title { justify-content: space-between; }
+.release-title code, .release-suites { color: var(--muted); font-size: .8rem; }
+.release-selection p { margin: 0; line-height: 1.5; }
+.release-tests { padding: .85rem 0; border-block: 1px solid var(--line); }
+.release-tests > div:first-child { justify-content: space-between; }
+.release-tests strong { font-variant-numeric: tabular-nums; }
+.release-tests progress { display: block; width: 100%; height: 7px; border: none; margin-top: .55rem;
+  appearance: none; border-radius: 10px; background: var(--line); overflow: hidden; --bar: var(--success); }
+.release-tests progress.partial { --bar: var(--warning); }
+.release-tests progress::-webkit-progress-bar { background: var(--line); }
+.release-tests progress::-webkit-progress-value { background: var(--bar); }
+.release-tests progress::-moz-progress-bar { background: var(--bar); }
+.release-suites { margin-top: .6rem; }
+.release-suites span { display: inline-block; padding: 3px 7px; border-radius: 5px; background: var(--surface-raised); }
+.button.promote.stage { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.button.promote.production { color: var(--success); background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 35%, var(--line)); }
+.button.promote:not(:disabled):hover { border-color: currentColor; }
+.environment-content .buttons, .release-selection .buttons { flex-wrap: wrap; }
+@container (max-width: 650px) {
+  .release-grid { grid-template-columns: minmax(0,1fr); gap: .75rem; }
+  .release-options { max-height: 12rem; }
+  .release-selection { padding: .75rem; }
+  .release-selection .button { flex: 1 1 10rem; }
+}
+@media (max-width: 580px) {
+  .environment-row summary a { display: block; margin: .35rem 0 .4rem; }
+  .environment-row summary .release-status { margin: 0; }
+  .environment-content { padding-inline: .75rem; }
+}

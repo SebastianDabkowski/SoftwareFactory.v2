@@ -130,8 +130,11 @@ public sealed class DockerQaPreflightTests
 
         Assert.Equal(ProjectStatus.Completed, result.Status);
         Assert.Equal(new[] { "run", "rm" }, f.Commands.Calls.Where(c => c.FileName == "docker").Select(c => c.Arguments[0]));
-        Assert.Equal(AgentRole.Qa, f.Agents.Calls.First().Role);
-        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Architect);
+        Assert.Equal((AgentRole.Architect, "project-resume"),
+            (f.Agents.Calls.First().Role, f.Agents.Calls.First().Purpose));
+        Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect);
+        Assert.Equal(AgentRole.Qa, f.Agents.Calls.ElementAt(1).Role);
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Ba);
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Qa);
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Reviewer && r.TaskId == "task-101");
         Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Developer);

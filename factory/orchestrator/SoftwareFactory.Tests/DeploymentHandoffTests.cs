@@ -463,7 +463,7 @@ public sealed class DeploymentHandoffTests
         var phase = 0;
         f.Agents.OnRun = request =>
         {
-            if (phase == 1 && request.TaskId == "deployment-recovery" && request.Role == AgentRole.Ba)
+            if (phase == 1 && request.TaskId == "deployment-recovery" && request.Role == AgentRole.Architect)
                 throw new InvalidOperationException("Codex error: Our servers are currently overloaded. Please try again later.");
             var result = f.Agents.Default(request);
             if (request.Role == AgentRole.Deployer)
@@ -487,6 +487,7 @@ public sealed class DeploymentHandoffTests
         var state = await factory.StartAsync("proj1", true, retryFailed: true);
         Assert.Equal(ProjectStatus.Completed, state.Status);
         Assert.Equal("retained", File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "scripts/candidate.txt")));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.TaskId == "deployment-recovery" && r.Role == AgentRole.Ba);
     }
 
     [Fact]

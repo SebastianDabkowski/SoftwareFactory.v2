@@ -6,11 +6,14 @@ internal sealed record ActivitySnapshot(DateTimeOffset SampledAt, IReadOnlyList<
 internal sealed record ProjectActivity(string Project, DateTimeOffset? LastAt, IReadOnlyList<AgentWait> Waits,
     IReadOnlyList<Invocation> Active);
 internal sealed record AgentWait(string Id, string Role, string? TaskId, string? SprintId, string Reason,
-    DateTimeOffset At, DateTimeOffset RetryAt, int Retry, int MaxRetries);
+    DateTimeOffset At, DateTimeOffset RetryAt, int Retry, int MaxRetries, string? WaitId = null);
 
 internal static class AgentActivity
 {
     private static readonly HashSet<string> Roles = Enum.GetNames<AgentRole>().Select(x => x.ToLowerInvariant()).ToHashSet();
+
+    internal static string? UsageWaitId(string? value) =>
+        value is { Length: 32 } && Guid.TryParseExact(value, "N", out var id) && id != Guid.Empty ? id.ToString("N") : null;
 
     internal static async Task<ActivitySnapshot> ReadAsync(FactoryStore store, CancellationToken ct)
     {
@@ -126,18 +129,27 @@ internal static class AgentActivity
                 if (role == null || !Roles.Contains(role)) continue;
                 var task = Id(ev, "taskId");
                 var sprint = Id(ev, "sprintId");
-                if (kind is "agent.usage_limit.retry" or "agent.rate_limit.retry")
+                if (kind is "agent.usage_limit.retry" or "agent.rate_limit.retry" or "agent.transport.retry")
                 {
                     if (RetryAt(data, at) is not { } due) continue;
                     active.Remove(id);
                     settled.Remove(id);
                     var usage = kind == "agent.usage_limit.retry";
-                    var reason = usage ? "usageLimit" : Text(data, "reason") == "providerOverloaded" ? "providerOverloaded" : "rateLimit";
+                    var reason = usage ? "usageLimit" : kind == "agent.transport.retry" ? "transport"
+                        : Text(data, "reason") == "providerOverloaded" ? "providerOverloaded" : "rateLimit";
                     waiting[id] = new(id, role, task, sprint, reason, at, due,
-                        Count(data, "retry") ?? 1, Count(data, "maxRetries") ?? (usage ? 1 : 3));
+                        Count(data, "retry") ?? 1, Count(data, "maxRetries") ?? (usage ? 1 : 3),
+                        usage ? UsageWaitId(Text(data, "waitId")) : null);
                     continue;
                 }
-                var retry = kind is "agent.output_limit.retry" or "agent.response.retry";
+                // A single invocation may encounter the limit again after a manual retry.
+                if (kind == "agent.usage_limit.resumed" && waiting.TryGetValue(id, out var currentWait) &&
+                    (currentWait.Reason != "usageLimit" || currentWait.WaitId is not null &&
+                        UsageWaitId(Text(data, "waitId")) != currentWait.WaitId)) continue;
+                if (kind == "agent.transport.resumed" && waiting.TryGetValue(id, out var currentTransport) &&
+                    currentTransport.Reason != "transport") continue;
+                var retry = kind is "agent.output_limit.retry" or "agent.response.retry" or "agent.usage_limit.resumed"
+                    or "agent.transport.resumed";
                 if (retry) settled.Remove(id);
                 if (settled.Contains(id) || !retry && kind is not ("agent.prompt" or "agent.request" or "pi.event" or "pi.stderr" or "token.usage"))
                     continue;
@@ -174,7 +186,7 @@ internal static class AgentActivity
     private static int? Count(JsonElement data, string key) =>
         Field(data, key) is { ValueKind: JsonValueKind.Number } value && value.TryGetInt32(out var count) && count > 0 ? count : null;
 
-    private static DateTimeOffset? RetryAt(JsonElement data, DateTimeOffset at)
+    internal static DateTimeOffset? RetryAt(JsonElement data, DateTimeOffset at)
     {
         if (Timestamp(data, "retryAt") is { } explicitAt && explicitAt >= at && explicitAt - at <= TimeSpan.FromDays(1))
             return explicitAt;

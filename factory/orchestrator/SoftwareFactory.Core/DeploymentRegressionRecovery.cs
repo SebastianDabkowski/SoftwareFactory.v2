@@ -10,18 +10,26 @@ internal static partial class DeploymentRegressionRecovery
 {
     internal sealed record Route(string BugId, string TaskId, string TestPath)
     {
-        public string Summary => $"{BugId}: {(TestPath.EndsWith(".csproj", StringComparison.Ordinal) ? "NETSDK1013" : "browser regression")} in {TestPath} assigned to {TaskId}. Deployment remains gated by full verification and Reviewer approval.";
+        private string Kind => TestPath.StartsWith("src/", StringComparison.Ordinal) ? "launch regression"
+            : TestPath.EndsWith(".csproj", StringComparison.Ordinal) ? "NETSDK1013" : "browser regression";
+        public string Summary => $"{BugId}: {Kind} in {TestPath} assigned to {TaskId}. Deployment remains gated by full verification and Reviewer approval.";
     }
 
     public static Route? TryRoute(FactoryStore store, ProjectState state)
     {
         const string prefix = "Deployer blocked: ";
         var stage = state.Deployment;
-        if (stage.Status != WorkStatus.Failed || stage.FailureKind is not (FailureKind.Infrastructure or FailureKind.None)
-            || stage.Error?.StartsWith(prefix, StringComparison.Ordinal) != true || stage.ReworkWorkspace is not { } checkpoint
+        if (stage.Status != WorkStatus.Failed || stage.ReworkWorkspace is not { } checkpoint
             || state.Plan is not { Tasks.Count: < 100 } plan || plan.Tasks.Any(t => t.Status != WorkStatus.Done)) return null;
 
+        if (stage.FailureKind == FailureKind.Quality)
+            return TryLaunchSource(store, state, plan, checkpoint, hostFailure: true);
+        if (stage.FailureKind is not (FailureKind.Infrastructure or FailureKind.None)
+            || stage.Error?.StartsWith(prefix, StringComparison.Ordinal) != true) return null;
+        if (stage.SourceRegression?.TestPath?.StartsWith("src/", StringComparison.Ordinal) == true)
+            return TryLaunchSource(store, state, plan, checkpoint, hostFailure: false);
         var report = stage.SourceRegression ?? RecoverLegacyReport(stage.Error[prefix.Length..]);
+        if (report is null) return TryLaunchSource(store, state, plan, checkpoint, hostFailure: false);
         if (report?.TestPath is not { Length: <= 240 } testPath
             || testPath.Split('/').Any(part => part is "." or "..")
             || !plan.Tasks.Any(t => t.OwnedPaths.Any(p => testPath == p || testPath.StartsWith(p + "/", StringComparison.Ordinal)))) return null;
@@ -47,9 +55,14 @@ internal static partial class DeploymentRegressionRecovery
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or XmlException or UnauthorizedAccessException) { return null; }
 
+        return Assign(state, bug, testPath, stage.Error[prefix.Length..]);
+    }
+
+    private static Route Assign(ProjectState state, BugTicket bug, string testPath, string reason)
+    {
+        var stage = state.Deployment;
         var repair = SprintPlanner.AddRegressionRepair(state,
-            $"{bug.Id}: {stage.Error[prefix.Length..]}\nThe original host wrapper failure is preserved in the linked ticket. The deployment ticket stays open until wrapper tests and deployment review pass.",
-            testPath);
+            $"{bug.Id}: {reason}\nThe original host wrapper failure is preserved in the linked ticket. The deployment ticket stays open until wrapper tests and deployment review pass.", testPath);
         bug.SourceRepairTaskId = repair.Id;
         bug.UpdatedAt = DateTimeOffset.UtcNow;
         stage.Status = WorkStatus.Pending; // still gated, with the previously saved scripts checkpoint
@@ -80,8 +93,10 @@ internal static partial class DeploymentRegressionRecovery
         return bugs.Length == 1 && tests.Length == 1 ? new(bugs[0], tests[0]) : null;
     }
 
-    private static bool HasHostEvidence(string description, string testPath, FactoryPlan plan, bool framework)
+    private static bool TryReadHostFailure(string description, out CommandSpec command, out string output)
     {
+        command = null!;
+        output = "";
         if (!description.StartsWith("Verification failed (1): ", StringComparison.Ordinal)) return false;
         const string marker = "\nCommand: ";
         var commandStart = description.IndexOf(marker, StringComparison.Ordinal);
@@ -90,10 +105,15 @@ internal static partial class DeploymentRegressionRecovery
         var commandEnd = description.IndexOf("\n}", commandStart, StringComparison.Ordinal);
         if (commandEnd < 0) return false;
         commandEnd += 2;
-        CommandSpec command;
         try { command = Json.Parse<CommandSpec>(description[commandStart..commandEnd]); }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
-        var output = description[commandEnd..];
+        output = description[commandEnd..];
+        return command.Arguments is not null;
+    }
+
+    private static bool HasHostEvidence(string description, string testPath, FactoryPlan plan, bool framework)
+    {
+        if (!TryReadHostFailure(description, out var command, out var output)) return false;
         var wrapper = DeploymentValidator.IsTestWrapper(command, windows: true) || DeploymentValidator.IsTestWrapper(command, windows: false);
         if (framework)
         {

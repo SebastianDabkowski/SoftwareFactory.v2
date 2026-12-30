@@ -41,11 +41,14 @@ public sealed class QaPreviewHost : IAsyncDisposable
     }
     private readonly List<Child> children = [];
     private DockerPostgresLease? postgres;
+    private QaIntegrationBinding? binding;
+    internal string? BindingSocket => binding?.SocketPath;
     private bool published;
     private string RuntimePath => FactoryStore.SafePath(store.ProjectPath(project), ".factory/qa-runtime.json");
     public string BasePath => $"/app/{project}/dev/";
     public string SessionId => session;
     internal bool CapturesCrmMail { get; private set; }
+    internal string IntegrationInstructions { get; private set; } = "";
     internal const string DemoCsvFixture = "demo-csv";
     internal const string DemoCsvPath = "_factory-qa/leads.csv";
     public const string TestLogin = "factory-qa-preview";
@@ -64,7 +67,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
 
     public static async Task<QaPreviewHost> StartAsync(FactoryStore store, string project, string workspace,
         LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress = null, Uri? demoCsvUrl = null,
-        bool emailRequired = false)
+        bool emailRequired = false, bool useIntegrationStubs = false)
     {
         DeploymentValidator.ValidatePreview(plan);
         if (demoCsvUrl is not null && publicAddress is null)
@@ -80,14 +83,16 @@ public sealed class QaPreviewHost : IAsyncDisposable
             catch (IOException) { await Task.Delay(250, ct); }
         }
         var host = new QaPreviewHost(store, project, lease);
-        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, demoCsvUrl, emailRequired); return host; }
+        try { await host.StartServicesAsync(workspace, plan, commands, ct, publicAddress, demoCsvUrl, emailRequired, useIntegrationStubs); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
 
     private async Task StartServicesAsync(string workspace, LocalDeployment plan, ICommandRunner commands, CancellationToken ct, Uri? publicAddress,
-        Uri? demoCsvUrl, bool emailRequired)
+        Uri? demoCsvUrl, bool emailRequired, bool useIntegrationStubs)
     {
         var services = AllocatePreviewPorts(plan.Services).ToList();
+        var backend = services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+        if (useIntegrationStubs) QaIntegrationStubs.Validate(workspace, plan, backend);
         foreach (var service in services)
         {
             var uri = DeploymentValidator.HealthUri(service.HealthUrl);
@@ -120,14 +125,33 @@ public sealed class QaPreviewHost : IAsyncDisposable
             BootstrapLogin = bootstrap.TestIdentifier(TestLogin, emailRequired);
             if (bootstrap.DataDirectoryEnvironment is { } dataName) environment[dataName] = data.Path;
         }
-        var backend = services.FirstOrDefault(s => s.Name.Equals("backend", StringComparison.OrdinalIgnoreCase) || s.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
         if (backend is null && bootstrap is not null && QaPreviewBootstrap.AdminNameKey(bootstrap) is not null)
             throw new InvalidDataException("A preview admin bootstrap account requires a service named backend or api.");
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
+        QaIntegrationStubs? stubs = null;
+        if (useIntegrationStubs)
+        {
+            stubs = QaIntegrationStubs.Create(services, postgres);
+            foreach (var stub in stubs.Services)
+            {
+                var info = VerificationProcessScope.StartInfo(ProcessTools.FindExecutable("node"), stub.Command.Arguments, workspace);
+                QaIntegrationStubs.IsolateEnvironment(info, data.Path);
+                stubs.Configure(info);
+                StartChild(stub, info);
+            }
+            await stubs.WaitReadyAsync(http, EnsureAlive, ct);
+            IntegrationInstructions = stubs.Instructions;
+        }
+        // Stub processes are supervised, but their control ports are never published to the router.
+        var privateProcesses = children.Count;
         foreach (var service in services)
         {
             var directory = FactoryStore.SafePath(workspace, service.Command.WorkingDirectory);
             var info = VerificationProcessScope.StartInfo(ProcessTools.FindExecutable(service.Command.FileName), service.Command.Arguments, directory);
-            foreach (var (key, value) in environment) info.Environment[key] = value;
+            if (useIntegrationStubs) QaIntegrationStubs.IsolateEnvironment(info, data.Path);
+            foreach (var (key, value) in environment)
+                if (!useIntegrationStubs || ReferenceEquals(service, backend) || key == ApplicationDataDirectory.EnvironmentKey)
+                    info.Environment[key] = value;
             // Vite's conventional base setting and CRM's documented alias; harmless if unused.
             info.Environment["VITE_BASE_PATH"] = BasePath;
             info.Environment["CRM_BASE_PATH"] = BasePath;
@@ -173,16 +197,8 @@ public sealed class QaPreviewHost : IAsyncDisposable
             }
             if (demoCsvUrl is not null && FrontendMount.IsFrontend(service))
                 info.Environment["VITE_DEMO_CSV_URL"] = demoCsvUrl.AbsoluteUri;
-            var scope = new VerificationProcessScope();
-            var process = new Process { StartInfo = info };
-            try { if (!process.Start()) throw new IOException($"Cannot start QA service {service.Name}."); scope.Attach(process); }
-            catch { scope.Dispose(); process.Dispose(); throw; }
-            var child = new Child(service, process, scope);
-            child.Output = DrainAsync(process.StandardOutput, child.Stdout);
-            child.Error = DrainAsync(process.StandardError, child.Stderr);
-            children.Add(child);
+            StartChild(service, info);
         }
-        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
         for (var index = 0; index < services.Count; index++)
         {
             var service = services[index];
@@ -237,7 +253,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
         using var processInfo = Process.GetCurrentProcess();
         var runtime = new ApplicationRuntime { SessionId = session, SupervisorProcessId = Environment.ProcessId,
             SupervisorStartedAt = processInfo.StartTime.ToUniversalTime(), Status = RuntimeStatus.Running,
-            Urls = services.Select(s => s.HealthUrl).ToList(), ProcessIds = children.Select(c => c.Process.Id).ToList() };
+            Urls = services.Select(s => s.HealthUrl).ToList(), ProcessIds = children.Skip(privateProcesses).Select(c => c.Process.Id).ToList() };
         FactoryStore.AtomicWrite(RuntimePath, Json.Serialize(new
         {
             Project = project, Runtime = runtime, Services = services, PreserveBasePath = true,
@@ -245,6 +261,34 @@ public sealed class QaPreviewHost : IAsyncDisposable
             FixtureAllowedOrigin = demoCsvUrl is null ? null : publicAddress!.GetLeftPart(UriPartial.Authority)
         }));
         published = true;
+        if (OperatingSystem.IsLinux() && stubs is not null && publicAddress?.AbsolutePath == BasePath
+            && backend is not null && postgres is not null && QaIntegrationStubs.HasSingleApi(services, backend))
+        {
+            var api = children.Single(child => ReferenceEquals(child.Service, backend));
+            var apiPort = DeploymentValidator.HealthUri(backend.HealthUrl).Port;
+            var invoicePid = children.Single(c => c.Service.Name == "qa-invoice").Process.Id;
+            var mailPid = children.Single(c => c.Service.Name == "qa-mail").Process.Id;
+            binding = new QaIntegrationBinding(token => stubs.InspectAsync(publicAddress, session, postgres,
+                api.Process.Id, apiPort, invoicePid, mailPid, EnsureAlive, token));
+            IntegrationInstructions += "\n" + QaIntegrationBinding.Contract + "\n";
+        }
+    }
+
+    private void StartChild(LocalService service, ProcessStartInfo info)
+    {
+        var scope = new VerificationProcessScope();
+        var process = new Process { StartInfo = info };
+        try
+        {
+            if (!process.Start()) throw new IOException($"Cannot start QA service {service.Name}.");
+            try { scope.Attach(process); }
+            catch { if (!process.HasExited) process.Kill(entireProcessTree: true); throw; }
+        }
+        catch { scope.Dispose(); process.Dispose(); throw; }
+        var child = new Child(service, process, scope);
+        children.Add(child);
+        child.Output = DrainAsync(process.StandardOutput, child.Stdout);
+        child.Error = DrainAsync(process.StandardError, child.Stderr);
     }
 
     private async Task EnsureViteAsync(string workspace, string workingDirectory, ICommandRunner commands, CancellationToken ct)
@@ -396,16 +440,31 @@ public sealed class QaPreviewHost : IAsyncDisposable
     {
         try
         {
-            if (published && File.Exists(RuntimePath))
+            try
             {
-                using var document = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(RuntimePath));
-                if (document.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString() == session) File.Delete(RuntimePath);
+                try { if (binding is not null) await binding.DisposeAsync(); }
+                finally
+                {
+                    if (published && File.Exists(RuntimePath))
+                    {
+                        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(RuntimePath));
+                        if (document.RootElement.GetProperty("runtime").GetProperty("sessionId").GetString() == session) File.Delete(RuntimePath);
+                    }
+                }
             }
-            await Task.WhenAll(children.Select(async child =>
+            finally
             {
-                try { await ProcessTools.StopAsync(child.Process); }
-                finally { child.Scope.Dispose(); try { await Task.WhenAll(child.Output, child.Error).WaitAsync(TimeSpan.FromSeconds(5)); } finally { child.Process.Dispose(); } }
-            }));
+                await Task.WhenAll(children.Select(async child =>
+                {
+                    try { await ProcessTools.StopAsync(child.Process); }
+                    finally
+                    {
+                        child.Scope.Dispose();
+                        try { await Task.WhenAll(child.Output, child.Error).WaitAsync(TimeSpan.FromSeconds(5)); }
+                        finally { child.Process.Dispose(); }
+                    }
+                }));
+            }
         }
         finally
         {

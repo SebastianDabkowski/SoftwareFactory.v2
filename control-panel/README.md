@@ -1,8 +1,22 @@
 # SoftwareFactory.v2 — panel operacyjny
 
+## Wersje aplikacji
+
+Po udanym sprincie fabryka zapisuje źródła, plan uruchomienia, opis i wyniki testów. Wersja pośrednia wymaga zaakceptowanych zadań i udanego startu na czystej kopii. Jeśli projekt nie ma jeszcze planu uruchomienia, Deployer przygotowuje go do sprawdzenia przez Reviewera. Może to wymagać dodatkowych wywołań modeli. Brak działającej aplikacji na wczesnym etapie nie zatrzymuje kolejnych sprintów.
+
+1. Pod tablicą **Zadania i błędy** rozwiń panel **Wersje aplikacji**. Wybierz wersję i sprawdź, z którego sprintu pochodzi. Licznik pokazuje zaliczone testy spośród wykonanych. Pominięte widać osobno. Przy wynikach z zadań panel zaznacza zakres weryfikacji.
+2. Wybierz **Wdróż na Stage** albo **Wdróż na Prod**. Potwierdź wersję i środowisko. Dostęp do Prod ma administrator. Przed zmianą wersji sprawdź zgodność schematu danych. Wybór starszego kodu nie cofa migracji.
+3. W **Środowiskach aplikacji** skrót przy Dev wskazuje sprawdzone wydanie, a skrót przy Stage przenosi przypisaną tam wersję na Prod. **Uruchom** przywraca przypisaną wersję. **Zatrzymaj** dotyczy tylko wybranego środowiska. Zmiana wydania może spowodować krótką przerwę w tym środowisku.
+
+QA używa adresu `/app/<projekt>/dev/`. Stage działa pod `/app/<projekt>/stage/`, a Prod pod `/app/<projekt>/`. Każde środowisko ma własną sesję, dane i oddzielny wolumen zarządzanego PostgreSQL. Przy zmianie wersji pozostają dane docelowego środowiska. Dev i sprint korzystają z innej blokady niż Stage i Prod.
+
+W API listę `releases` zwraca `GET /api/projects/{name}`. Żądanie `POST /api/projects/{name}/actions` wymaga uwierzytelnienia i nagłówka `X-Factory-Request: 1`. Przy wdrożeniu podaj `action` równą `stage-launch` albo `production-launch`, identyfikator `releaseId` oraz `confirmExecution: true`. Do zatrzymania służą `stage-stop` i `production-stop`. W CLI użyj na przykład `factory stage-launch demo --release <id> --allow-exec` lub `factory production-launch demo --release <id> --allow-exec`.
+
+Na Linuksie ustaw `FACTORY_RELEASE_USER_SERVICE=1` dla panelu, jeśli wydania mają przeżyć restart usługi panelu. Konto uruchamiające fabrykę potrzebuje aktywnego menedżera usług użytkownika systemd z włączonym lingeringiem, `XDG_RUNTIME_DIR` i `DBUS_SESSION_BUS_ADDRESS`. Ustaw `FACTORY_RELEASE_BROWSER_ROOT` na katalog ze stałą instalacją `node_modules/playwright` i zainstaluj Chromium dla tego konta. Uruchomione wydania pozostają w oddzielnych usługach użytkownika do zatrzymania lub restartu serwera.
+
 ## Potrzeby projektu
 
-Między stanem projektu a jego celem opisz oczekiwany efekt w polu **Opis potrzeby** (do 3000 znaków) i wybierz **Dodaj do analizy**. Nie wpisuj haseł ani danych dostępowych. Ponowne wysłanie tego samego oczekującego opisu zwraca ten sam wpis. Samo zgłoszenie nie zwiększa liczby zadań na tablicy.
+Między stanem projektu a jego celem rozwiń panel **Potrzeby projektu**. W polu **Opis potrzeby** opisz oczekiwany efekt (do 3000 znaków) i wybierz **Dodaj do analizy**. Zwinięcie panelu zachowuje wpisany tekst. Nie wpisuj haseł ani danych dostępowych. Ponowne wysłanie tego samego oczekującego opisu zwraca ten sam wpis. Samo zgłoszenie nie zwiększa liczby zadań na tablicy.
 
 Przy kolejnym planowaniu Architekt konsultuje zakres z BA. BA określa cel biznesowy, wymaganie i kryterium akceptacji. Po walidacji planu fabryka uzupełnia cel i wymagania oraz łączy potrzebę z pasującymi zadaniami lub dodaje nowe. Zespół podejmuje je zgodnie z zależnościami i dostępnością. **Historia potrzeb** pokazuje uzasadnienie, pytania o szczegóły i powiązane zadania. Przyjęcie potrzeby oznacza zgodę na realizację. Postęp prac można sprawdzić na tablicy.
 
@@ -36,7 +50,7 @@ Osobna aplikacja React/TypeScript + ASP.NET Core (.NET 10). Panel korzysta z ist
 - **Agenty:** dziewięć ról, w tym Frontend Developer. Karta pokazuje konfigurację modelu, dostawcy i reasoning z `factory.json`, ostatni model z historii (oraz poziom sesji Pi, jeśli zapisany), dostępność definicji i zaobserwowane wywołania (projekt, sprint, zadanie, czas). Aktualizacja co 5 s, bez wywołań modeli. Panel koreluje zdarzenia z końcówki dziennika (do 2 MiB na zajęty projekt) i sprawdza blokadę projektu. To obserwacja, nie lista PID-ów: brak widocznej aktywności nie gwarantuje, że żaden agent nie pracuje. Stary wpis bez blokady nie jest liczony. Stan aplikacji jest osobny: panel sprawdza tożsamość supervisora, nie ponawia testów HTTP. Na Linuxie panel potwierdza również dokładny proces odłączonej sesji (PID, czas startu, prywatny bundle CLI i identyfikator sesji w `/proc`). Pozwala to obsłużyć różnice odczytu czasu startu między procesami. Zatrzymanie takiej sesji używa istniejącego żądania `stop.request`, bez zabijania procesów po PID.
 - **Sterowanie (opcjonalne):** `create`, `start`, `start --retry-failed`, `launch`, `stop`, `quality`. Formularz **Nowy projekt** pozwala utworzyć projekt bez agentów albo od razu rozpocząć jego przebieg po wyraźnej zgodzie. Jeśli utworzenie się uda, ale start się nie powiedzie, projekt pozostaje na dysku. „Zatrzymaj aplikację” dotyczy supervisora gotowej aplikacji; nie anuluje przebiegu agentów. Operacje są niezależne od połączenia z przeglądarką; jedna równocześnie na projekt i maksymalnie dwie w panelu. Blokady fabryki nadal obowiązują również przy poleceniach spoza panelu. Zwykłe operacje panelu nie są automatycznie ponawiane. Wynik i kod wyjścia są widoczne w panelu, szczegóły w logach procesu API. Lista operacji jest trzymana w pamięci, bez wznowienia po restarcie panelu. Historia sprintów pozostaje na dysku fabryki.
 - **Naprawa po wykryciu błędu podczas pracy Dev** wymaga skonfigurowanego CLI. Ustawienie panelu `FACTORY_AUTO_RUNTIME_REPAIR=1` włącza dla wszystkich projektów automatyczne uruchamianie agentów i wykonywanie kodu. Może generować koszty. Domyślnie naprawę można zlecić ręcznie przyciskiem **Wznów naprawę**.
-- Co 10 sekund panel sprawdza zakończone projekty. Otwarte zgłoszenie LogAnalyst z dowodami z bieżącej sesji i przypisanym zadaniem lub wdrożeniem uruchamia zwykły sprint. Panel zatrzymuje tylko tę sesję Dev, czeka na zwolnienie blokady i zachowuje działający Stage do publikacji. Pojedynczy wpis w logu, stara sesja, ręcznie zatrzymany Dev i zablokowany sprint nie uruchamiają automatycznej naprawy.
+- Co 10 sekund panel sprawdza zakończone projekty. Otwarte zgłoszenie LogAnalyst z dowodami z bieżącej sesji i przypisanym zadaniem lub wdrożeniem uruchamia zwykły sprint. Panel zatrzymuje tylko tę sesję Dev, czeka na zwolnienie blokady i zachowuje wybrane wersje Stage i Prod. Pojedynczy wpis w logu, stara sesja, ręcznie zatrzymany Dev i zablokowany sprint nie uruchamiają automatycznej naprawy.
 - Panel zapisuje próbę w `.factory/runtime-repair.json` przed zatrzymaniem Dev. Dla tego samego zgłoszenia dopuszcza jedną próbę automatyczną również po restarcie panelu. Nowe zgłoszenie identycznego objawu czeka do godziny od poprzedniej próby. Operator może wcześniej wybrać **Wznów naprawę**. Jeśli sam sprint się zablokuje, obowiązują zwykłe zasady obsługi blokad i wznowienia.
 
 
@@ -118,9 +132,9 @@ Zapis nie trafia do `factory.json` ani projektu. Na Windows przechowuje go DPAPI
 
 ### Usuwanie projektu
 
-Administrator może wybrać **Sterowanie → Usuń projekt** w widoku projektu, gdy sterowanie jest włączone. Najpierw zatrzymaj Dev i Stage i poczekaj na zakończenie sprintu oraz pozostałych operacji. Wpisz dokładny identyfikator projektu z zachowaniem wielkości liter. Gdy dane projektu zmienią się w trakcie potwierdzania, otwórz okno ponownie.
+Administrator może wybrać **Sterowanie → Usuń projekt** w widoku projektu, gdy sterowanie jest włączone. Najpierw zatrzymaj Dev, Stage i Prod i poczekaj na zakończenie sprintu oraz pozostałych operacji. Wpisz dokładny identyfikator projektu z zachowaniem wielkości liter. Gdy dane projektu zmienią się w trakcie potwierdzania, otwórz okno ponownie.
 
-Operacja trwale usuwa lokalny kod, historię, pliki Dev i Stage oraz kopie robocze agentów. Pozostawia zewnętrzne repozytoria, usługi i wolumeny baz. Dane dostępowe PostgreSQL trafiają do prywatnego archiwum w `factory/.secrets/postgres/deleted/`. Dla nowej bazy użyj innego identyfikatora projektu. Jeśli po usunięciu pozostaną pliki, sprawdź w logach panelu ścieżkę katalogu `factory/.deleting-*`.
+Operacja trwale usuwa lokalny kod, historię, pliki Dev, Stage i Prod oraz kopie robocze agentów. Pozostawia zewnętrzne repozytoria, usługi i wolumeny baz. Dane dostępowe PostgreSQL trafiają do prywatnego archiwum w `factory/.secrets/postgres/deleted/`. Dla nowej bazy użyj innego identyfikatora projektu. Jeśli po usunięciu pozostaną pliki, sprawdź w logach panelu ścieżkę katalogu `factory/.deleting-*`.
 
 ### Odzyskiwanie miejsca po próbach
 

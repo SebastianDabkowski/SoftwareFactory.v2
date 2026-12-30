@@ -38,7 +38,8 @@ public sealed class SprintTests
         Assert.Equal("task-103", state.Sprints[2].TaskIds[0]);
         Assert.Null(state.ActiveSprintId);
         Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Ba, Purpose: "business-research" });
-        Assert.Equal(4, f.Agents.Calls.Count(r => r is { Role: AgentRole.Ba, Purpose: "business-decision" }));
+        var business = Assert.Single(f.Agents.Calls, r => r is { Role: AgentRole.Ba, Purpose: "business-decision" });
+        Assert.Equal("planning", business.TaskId);
         Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Architect && r.TaskId == "planning");
         Assert.Equal(3, f.Agents.Calls.Count(r => r.Role == AgentRole.Architect && r.TaskId == "sprint-planning"));
         Assert.True(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "docs/sprints/sprint-0001.json")));

@@ -16,7 +16,9 @@ internal static class FactoryCli
             if (args.Length == 0 || args[0] is "help" or "--help" or "-h") { Help(); return 0; }
             var command = args[0];
             var hasProjectArgument = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal)
-                && command is "create" or "start" or "design-answer" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "glossary" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop";
+                && command is "create" or "start" or "design-answer" or "plan" or "run" or "status" or "report" or "history" or "bugs" or "sprints" or "launch" or "stop" or "logs" or "analyze-logs" or "quality" or "glossary" or "runtime-host" or "stage-prepare" or "stage-run" or "stage-launch" or "stage-stop"
+                    or "production-run" or "production-launch" or "production-stop";
+            var releaseTarget = command.StartsWith("production-", StringComparison.Ordinal) ? FactoryEnvironment.Production : FactoryEnvironment.Stage;
             var flags = Parse(args.Skip(hasProjectArgument ? 2 : 1).ToArray());
             if (hasProjectArgument && !flags.TryAdd("project", args[1])) throw new ArgumentException("Project specified twice.");
             var allowed = command switch
@@ -32,9 +34,9 @@ internal static class FactoryCli
                 "launch" => ["root", "project", "allow-exec", "foreground", "no-log-agent", "log-reviews"],
                 "runtime-host" => ["root", "project", "session", "watch-logs", "allow-exec", "log-reviews"],
                 "stage-prepare" => ["root", "project"],
-                "stage-launch" => ["root", "project", "allow-exec"],
-                "stage-stop" => ["root", "project"],
-                "stage-run" => ["root", "project", "release", "session", "allow-exec"],
+                "stage-launch" or "production-launch" => ["root", "project", "allow-exec", "release"],
+                "stage-stop" or "production-stop" => ["root", "project"],
+                "stage-run" or "production-run" => ["root", "project", "release", "session", "allow-exec", "replace-session"],
                 "stop" => ["root", "project"],
                 "logs" => ["root", "project", "tail"],
                 "analyze-logs" or "quality" or "glossary" => ["root", "project", "allow-exec"],
@@ -179,24 +181,16 @@ internal static class FactoryCli
                         Console.Error.WriteLine("Automatyczne uruchomienie pominięte. " + launchBlock);
                         return 2;
                     }
-                    var stageFailed = false;
-                    try
+                    if (started.Deployment.Plan?.StageServices is not { Count: > 0 })
                     {
-                        Console.WriteLine("Przygotowuję i uruchamiam zaakceptowaną wersję stage...");
+                        // Legacy projects may predate stageServices. Archive them without promoting over an operator's release.
                         await CreateOrchestrator().EnsureStagePlanAsync(startProject, consent, ct);
-                        var stageAck = await StageRuntimeControl.PublishAsync(store, startProject, typeof(FactoryCli).Assembly.Location, ct);
-                        Console.WriteLine($"Stage gotowe: PID {stageAck.ProcessId}, sesja {stageAck.SessionId}.");
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (Exception ex)
-                    {
-                        stageFailed = true;
-                        Console.Error.WriteLine("Nie udało się przygotować lub uruchomić stage: " + ex.Message);
+                        using (store.LockProject(startProject))
+                            StageReleaseSnapshots.Create(store, store.Load(startProject));
                     }
                     if (!RuntimeControl.SupervisorAlive(store.Load(startProject).Runtime))
                         await LaunchApplicationAsync(startProject);
                     else Console.WriteLine("Środowisko development już działa.");
-                    if (stageFailed) return 2;
                     break;
                 case "launch":
                     var launchProject = ResolveProject(flags, store);
@@ -211,16 +205,33 @@ internal static class FactoryCli
                     await LaunchApplicationAsync(launchProject);
                     break;
                 case "stage-launch":
-                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Stage launch requires --allow-exec.");
+                case "production-launch":
+                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Release launch requires --allow-exec.");
                     var stageLaunchProject = Required(flags, "project");
-                    await CreateOrchestrator().EnsureStagePlanAsync(stageLaunchProject, true, ct);
-                    var manualStage = await StageRuntimeControl.PublishAsync(store, stageLaunchProject, typeof(FactoryCli).Assembly.Location, ct);
-                    Console.WriteLine($"Stage ready: {manualStage.SessionId}.");
+                    RuntimeAcknowledgement launched;
+                    if (flags.ContainsKey("release") || releaseTarget == FactoryEnvironment.Production)
+                        launched = await StageRuntimeControl.PublishReleaseAsync(store, stageLaunchProject, Required(flags, "release"),
+                            releaseTarget, typeof(FactoryCli).Assembly.Location, ct);
+                    else
+                    {
+                        var pinned = new StageRuntimeStateStore(store).Read(stageLaunchProject)?.Runtime.ReleaseId
+                            ?? StageReleaseSnapshots.List(store, store.Load(stageLaunchProject)).FirstOrDefault()?.Id;
+                        if (pinned is not null)
+                            launched = await StageRuntimeControl.PublishReleaseAsync(store, stageLaunchProject, pinned,
+                                releaseTarget, typeof(FactoryCli).Assembly.Location, ct);
+                        else
+                        {
+                            await CreateOrchestrator().EnsureStagePlanAsync(stageLaunchProject, true, ct);
+                            launched = await StageRuntimeControl.PublishAsync(store, stageLaunchProject, typeof(FactoryCli).Assembly.Location, ct);
+                        }
+                    }
+                    Console.WriteLine($"{releaseTarget} ready: {launched.SessionId}.");
                     break;
                 case "stage-stop":
+                case "production-stop":
                     var stageStopProject = Required(flags, "project");
-                    await StageRuntimeControl.StopAsync(store, stageStopProject, ct);
-                    Console.WriteLine("Stage stopped.");
+                    await StageRuntimeControl.StopAsync(store, stageStopProject, ct, releaseTarget);
+                    Console.WriteLine($"{releaseTarget} stopped.");
                     break;
                 case "stage-prepare":
                     var stageProject = Required(flags, "project");
@@ -231,6 +242,7 @@ internal static class FactoryCli
                     }
                     break;
                 case "stage-run":
+                case "production-run":
                     if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Stage run requires --allow-exec.");
                     var stageRunProject = Required(flags, "project");
                     var stageRelease = StageReleaseSnapshots.Read(store, stageRunProject, Required(flags, "release"));
@@ -259,7 +271,8 @@ internal static class FactoryCli
                         try
                         {
                             await new StageApplicationHost(store, message => { Console.WriteLine(message); RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "running"); })
-                                .RunAsync(stageRunProject, stageRelease, stagePlan, stageLifetime.Token, stageSession);
+                                .RunAsync(stageRunProject, stageRelease, stagePlan, stageLifetime.Token, stageSession,
+                                    releaseTarget, flags.GetValueOrDefault("replace-session"));
                         }
                         catch (OperationCanceledException) when (stageLifetime.IsCancellationRequested)
                         { RuntimeControl.Acknowledge(store, stageRunProject, stageSession, "stopped"); return 0; }
@@ -666,6 +679,9 @@ internal static class FactoryCli
         run <project> --allow-exec [--parallel 1..5]  Implementation only (no BA/deployer)
         quality <project> --allow-exec  Refresh Code Quality reports; no deployment or test rerun
         glossary <project> --allow-exec Refresh the domain glossary with the Architect and BA without starting a sprint (tokens)
+        stage-launch <project> [--release ID] --allow-exec
+        production-launch <project> --release ID --allow-exec
+        stage-stop | production-stop <project>
         status [project]                Saved stages/tasks/runtime (no model calls)
         report <project>                Export/refresh the completed project's HTML report (no model calls)
         history <project> [--messages | --tokens] [--tail 30] [--agent ba|designsystem|deployer|architect|developer|frontenddeveloper|qa|reviewer|loganalyst|codequality]

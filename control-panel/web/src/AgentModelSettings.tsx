@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { postJson, request, type AgentModelConfiguration, type AgentProfile } from './api';
+import { agentTeams, postJson, request, type AgentModelConfiguration, type AgentProfile } from './api';
 import { GitHubSyncSettings } from './GitHubSyncSettings';
 
 const path = '/admin/agent-models';
@@ -78,7 +78,9 @@ export function AgentSettingsPanels({ onSaved }: { onSaved: () => void }) {
           setMessage('');
         }}>
           <option value={defaults}>Domyślne ustawienia fabryki</option>
-          {settings.roles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {agentTeams(settings.roles).map(team => <optgroup key={team.id} label={team.title}>
+            {team.roles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </optgroup>)}
         </select>
       </label>
       <p className="muted">{role ? 'Puste pola i opcja „Dziedzicz” używają domyślnych ustawień fabryki.' : 'Puste pola dostawcy i modelu pozostawiają ich wybór w Pi.'} Podanie dostawcy wymaga podania modelu.</p>

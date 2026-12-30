@@ -31,8 +31,10 @@ public static class FrontendMount
         return false;
     }
     public static bool IsFrontend(LocalService service) => service.Name.Equals("frontend", StringComparison.OrdinalIgnoreCase)
-        || service.Name.Equals("web", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("ui", StringComparison.OrdinalIgnoreCase);
-    public static string PathFor(string project, string environment) => $"/app/{FactoryStore.ValidateId(project)}/{environment}/";
+        || service.Name.Equals("web", StringComparison.OrdinalIgnoreCase) || service.Name.Equals("ui", StringComparison.OrdinalIgnoreCase)
+        || service.Name.Equals("stage-frontend", StringComparison.OrdinalIgnoreCase);
+    public static string PathFor(string project, string environment) => environment == "production"
+        ? $"/app/{FactoryStore.ValidateId(project)}/" : $"/app/{FactoryStore.ValidateId(project)}/{environment}/";
     public static string HealthUrl(LocalService service, string? prefix) => prefix is not null && IsFrontend(service)
         ? new Uri(DeploymentValidator.HealthUri(service.HealthUrl), prefix).ToString() : service.HealthUrl;
 
@@ -54,10 +56,16 @@ public static class FrontendMount
     {
         if (!IsFrontend(service) || prefix is null) return [];
         var environment = BaseEnvironment(prefix);
+        environment["PORT"] = DeploymentValidator.HealthUri(service.HealthUrl).Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var backend = services.FirstOrDefault(candidate => candidate.Name.Equals("backend", StringComparison.OrdinalIgnoreCase)
-            || candidate.Name.Equals("api", StringComparison.OrdinalIgnoreCase));
+            || candidate.Name.Equals("api", StringComparison.OrdinalIgnoreCase)
+            || candidate.Name.Equals("stage-backend", StringComparison.OrdinalIgnoreCase));
         if (backend is not null)
-            environment["CRM_API_PROXY_TARGET"] = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
+        {
+            var origin = DeploymentValidator.HealthUri(backend.HealthUrl).GetLeftPart(UriPartial.Authority);
+            foreach (var key in new[] { "CRM_API_PROXY_TARGET", "VITE_API_PROXY_TARGET", "API_PROXY_TARGET", "CRM_DEV_API_ORIGIN" })
+                environment[key] = origin;
+        }
         return environment;
     }
 }

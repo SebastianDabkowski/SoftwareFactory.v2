@@ -63,7 +63,8 @@ public sealed partial class FactoryOrchestrator
             + (needs is null ? "" : NeedReview.ArchitectInstructions)
             + state.Design.Context
             + "Provide the goal, demonstration and explanations in Polish.\nINPUT_JSON:\n" + Json.Serialize(input), ct,
-            PanelFeedback.ImagesFor(store, state.Name, input.Notes), needs);
+            PanelFeedback.ImagesFor(store, state.Name, input.Notes), needs,
+            hasRequirements: input.Notes.Any(n => n.Submission?.Kind != "bug"));
         var proposal = result.SprintProposal ?? throw new InvalidDataException("Architect must return sprintProposal for sprint refinement.");
         var candidate = ValidateSprintProposal(state, proposal, receipt, readyCorrections.Count > 0);
         if (candidate.Fitness is null && result.Fitness is { } fitness)
@@ -150,7 +151,7 @@ public sealed partial class FactoryOrchestrator
             if (state.RetiredTasks.Any(t => t.Task.Id.Equals(task.Id, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException($"Task ID {task.Id} is reserved by archived work; use a new ID.");
             task.Status = WorkStatus.Pending; task.Attempts = 0; task.Error = null; task.IsRepair = false;
-            task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.Execution = new(); task.FailureKind = FailureKind.None;
+            task.ReworkWorkspace = null; task.RevisionFeedback = []; task.Comments = []; task.DeferredFindings = []; task.Execution = new(); task.FailureKind = FailureKind.None;
             task.AutoGrantedPaths = []; task.PreGrantedPaths = []; task.ProjectWideAccess = false;
             task.FeedbackId = receipt?.Id;
             candidate.Tasks.Add(task);

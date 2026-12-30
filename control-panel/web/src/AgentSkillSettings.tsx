@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { request, postJson } from './api';
+import { agentTeams, request, postJson } from './api';
 import { AgentAvatar } from './AgentArt';
 import './agent-skills.css';
 
@@ -126,7 +126,9 @@ export function AgentSkillSettings() {
           <input type="search" aria-label="Szukaj skilla" placeholder="Szukaj w bibliotece" value={query} onChange={e => setQuery(e.target.value)}/>
           <select aria-label="Filtruj po roli" value={filter} onChange={e => setFilter(e.target.value)}>
             <option value="">Wszystkie role</option>
-            {library.roles.map(r => <option key={r.id} value={r.id}>{r.name} ({library.items.filter(s => s.roles.includes(r.id)).length})</option>)}
+            {agentTeams(library.roles).map(team => <optgroup key={team.id} label={team.title}>
+              {team.roles.map(r => <option key={r.id} value={r.id}>{r.name} ({library.items.filter(s => s.roles.includes(r.id)).length})</option>)}
+            </optgroup>)}
           </select>
         </div>
         <div className="skill-list">{visible.map(s => <button key={s.name} type="button" disabled={busy}
@@ -160,11 +162,14 @@ export function AgentSkillSettings() {
         </label>
         <p className="muted">Dodawaj wyłącznie zaufane instrukcje bez haseł i kluczy. Import obejmuje jeden plik, bez załączników i skryptów.</p>
         <fieldset disabled={busy}><legend>Przypisz do agentów · {draft.roles.length}</legend>
-          <div className="skill-roles">{library.roles.map(role => <label key={role.id}>
-            <input type="checkbox" checked={draft.roles.includes(role.id)}
-              onChange={e => setDraft({ ...draft, roles: e.target.checked ? [...draft.roles, role.id] : draft.roles.filter(id => id !== role.id) })}/>
-            <AgentAvatar role={role.id}/>{role.name}
-          </label>)}</div>
+          {agentTeams(library.roles).map(team => <div key={team.id} className="skill-team" role="group" aria-label={team.title}>
+            <h4>{team.title}</h4>
+            <div className="skill-roles">{team.roles.map(role => <label key={role.id}>
+              <input type="checkbox" checked={draft.roles.includes(role.id)}
+                onChange={e => setDraft({ ...draft, roles: e.target.checked ? [...draft.roles, role.id] : draft.roles.filter(id => id !== role.id) })}/>
+              <AgentAvatar role={role.id}/>{role.name}
+            </label>)}</div>
+          </div>)}
         </fieldset>
         <div className="buttons">
           <button className="button primary" type="submit" disabled={busy || !changed}>{busy ? 'Proszę czekać…' : 'Zapisz skill'}</button>

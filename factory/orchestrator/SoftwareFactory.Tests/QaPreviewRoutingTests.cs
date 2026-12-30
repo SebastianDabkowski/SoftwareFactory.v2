@@ -60,7 +60,7 @@ public sealed class QaPreviewRoutingTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RechecksSavedApiCandidateOnlyWithBusinessAndTechnicalApproval(bool approve)
+    public async Task RechecksSavedApiCandidateOnlyWithArchitectApproval(bool approve)
     {
         using var f = new Fixture();
         var task = await BlockedAsync(f);
@@ -91,7 +91,7 @@ public sealed class QaPreviewRoutingTests
         }
         var result = await f.Orchestrator.StartAsync("proj1", true, retryFailed: true);
         Assert.Equal(ProjectStatus.Completed, result.Status);
-        Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Qa, AgentRole.Reviewer],
+        Assert.Equal([AgentRole.Architect, AgentRole.Qa, AgentRole.Reviewer],
             f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
         Assert.DoesNotContain(f.Agents.Calls, r => r.Purpose == "qa-preview-planning");
         Assert.Equal("saved", File.ReadAllText(Path.Combine(f.Store.ProjectPath("proj1"), "src", task.Id, "first.txt")));

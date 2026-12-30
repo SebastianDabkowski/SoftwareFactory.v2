@@ -38,7 +38,7 @@ public sealed class SelfFixApplicationRepairTests
     }
 
     [Fact]
-    public async Task ParallelReportsRequireSeparateBusinessAndTechnicalDecisionsThenUseOriginalTasks()
+    public async Task ParallelTechnicalReportsRequireSeparateArchitectDecisionsThenUseOriginalTasks()
     {
         using var f = new Fixture();
         var state = await BlockedAsync(f, parallel: true);
@@ -48,17 +48,12 @@ public sealed class SelfFixApplicationRepairTests
         {
             if (request.TaskId.StartsWith("task-", StringComparison.Ordinal))
             {
-                if (request.Role == AgentRole.Ba)
-                {
-                    Assert.Equal("business-decision", request.Purpose);
-                    Assert.Contains("Use the preview prefix on " + request.TaskId, request.Prompt);
-                    Assert.Contains("Works and is tested", request.Prompt);
-                    return Task.FromResult(new AgentResult { Approved = true, Summary = "Keep the login rules unchanged." });
-                }
                 if (request.Role == AgentRole.Architect)
                 {
                     Assert.Contains("SELF FIX APPLICATION REPAIR", request.Prompt);
-                    Assert.Contains("Keep the login rules unchanged.", request.Prompt);
+                    Assert.Contains("Use the preview prefix on " + request.TaskId, request.Prompt);
+                    Assert.Contains("Works and is tested", request.Prompt);
+                    Assert.Equal("resume-repair", request.Purpose);
                     Assert.NotNull(request.RelatedMessageId);
                     Assert.True(File.Exists(Path.Combine(request.WorkingDirectory, "src", request.TaskId, "first.txt")));
                     return Task.FromResult(new AgentResult { Approved = true, Summary = "Correct the route for " + request.TaskId });
@@ -81,7 +76,7 @@ public sealed class SelfFixApplicationRepairTests
         {
             Assert.Equal(6, task.Attempts);
             Assert.Equal(WorkStatus.Done, task.Status);
-            Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
+            Assert.Equal([AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
                 f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
             var approval = Assert.Single(task.Comments, c => c.Author == AgentRole.Architect);
             var bug = Assert.Single(result.Bugs, b => b.TaskId == task.Id);
@@ -103,6 +98,9 @@ public sealed class SelfFixApplicationRepairTests
         f.Store.Save(state);
         f.Agents.OnRun = r => Task.FromResult(r.Role == refusingRole && r.TaskId == task.Id
             ? new AgentResult { Summary = "This change would break the login rules.", Approved = false }
+            : r.Role == AgentRole.Architect && r.TaskId == task.Id && refusingRole == AgentRole.Ba
+                ? new AgentResult { Summary = "Clarify login rules.", Status = "needsInput", Approved = false,
+                    Messages = [new(AgentRole.Ba, "Is anonymous checkout within the agreed business scope?")] }
             : f.Agents.Default(r));
         for (var i = 0; i < 2; i++)
         {
@@ -116,14 +114,65 @@ public sealed class SelfFixApplicationRepairTests
         var retained = Assert.Single(blocked.Plan!.Tasks);
         Assert.Equal(5, retained.Attempts);
         Assert.Single(retained.Comments, c => c.Author == refusingRole && c.Kind == "blocked");
-        Assert.Equal(2, f.Agents.Calls.Count(r => r.Role == AgentRole.Ba && r.TaskId == task.Id));
-        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Developer ||
-            (refusingRole == AgentRole.Ba && r.Role == AgentRole.Architect && r.TaskId == task.Id));
+        Assert.Equal(refusingRole == AgentRole.Ba ? 2 : 0, f.Agents.Calls.Count(r => r.Role == AgentRole.Ba && r.TaskId == task.Id));
+        Assert.Equal(2, f.Agents.Calls.Count(r => r.Role == AgentRole.Architect && r.TaskId == task.Id));
+        Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Developer);
         Assert.False(File.Exists(Path.Combine(f.Store.ProjectPath("proj1"), "src", task.Id, "first.txt")));
     }
 
     [Fact]
-    public async Task ReconcileOnlyRecordedAcceptedEditsWithBAAndArchitectBeforeDeveloper()
+    public async Task IsolatedPreviewResumeRequiresExactCandidateAndStillRunsHostChecks()
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f);
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.FailureKind = FailureKind.DeveloperBlocked;
+        task.Execution.DeveloperSummary = "Implementation tested locally. HTTPS preview blocked pending proof of isolated SMTP and inFakt.";
+        task.Error = "Developer blocked: " + task.Execution.DeveloperSummary;
+        task.Comments.Add(new("handoff", DateTimeOffset.UtcNow, AgentRole.Developer, "blocked", task.Execution.DeveloperSummary, task.Attempts));
+        task.Comments.Add(new("legacy", DateTimeOffset.UtcNow, AgentRole.Ba, "blocked", "Cannot authorize infrastructure.", task.Attempts));
+        task.OwnedPaths.Add("tests/browser");
+        task.Description += " Validate at /app/proj1/dev/.";
+        var saved = FactoryStore.SafePath(f.Store.WorkspacePath(state.Name, task.Id), task.ReworkWorkspace!);
+        foreach (var script in new[] { "inFaktStub.ts", "smtpStub.ts" })
+            FactoryStore.AtomicWrite(FactoryStore.SafePath(saved, $"tests/browser/support/stubs/{script}"), "// fixture");
+        state.Deployment.Plan = FakeAgents.TestDeployment();
+        Assert.False(QaPreviewPolicy.CanVerifyIntegrations(f.Store, state, task));
+        state.Deployment.Plan.Postgres = new("ConnectionStrings__Test");
+        Assert.True(QaPreviewPolicy.CanVerifyIntegrations(f.Store, state, task));
+        task.Comments.Add(new("reject", DateTimeOffset.UtcNow, AgentRole.Qa, "changesRequested", "Defect", task.Attempts));
+        Assert.False(QaPreviewPolicy.CanVerifyIntegrations(f.Store, state, task));
+        task.Comments.RemoveAt(task.Comments.Count - 1);
+        FactoryStore.AtomicWrite(FactoryStore.SafePath(f.Store.ProjectPath(state.Name), "docs/quality/fitness.md"), "Updated host report");
+        f.Store.Save(state);
+        f.Agents.OnRun = r =>
+        {
+            if (r.TaskId == task.Id)
+            {
+                Assert.Equal(AgentRole.Architect, r.Role);
+                Assert.Equal("resume-verification", r.Purpose);
+                Assert.Contains("AFTER this decision", r.Prompt);
+                Assert.Equal("Updated host report", File.ReadAllText(FactoryStore.SafePath(r.WorkingDirectory, "docs/quality/fitness.md")));
+            }
+            return Task.FromResult(f.Agents.Default(r));
+        };
+        f.Commands.OnRun = (_, root) =>
+        {
+            Assert.NotEqual(saved, root);
+            Assert.Equal("preserve", File.ReadAllText(FactoryStore.SafePath(root, $"src/{task.Id}/first.txt")));
+            throw new IOException("Synthetic host check failed");
+        };
+        var result = await f.Orchestrator.StartAsync(state.Name, true, retryFailed: true);
+        var retried = Assert.Single(result.Plan!.Tasks);
+        Assert.Equal(WorkStatus.Failed, retried.Status);
+        Assert.Contains("Synthetic host check failed", retried.Error);
+        Assert.Single(retried.Comments, c => c.Author == AgentRole.Architect && c.Kind == "verificationApproved");
+        Assert.Contains("task.qa.resumed", File.ReadAllText(Path.Combine(f.Store.HistoryPath(state.Name), "events.jsonl")));
+        Assert.Single(f.Agents.Calls, r => r.TaskId == task.Id);
+    }
+
+    [Fact]
+    public async Task ReconcileOnlyRecordedAcceptedEditsWithArchitectBeforeDeveloper()
     {
         using var f = new Fixture();
         const string shared = "src/task-101/shared.txt";
@@ -160,7 +209,7 @@ public sealed class SelfFixApplicationRepairTests
         };
         var result = await f.Orchestrator.StartAsync("proj1", true, retryFailed: true);
         Assert.Equal(ProjectStatus.Completed, result.Status);
-        Assert.Equal([AgentRole.Ba, AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
+        Assert.Equal([AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
             f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
         Assert.Equal("accepted edit + reviewed edit", File.ReadAllText(accepted));
         Assert.False(Directory.Exists(rejected));

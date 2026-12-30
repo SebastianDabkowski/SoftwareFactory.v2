@@ -9,9 +9,11 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 
     public void Forget(string project) => _cache.TryRemove(project, out _);
 
-    public Task<(UsageTotals Total, bool Partial, IReadOnlyDictionary<AgentRole, AgentModelObservation> Models)> ReadTotalsAsync(string project, CancellationToken ct) =>
-        ReadJournalAsync<(UsageTotals, bool, IReadOnlyDictionary<AgentRole, AgentModelObservation>)>(project,
-            (journal, partial) => (journal.Total, partial, new Dictionary<AgentRole, AgentModelObservation>(journal.Models)), ct);
+    public Task<(UsageTotals Total, bool Partial, IReadOnlyDictionary<AgentRole, AgentModelObservation> Models, DateTimeOffset? LastAgentActivityAt)>
+        ReadTotalsAsync(string project, CancellationToken ct) =>
+        ReadJournalAsync<(UsageTotals, bool, IReadOnlyDictionary<AgentRole, AgentModelObservation>, DateTimeOffset?)>(project,
+            (journal, partial) => (journal.Total, partial, new Dictionary<AgentRole, AgentModelObservation>(journal.Models),
+                journal.LastAgentActivityAt), ct);
 
     public Task<UsageReport> ReadAsync(ProjectState state, CancellationToken ct) =>
         ReadJournalAsync<UsageReport>(state.Name, (journal, partial) =>
@@ -65,6 +67,7 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
         private readonly Dictionary<string, HashSet<string>> _activeBugs = new(StringComparer.Ordinal);
         public Dictionary<AgentRole, AgentModelObservation> Models { get; } = [];
         public UsageTotals Total { get; private set; } = new();
+        public DateTimeOffset? LastAgentActivityAt { get; private set; }
         public ProjectTimingJournal Timing { get; private set; } = new();
         public ArchitectureDecisions Decisions { get; private set; } = new();
         public bool Partial { get; private set; }
@@ -75,6 +78,7 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
             ByBug.Clear();
             _activeBugs.Clear();
             Models.Clear();
+            LastAgentActivityAt = null;
             Total = new();
             Timing = new();
             Decisions = new();
@@ -136,25 +140,39 @@ internal sealed class ProjectUsage(FactoryStore store, ILogger<ProjectUsage> log
 
         private void ReadRow(ReadOnlyMemory<byte> row)
         {
-            // Avoid parsing ordinary agent output when reading a long project history.
-            var timing = row.Span.IndexOf("\"task."u8) >= 0 || row.Span.IndexOf("\"sprint.interrupted\""u8) >= 0;
+            // Read only committed journal entries. Project state writes and service logs are not agent work.
+            var timing = row.Span.IndexOf("\"task."u8) >= 0 || row.Span.IndexOf("\"sprint.interrupted\""u8) >= 0
+                || row.Span.IndexOf("\"agent.usage_limit."u8) >= 0 || row.Span.IndexOf("\"agent.rate_limit.retry\""u8) >= 0
+                || row.Span.IndexOf("\"agent.transport."u8) >= 0;
             var normalized = row.Span.IndexOf("\"token.usage\""u8) >= 0;
-            var raw = row.Span.IndexOf("\"pi.event\""u8) >= 0 && row.Span.IndexOf("\"message_end\""u8) >= 0;
+            var agentEvent = row.Span.IndexOf("\"pi.event\""u8) >= 0 || row.Span.IndexOf("\"agent."u8) >= 0
+                || row.Span.IndexOf("\"message.sent\""u8) >= 0;
             var bugEvent = row.Span.IndexOf("\"bug.inprogress\""u8) >= 0
                 || row.Span.IndexOf("\"bug.created\""u8) >= 0 || row.Span.IndexOf("\"bug.open\""u8) >= 0
                 || row.Span.IndexOf("\"bug.resolved\""u8) >= 0 || row.Span.IndexOf("\"bug.merged\""u8) >= 0;
-            var architect = row.Span.IndexOf("\"agent.response\""u8) >= 0 && row.Span.IndexOf("\"Architect\""u8) >= 0;
-            if (!normalized && !raw && !bugEvent && !timing && !architect) return;
+            if (!normalized && !agentEvent && !bugEvent && !timing) return;
             try
             {
                 using var document = JsonDocument.Parse(row);
                 var ev = document.RootElement;
                 var data = Property(ev, "data");
                 var kind = Text(ev, "kind");
+                if (kind is "agent.prompt" or "agent.request" or "agent.response" or "agent.error" or "pi.event" or "token.usage" or "message.sent"
+                    && Property(ev, "at") is { ValueKind: JsonValueKind.String } timestampValue
+                    && timestampValue.TryGetDateTimeOffset(out var at)
+                    && (LastAgentActivityAt is null || at > LastAgentActivityAt)
+                    && Enum.TryParse<AgentRole>(Text(ev, "agent"), true, out var agent) && Enum.IsDefined(agent))
+                    LastAgentActivityAt = at;
                 var taskId = Text(ev, "taskId") ?? "";
                 if (kind == "agent.response" && Text(ev, "agent") == "Architect")
                 {
                     Decisions.Observe(ev, data, taskId);
+                    return;
+                }
+                if (kind is "agent.usage_limit.retry" or "agent.usage_limit.resumed" or "agent.rate_limit.retry"
+                    or "agent.transport.retry" or "agent.transport.resumed")
+                {
+                    Timing.ObserveWait(kind, taskId, Text(ev, "invocationId"), Text(ev, "at"), data);
                     return;
                 }
                 if (kind is "task.started" or "task.done" or "task.failed" or "sprint.interrupted")

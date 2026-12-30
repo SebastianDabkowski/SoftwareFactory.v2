@@ -1,6 +1,6 @@
 # Software Factory v2
 
-Software Factory coordinates AI agents that turn a project goal into a running application. Start with a description or import an existing codebase. The agents define requirements, plan sprints, implement changes, write tests, and review each other’s work. The orchestrator tracks progress, merges accepted changes, and verifies the application on Stage and Dev.
+Software Factory coordinates AI agents that turn a project goal into a running application. Start with a description or import an existing codebase. The agents define requirements, plan sprints, implement changes, write tests, and review each other’s work. The orchestrator tracks progress, merges accepted changes, and checks that each runnable release starts. Operators decide which release runs on Stage and Prod.
 
 [More info (in Polish)](https://softwarestudio.dev)
 
@@ -67,7 +67,7 @@ The launchers require no PATH changes. In PowerShell, use `.\start` because `sta
 1. In the control panel, select **New project**, name the project, describe the changes you want, and attach a ZIP archive from Software Factory or your repository.
 2. Select **Create project** to save the sources and goal for later. To start immediately, enable the option to run after creation, confirm code execution and model usage, and select **Create and run**.
 3. The Business Analyst (BA) inspects existing features, rules, and tests. The imported code analysis links findings to source files. The BA then defines the target requirements and the Architect plans the changes.
-4. Agents implement, test, and review the changes. Check the quality panel for available Snyk results. The factory verifies Stage and Dev and adds issues found during QA or release checks to Kanban.
+4. Agents implement, test, and review the changes. Check the quality panel for available Snyk results. QA tests on Dev. Select a verified release in **Wersje aplikacji** to deploy it to Stage or Prod.
 
 Each import creates a new project. Limits are **50 MiB compressed, 200 MiB extracted, 32 MiB per file, and 10,000 entries**. The importer skips factory history, the previous goal, `.git`, `node_modules`, `bin`, `obj`, and `.env` files, among other exclusions. It rejects encrypted archives and links.
 
@@ -93,7 +93,11 @@ flowchart TD
     Gate -->|Approved| Merge["Local Git merge and verification"]
     Merge -->|Tasks remaining| Engine
     Merge -->|Scope complete| Release["Regression tests and service plan checks"]
-    Release -->|Approved| Runtime["Stage and Dev"]
+    Release -->|Approved| Runtime["Dev"]
+    Release -->|Verified| Versions["Application releases"]
+    Merge -->|Runnable and verified increment| Versions
+    Versions -->|Operator selects a version| Stage["Stage"]
+    Versions -->|Administrator selects a version| Prod["Prod"]
     State -.->|Sprint blocked| Fix["Self Fix monitor"]
     Fix -.->|Repair decision| Engine
     State -.-> Collector["Observability collector"]
@@ -108,7 +112,7 @@ The [interactive architecture guide](docs/architektura.html) maps the components
 2. **Implement.** Developers and Frontend Developers share up to five slots per project. Each implementation attempt has its own Git worktree. Handoff to QA frees a developer slot, while the files stay reserved through verification and integration.
 3. **Verify.** A single QA slot per project checks the criteria and records scenario results, including Playwright tests. The Reviewer independently evaluates the changes. When enabled, Code Quality interprets analysis results.
 4. **Release.** The Deployer prepares the service plan and scripts. After verification, the host starts the environments and checks HTTP readiness. The Log Analyst examines selected runtime events. Automatic runs stop short of production.
-5. **Resolve blockers.** Self Fix investigates factory failures and proposes fixes for verification. Application changes go to the Architect and BA.
+5. **Resolve blockers.** Self Fix investigates factory failures and proposes fixes for verification. The Architect decides how to repair a task and whether to resume the project. The BA decides business questions such as changes to user journeys or acceptance criteria. Technical retries, infrastructure and file ownership stay with the Architect.
 
 ### Planning large projects
 
@@ -182,7 +186,7 @@ For mail and payment integrations, agents check SDK versions and official APIs. 
 |---|---|---|
 | Business Analyst (BA) | [ba.md](factory/agents/ba.md) | Comparable products, users, value, MVP scope, sources, risks, and metrics |
 | Design System | [designsystem.md](factory/agents/designsystem.md) | Project-specific UI requirements, visual preferences, semantic colors, components, and accessibility |
-| Architect | [architect.md](factory/agents/architect.md) | Architecture and task dependency graph based on the goal and BA findings |
+| Architect | [architect.md](factory/agents/architect.md) | Technical decisions, task dependencies, scope of repairs and project resumption within approved requirements |
 | Developer | [developer.md](factory/agents/developer.md) | Backend, integration, and cross-cutting changes with tests |
 | Frontend Developer | [frontenddeveloper.md](factory/agents/frontenddeveloper.md) | React, TypeScript, reusable components, and responsive interfaces |
 | QA | [qa.md](factory/agents/qa.md) | Acceptance criteria, test execution, and defect reports |
@@ -264,7 +268,7 @@ For a previously completed project, stop any manually launched frontend or backe
 3. QA or Reviewer rejection opens a bug with specific feedback. The Developer keeps the previous code and tests. The default limit is **three attempts per task per sprint**.
 4. Unresolved quality issues produce `NeedsRework`. The host starts a `Correction` sprint, prioritizes bugs, and keeps accepted work. A Developer response of `blocked` also uses the attempt budget. Persistent blockers or denied scope requests can stop the sprint as `Blocked`.
 5. After all tasks pass, the host runs final regression tests. A failure opens a bug and a scoped task such as `repair-0001`. The next sprint takes it through implementation, tests, QA, review, and integration.
-6. Rejected deployment scripts or failed script checks go back to the Deployer in a new sprint. When all checks pass, the CLI starts Stage and Dev.
+6. Rejected deployment scripts or failed script checks go back to the Deployer in a new sprint. When all checks pass, the CLI starts Dev and leaves the selected Stage and Prod releases in place.
 
 By default, the next sprint starts automatically. With `maxSprints: null`, corrections can continue consuming tokens until completion, manual intervention, or a safety stop. Limit a single run to 1–20 sprints with `--max-sprints N`.
 
@@ -543,12 +547,12 @@ The host checks the response structure and cited record IDs. A ticket records a 
 
 With the CLI configured and `FACTORY_AUTO_RUNTIME_REPAIR=1`, the panel can start **paid correction sprints across all projects**. A completed project needs a LogAnalyst bug backed by current Dev session evidence. Routine warnings are insufficient.
 
-The panel reserves the project operation, requests shutdown of that Dev session, and waits for the lock. The factory reopens the related task, sends evidence to the Developer, runs QA and review, and publishes the approved version. The previous Stage remains available until publication. Manually stopped Dev sessions and blocked sprints stay stopped.
+The panel reserves the project operation, requests shutdown of that Dev session, and waits for the lock. The factory reopens the related task, sends evidence to the Developer, runs QA and review, and archives the approved version. Stage and Prod retain their selected releases. Manually stopped Dev sessions and blocked sprints stay stopped.
 
 Project controls show the ticket and repair stage. Use the resume repair action to retry a failed attempt. See the [control panel documentation](control-panel/README.md) for safeguards against duplicate agent runs.
 
 - For projects configured in `.factory/public-vite-build.json`, QA preview restores missing Vite dependencies and builds the frontend with its Dev path in the task copy before the first HTTP check.
-- If browsers keep sending old CRM cookies with `Path=/`, set `FACTORY_ISOLATE_CRM_COOKIES=CRM-v3` on the public router service. Use a comma-separated list of project IDs. The router separates `crm_session` and `crm_csrf` names across Dev, QA, and Stage for those projects. Users must sign in again there. Production stays unchanged.
+- If browsers keep sending old CRM cookies with `Path=/`, set `FACTORY_ISOLATE_CRM_COOKIES=CRM-v3` on the public router service. Use a comma-separated list of project IDs. The router separates `crm_session` and `crm_csrf` names across Dev, QA, and Stage for those projects. Users must sign in again there. The router separately scopes HttpOnly cookies for published releases.
 
 ## History and recovery
 
@@ -660,9 +664,9 @@ The host publishes Markdown and JSON views from the authoritative `.factory/stat
 
 ### Delete a project
 
-With project controls enabled, an administrator can open **Sterowanie → Usuń projekt** in the project view. Stop Dev and Stage and wait for pending jobs and sprints to finish. Enter the exact project ID, including capitalization, to confirm. If the project changes during confirmation, reopen the dialog and review it again.
+With project controls enabled, an administrator can open **Sterowanie → Usuń projekt** in the project view. Stop Dev, Stage and Prod and wait for pending jobs and sprints to finish. Enter the exact project ID, including capitalization, to confirm. If the project changes during confirmation, reopen the dialog and review it again.
 
-Deletion permanently removes the local project, its history, Dev and Stage files, and agent workspaces. External repositories, services and database volumes remain intact. Factory archives PostgreSQL credentials under `factory/.secrets/postgres/deleted/` so a new project cannot silently inherit them. Use a different project ID for a fresh database. If cleanup is incomplete, check the panel server logs for the directory under `factory/.deleting-*` that needs attention.
+Deletion permanently removes the local project, its history, Dev, Stage and Prod files, and agent workspaces. External repositories, services and database volumes remain intact. Factory archives PostgreSQL credentials under `factory/.secrets/postgres/deleted/` so a new project cannot silently inherit them. Use a different project ID for a fresh database. If cleanup is incomplete, check the panel server logs for the directory under `factory/.deleting-*` that needs attention.
 
 ### Local Git history and cleanup
 

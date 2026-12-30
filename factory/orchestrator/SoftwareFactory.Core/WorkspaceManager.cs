@@ -39,6 +39,11 @@ public sealed class WorkspaceManager(FactoryStore store)
     internal WorkspaceSnapshot CreateForInspection(string project, WorkItem task)
         => CreateSnapshot(project, task, null, null, null, true);
 
+    // Let the Architect inspect exactly what a retry would restore, including later,
+    // non-conflicting accepted changes, without creating a real task attempt.
+    internal WorkspaceSnapshot InspectRetry(string project, WorkItem task)
+        => CreateSnapshot(project, task, task.ReworkWorkspace ?? throw new InvalidDataException("Missing retry workspace."), null, null, true);
+
     public static bool IsReworkConflict(WorkItem task) =>
         !string.IsNullOrWhiteSpace(task.ReworkWorkspace) && task.Error is { } error
         && Regex.IsMatch(error, @"\ARework conflict: \S(?:[^\r\n]*\S)? changed in the accepted project\. Inspect the rejected workspace before retrying\.\z",
@@ -51,7 +56,7 @@ public sealed class WorkspaceManager(FactoryStore store)
     private WorkspaceSnapshot CreateSnapshot(string project, WorkItem task, string? reworkFrom,
         IReadOnlyDictionary<string, string?>? acceptedChanges, ProjectState? reconciliation, bool reviewOnly)
     {
-        var targetTask = reviewOnly && reconciliation is not null ? "self-fix-review" : task.Id;
+        var targetTask = reviewOnly && reworkFrom is not null ? "self-fix-review" : task.Id;
         var root = FactoryStore.SafePath(store.WorkspacePath(project, targetTask), $"attempt-{task.Attempts:D2}-{Guid.NewGuid():N}");
         var source = store.ProjectPath(project);
         var baseline = Hashes(source, SourcePolicy.CanVersion, default);
@@ -210,6 +215,10 @@ public sealed class WorkspaceManager(FactoryStore store)
     public static Dictionary<string, string> Hashes(string root) => Hashes(root, null, default);
 
     public static Dictionary<string, string> Hashes(string root, Func<string, bool>? include, CancellationToken ct)
+        => Hashes(root, include, ct, legacyBrowserData: false);
+
+    // Historical digests included browser data. Only the read-only compatibility check opts in.
+    internal static Dictionary<string, string> Hashes(string root, Func<string, bool>? include, CancellationToken ct, bool legacyBrowserData)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         void Walk(string directory)
@@ -223,7 +232,7 @@ public sealed class WorkspaceManager(FactoryStore store)
                 if (FactoryMetadata.IsSprintCommunicationPath(relative) || Path.GetFileName(entry).Equals(".git", StringComparison.OrdinalIgnoreCase)) continue;
                 if (Directory.Exists(entry))
                 {
-                    if (relative.Equals(BrowserDataDirectory, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!legacyBrowserData && relative.Equals(BrowserDataDirectory, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!IgnoredDirectories.Contains(Path.GetFileName(entry)) && relative is not ("docs/tasks" or "docs/sprints")) Walk(entry);
                 }
                 else

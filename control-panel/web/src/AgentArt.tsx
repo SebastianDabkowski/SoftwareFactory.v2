@@ -13,6 +13,8 @@ const palettes: Record<string, [string, string, string]> = {
   loganalyst: ['#d4def9', '#92a5d6', '#53649c'],
   codequality: ['#e7f8a5', '#a9db47', '#5a9329'],
   selffix: ['#ffcac7', '#fc797e', '#d52e51'],
+  devops: ['#c5fbff', '#50c7ca', '#0a7378'],
+  factorydeveloper: ['#ffedab', '#f4aa48', '#aa5416'],
 };
 
 export function FactoryMark() {
@@ -29,7 +31,7 @@ export function AgentAvatar({ role, working = false }: { role: string; working?:
   const [light, main, shade] = palettes[role] ?? palettes.developer;
   const shell = 'url(#' + id + '-shell)';
   const glass = 'url(#' + id + '-glass)';
-  const square = role === 'developer' || role === 'codequality' || role === 'architect';
+  const square = role === 'developer' || role === 'codequality' || role === 'architect' || role === 'factorydeveloper';
   const ears = role === 'frontenddeveloper' || role === 'reviewer';
   return <svg viewBox={working ? '-4 0 88 90' : '0 0 80 80'} className={'agent-avatar' + (working ? ' at-work' : '')} aria-hidden="true">
     <defs>
@@ -63,11 +65,14 @@ export function AgentAvatar({ role, working = false }: { role: string; working?:
           {role === 'frontenddeveloper' || role === 'qa'
             ? <path d="M25 42q5-9 10 0m10 0q5-9 10 0" fill="none"/>
             : role === 'developer' ? <path d="m26 37 6 4-6 4m19 0h8" fill="none"/>
+            : role === 'factorydeveloper' ? <path d="m31 37-5 4 5 4m18-8 5 4-5 4" fill="none"/>
             : <><rect x="28" y="36" width="3" height="7" rx="1.5"/><rect x="49" y="36" width="3" height="7" rx="1.5"/></>}
         </g>
         {role === 'reviewer' || role === 'ba' ? <path d="M20 38q0-7 10-7t10 7q0 11-10 11T20 38Zm20 0q0-7 10-7t10 7q0 11-10 11T40 38Z" stroke={main} strokeWidth="1.6" fill="none"/>
           : <path d="M37 48q3 3 6 0" stroke={light} strokeWidth="1.7" fill="none"/>}
         {role === 'selffix' && <path d="M40 17v7m-3.5-3.5h7" stroke="white" strokeWidth="3"/>}
+        {role === 'devops' && <path d="M30 21h5l2-4 4 8 3-4h6" stroke={shade} strokeWidth="2" fill="none"/>}
+        {role === 'factorydeveloper' && <path d="M33 15v7m7-9v9m7-7v7" stroke={shade} strokeWidth="2.5"/>}
         {role === 'designsystem' && <g stroke={shade} strokeWidth=".8">
           <circle cx="33" cy="21" r="3" fill="#ffb6a2"/><circle cx="40" cy="21" r="3" fill="#ffe395"/><circle cx="47" cy="21" r="3" fill="#74ffe4"/>
         </g>}

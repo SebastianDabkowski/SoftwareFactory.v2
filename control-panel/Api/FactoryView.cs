@@ -17,7 +17,9 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         new(AgentRole.Deployer, "Deployer", "Przygotowanie uruchomienia aplikacji"),
         new(AgentRole.LogAnalyst, "LogAnalyst", "Analiza logów działającej aplikacji"),
         new(AgentRole.CodeQuality, "CodeQuality", "Analiza jakości kodu, kompilacji, testów i zależności"),
-        new(AgentRole.SelfFix, "Self Fix", "Diagnoza i naprawa błędów fabryki")
+        new(AgentRole.SelfFix, "Self Fix", "Diagnoza i naprawa błędów fabryki"),
+        new(AgentRole.DevOps, "DevOps", "Diagnoza infrastruktury, konfiguracji usług i izolacji środowisk testowych"),
+        new(AgentRole.FactoryDeveloper, "Factory Developer", "Poprawki silnika fabryki, orkiestracji agentów i mechanizmów weryfikacji")
     ];
 
     public async Task<object> OverviewAsync(bool controlsEnabled, CancellationToken ct)
@@ -31,6 +33,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         var messages = new List<AgentCommunication>();
         var observed = new Dictionary<AgentRole, AgentModelObservation>();
         var unavailable = new List<string>();
+        var selfFixHistory = ReadSelfFixHistory();
         var now = DateTimeOffset.UtcNow;
         var options = Json.Parse<FactoryOptions>(await File.ReadAllTextAsync(FactoryStore.SafePath(store.Root, "factory.json"), ct));
         foreach (var dir in Directory.EnumerateDirectories(FactoryStore.SafePath(store.Root, "projects")).Order(StringComparer.OrdinalIgnoreCase))
@@ -42,10 +45,15 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
                 FactoryStore.ValidateId(name);
                 if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) continue;
                 var state = store.Load(name);
-                var (usage, partialUsage, models) = await usageReader.ReadTotalsAsync(name, ct);
+                var (usage, partialUsage, models, lastActivity) = await usageReader.ReadTotalsAsync(name, ct);
                 foreach (var (role, model) in models)
                     if (!observed.TryGetValue(role, out var previous) || model.At > previous.At) observed[role] = model;
-                var project = Summarize(state, usage, partialUsage, ArchivedSprintNames(name));
+                // Repair agents keep their history outside the project journal. A monitor poll is not a repair.
+                var lastRepair = selfFixHistory.Where(entry => entry.Project == name).Max(entry => (DateTimeOffset?)entry.At);
+                var project = Summarize(state, usage, partialUsage, ArchivedSprintNames(name)) with
+                {
+                    LastAgentActivityAt = lastActivity is null || lastRepair > lastActivity ? lastRepair : lastActivity
+                };
                 progress[name] = ProjectBoard.Progress(store, state);
                 projects.Add(project);
                 await ReadCommunicationsAsync(name, messages, ct);
@@ -67,7 +75,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             factoryUsagePartial = unavailable.Count > 0 || projects.Any(project => project.UsagePartial),
             communications = messages.OrderByDescending(message => message.At).Take(CommunicationLimit),
             selfFix = ReadSelfFixStatus(),
-            selfFixHistoryCount = ReadSelfFixHistory().Length,
+            selfFixHistoryCount = selfFixHistory.Length,
             agents = Roles.Select(role => new
             {
                 role.Id, role.Name, role.Description,
@@ -81,7 +89,7 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
     private static SelfFixStatus? ReadSelfFixStatus()
     {
         var path = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATUS_PATH")
-            ?? "/var/lib/softwarefactory-self-fix/status.json";
+            ?? Path.Combine(SelfFixDirectory, "status.json");
         try
         {
             using var stream = File.OpenRead(path);
@@ -94,12 +102,14 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         }
     }
 
+    private static string SelfFixDirectory => Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATE")
+        ?? "/var/lib/softwarefactory-self-fix";
+
     internal static SelfFixHistoryEntry[] ReadSelfFixHistory()
     {
-        var directory = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATE") ?? "/var/lib/softwarefactory-self-fix";
         try
         {
-            using var stream = File.OpenRead(FactoryStore.SafePath(directory, "history.json"));
+            using var stream = File.OpenRead(FactoryStore.SafePath(SelfFixDirectory, "history.json"));
             // History can include a diagnosis and a repair plan for each of the 60 incidents.
             if (stream.Length > 2 * 1024 * 1024) return [];
             return JsonSerializer.Deserialize<SelfFixHistoryEntry[]>(stream, Json.Options) ?? [];
@@ -112,10 +122,11 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
 
     internal sealed record SelfFixHistoryEntry(DateTimeOffset At, string Project, string Sprint, string Task,
         int Attempts, string Outcome, string Summary, string[] Files, string? Problem = null,
-        string? Diagnosis = null, string? Plan = null, string? Owner = null);
+        string? Diagnosis = null, string? Plan = null, string? Owner = null, string? Agent = null);
 
     private sealed record SelfFixStatus(string Phase, string Mode, DateTimeOffset UpdatedAt, DateTimeOffset? CheckedAt,
-        DateTimeOffset? NextCheckAt, string? Outcome, string? Project, string? Sprint, string? Task, string? Category);
+        DateTimeOffset? NextCheckAt, string? Outcome, string? Project, string? Sprint, string? Task, string? Category,
+        string? Agent = null);
 
     public async Task<object> ProjectAsync(string name, CancellationToken ct)
     {
@@ -129,11 +140,18 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
         { feedbackError = "Nie można teraz odczytać skrzynki zgłoszeń. Sprawdź plik docs/feedback.md."; }
         var usage = await usageReader.ReadAsync(state, ct);
-        var board = ProjectBoard.Build(state, submissions, usage.Tasks, usage.Bugs);
-        StageRuntimeState? stage = null;
-        try { stage = new StageRuntimeStateStore(store).Read(name); }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
-        var stageAlive = stage is not null && RuntimeControl.SupervisorAlive(stage.Runtime);
+        var board = ProjectBoard.Build(state, submissions, usage.Tasks, usage.Bugs, usage.Timing.ByTask);
+        object? RuntimeFor(FactoryEnvironment target)
+        {
+            try
+            {
+                var runtime = new StageRuntimeStateStore(store, target).Read(name)?.Runtime;
+                return runtime is null ? null : new { runtime.Status, alive = RuntimeControl.SupervisorAlive(runtime),
+                    runtime.Version, runtime.ReleaseId, error = FactoryDiagnostics.Clip(runtime.Error) };
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { return null; }
+        }
         string? publicAppOrigin = null;
         try
         {
@@ -152,13 +170,22 @@ internal sealed class FactoryView(FactoryStore store, ILogger<FactoryView> log, 
             architecture = ArchitectureDashboard.Read(store.ProjectPath(name), state.CodeQuality),
             fitness = FitnessEngine.Read(store.ProjectPath(name), state),
             publicAppOrigin, stagePlanError = FactoryDiagnostics.Clip(state.StagePlanError),
-            stageRuntime = stage is null ? null : new { stage.Runtime.Status, alive = stageAlive, stage.Runtime.Version, stage.Runtime.Error },
+            stageRuntime = RuntimeFor(FactoryEnvironment.Stage), productionRuntime = RuntimeFor(FactoryEnvironment.Production),
+            releases = StageReleaseSnapshots.List(store, state),
+            releaseError = state.Sprints.LastOrDefault(s => s.Status == SprintStatus.Completed)?.ReleaseError,
             stagePlan = state.Deployment.Plan?.StageServices?.Select(s => new { s.Name, executable = s.Command.FileName, s.Command.WorkingDirectory, s.HealthUrl, s.ProxyHealthUrl }),
             testReport = await ProjectTestReport.BuildAsync(store, state, ct),
             usage = new { usage.Total, usage.Other, usage.Partial, usage.Timing },
             decisions = usage.Decisions,
             domainGlossary = DomainGlossary.Read(store.ProjectPath(name)),
             board = new { board.Cards, board.Tasks, board.Bugs }, board.Submissions, board.Needs,
+            reviewBacklog = (state.Plan?.Tasks ?? []).SelectMany(task => task.DeferredFindings.Select(item => new
+            {
+                taskId = task.Id, item.Id, item.At, item.Attempt, author = item.Author.ToString(),
+                item.Finding.Severity, item.Finding.Scope, item.Finding.Criterion,
+                summary = FactoryDiagnostics.Clip(item.Finding.Summary),
+                evidence = FactoryDiagnostics.Clip(item.Finding.Evidence)
+            })).OrderByDescending(item => item.At),
             bugs = state.Bugs.Where(b => bugIds.Contains(b.Id)).Select(b => new { b.Id, b.Title, description = FactoryDiagnostics.Clip(b.Description) }),
             sprints = state.Sprints.OrderByDescending(s => s.Number).Select(sprint => new
             {
@@ -286,4 +313,4 @@ internal sealed record RuntimeLink(string Kind, string? Name, string Url);
 internal sealed record RuntimeSummary(RuntimeStatus Status, bool SupervisorAlive, string? Version, List<string> Urls, IReadOnlyList<RuntimeLink> Links, string? Error);
 internal sealed record ProjectSummary(string Name, string DisplayName, ProjectStatus Status, DateTimeOffset UpdatedAt, int SprintCount, string? ActiveSprintId,
     SprintSummary? LatestSprint, string? Version, int OpenBugs, int TaskCount, int BugCount, UsageTotals Usage, bool UsagePartial,
-    bool CanLaunch, string Lock, RuntimeSummary Runtime, bool AwaitingDesign);
+    bool CanLaunch, string Lock, RuntimeSummary Runtime, bool AwaitingDesign, DateTimeOffset? LastAgentActivityAt = null);

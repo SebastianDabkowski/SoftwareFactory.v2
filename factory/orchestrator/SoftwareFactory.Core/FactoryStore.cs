@@ -68,12 +68,16 @@ public sealed partial class FactoryStore(string root)
     }
 
     /// <summary>Separate exclusive lease for the stage supervisor; it does not protect project state writes.</summary>
-    public FileStream LockStageRuntime(string name)
+    public FileStream LockStageRuntime(string name) => LockRelease(name, FactoryEnvironment.Stage);
+
+    // Promotion and stop serialize per target, separately from its long-lived supervisor lease.
+    public FileStream LockRelease(string name, FactoryEnvironment environment, bool operation = false)
     {
         using var guard = HoldProjectPath(name);
-        var path = SafePath(ProjectPath(name), ".factory/stage-runtime.lock");
+        var key = environment.Key();
+        var path = SafePath(ProjectPath(name), $".factory/{key}-{(operation ? "operation" : "runtime")}.lock");
         try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-        catch (IOException ex) { throw new IOException($"The stage runtime for project '{name}' is already locked.", ex); }
+        catch (IOException ex) { throw new IOException($"The {key} runtime for project '{name}' is already locked.", ex); }
     }
 
     public const string GoalTemplate = """

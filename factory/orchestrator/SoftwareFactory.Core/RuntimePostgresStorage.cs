@@ -19,10 +19,10 @@ internal sealed record RuntimePostgresStorage(string Volume, int MajorVersion, s
     {
         var root = store.ProjectPath(project);
         var directory = FactoryStore.SafePath(store.Root, ".secrets/postgres");
-        if (environment is not (FactoryEnvironment.Dev or FactoryEnvironment.Stage)) throw new ArgumentOutOfRangeException(nameof(environment));
-        var suffix = environment == FactoryEnvironment.Stage ? ".stage" : "";
+        var scope = environment == FactoryEnvironment.Dev ? "" : "/" + environment.Key();
+        var suffix = scope.Replace('/', '.');
         var path = FactoryStore.SafePath(store.Root, $".secrets/postgres/{project}{suffix}.bin");
-        var entropy = Encoding.UTF8.GetBytes("SoftwareFactory.v2/Postgres/" + project.ToUpperInvariant() + (environment == FactoryEnvironment.Stage ? "/STAGE" : ""));
+        var entropy = Encoding.UTF8.GetBytes("SoftwareFactory.v2/Postgres/" + project.ToUpperInvariant() + scope.ToUpperInvariant());
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
         else
         {
@@ -39,7 +39,7 @@ internal sealed record RuntimePostgresStorage(string Volume, int MajorVersion, s
             return storage;
         }
 
-        var identity = (OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root) + (environment == FactoryEnvironment.Stage ? "/stage" : "");
+        var identity = (OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root) + scope;
         var volume = Prefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..32].ToLowerInvariant();
         var previous = await InspectAsync(volume);
         if (previous.ExitCode == 0)

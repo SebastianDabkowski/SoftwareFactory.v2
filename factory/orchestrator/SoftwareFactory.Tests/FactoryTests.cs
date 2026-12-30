@@ -303,6 +303,8 @@ public sealed class FactoryTests
         f.Agents.OnRun = request =>
         {
             if (request.Role != implementer) return Task.FromResult(f.Agents.Default(request));
+            Assert.Contains("only checks on that future preview remain, return status=complete, approved=false, messages=[]", request.Prompt);
+            Assert.Contains("Return status=blocked for a genuine unresolved implementation, local verification or authorization blocker.", request.Prompt);
             var file = FactoryStore.SafePath(request.WorkingDirectory, fixture);
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             File.WriteAllText(file, "export const App = () => <main>Ready</main>;");
@@ -740,7 +742,7 @@ public sealed class FactoryTests
         var all = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), EventJournal.MessagesFile))
             .Select(l => Json.Parse<TeamMessage>(Json.Parse<System.Text.Json.Nodes.JsonObject>(l)["data"]!.ToJsonString())).ToArray();
         var messages = all.Where(m => m.Purpose != "business-decision").ToArray();
-        Assert.Equal(4, all.Count(m => m.Purpose == "business-decision")); // planning and the developer's question
+        Assert.Equal(2, all.Count(m => m.Purpose == "business-decision")); // project planning only
         Assert.Equal(4, messages.Length); // question, reply, Developer → QA, QA → Reviewer; no delivery duplicates
         Assert.Equal((AgentRole.Developer, AgentRole.Architect), (messages[0].From, messages[0].To));
         Assert.Equal((AgentRole.Architect, AgentRole.Developer), (messages[1].From, messages[1].To));

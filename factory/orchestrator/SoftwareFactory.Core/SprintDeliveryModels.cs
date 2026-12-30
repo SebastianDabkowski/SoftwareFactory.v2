@@ -34,6 +34,8 @@ public enum WorkPhase { ReadyToTest, Testing }
 public sealed class TaskExecution
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ReviewCheckpoint? Checkpoint { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public WorkPhase? Phase { get; set; }
     public string? DeveloperSummary { get; set; }
     public string? QaSummary { get; set; }

@@ -7,7 +7,7 @@ const stages = [
   { title: 'Realizacja', roles: ['developer', 'frontenddeveloper'] },
   { title: 'Weryfikacja', roles: ['qa', 'reviewer'] },
   { title: 'Wydanie', roles: ['codequality', 'deployer'] },
-  { title: 'Utrzymanie', roles: ['loganalyst', 'selffix'] },
+  { title: 'Utrzymanie', roles: ['loganalyst'] },
 ];
 const order = ['architect', ...stages.flatMap(stage => stage.roles)];
 const messageKey = (item: Communication) => item.project + '/' + item.id;
@@ -58,7 +58,7 @@ function layout(width: number, architectBusy: boolean) {
       links.push([start, [(x + center) / 2, start[1]], [x, start[1] + 8], anchor]);
     }
     roles.forEach((role, row) => {
-      const dx = (row ? 1 : -1) * (vertical ? width * .24 : column * .23);
+      const dx = roles.length === 1 ? 0 : (row ? 1 : -1) * (vertical ? width * .24 : column * .23);
       const at: Point = stacked ? [x, y + 80 + row * 130] : [x + dx, y + (vertical ? 66 : 108)];
       positions[role] = at;
       // In the stacked layout the second wire goes around the first avatar and its label.

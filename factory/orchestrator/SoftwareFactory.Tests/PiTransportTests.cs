@@ -57,6 +57,83 @@ public sealed class PiTransportTests
         Assert.DoesNotContain(rows, row => row.Contains("agent.rate_limit.retry"));
     }
 
+    [Fact]
+    public async Task UsageLimitWakesOnlyTheRequestedWaitAndRenewsItOnAnotherRejection()
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions
+        {
+            PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 15
+        }, f.Store);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var run = runner.RunAsync(Request(f, "usage-limit-delayed"), journal, deadline.Token);
+        var log = Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl");
+        var waits = new List<string>();
+        try
+        {
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                JsonNode? data = null;
+                while (data is null)
+                {
+                    if (run.IsCompleted) throw new InvalidOperationException((await run).Summary);
+                    await Task.Delay(50, deadline.Token);
+                    if (!File.Exists(log)) continue;
+                    using var reader = new StreamReader(File.Open(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                    while (await reader.ReadLineAsync() is { } line)
+                    {
+                        if (!line.EndsWith('}')) continue;
+                        var entry = JsonNode.Parse(line)!;
+                        if ((string?)entry["kind"] == "agent.usage_limit.retry" && (int?)entry["data"]?["retry"] == attempt)
+                            data = entry["data"];
+                    }
+                }
+                Assert.Equal(1800, (double)data["delaySeconds"]!);
+                var id = (string)data["waitId"]!;
+                Assert.DoesNotContain(id, waits);
+                Assert.False(UsageLimitWait.TryResume(f.Store, "proj2", id));
+                Assert.False(UsageLimitWait.TryResume(f.Store, "proj1", "../" + id));
+                foreach (var old in waits) Assert.False(UsageLimitWait.TryResume(f.Store, "proj1", old));
+                waits.Add(id);
+                Assert.True(UsageLimitWait.TryResume(f.Store, "proj1", id));
+                Assert.False(UsageLimitWait.TryResume(f.Store, "proj1", id));
+            }
+            Assert.Equal("Resumed after usage limit", (await run).Summary);
+            var events = File.ReadLines(log).Select(line => JsonNode.Parse(line)!)
+                .Where(e => (string?)e["kind"] == "agent.usage_limit.resumed").ToList();
+            Assert.Equal(waits, events.Select(e => (string)e["data"]!["waitId"]!));
+            Assert.All(events, e => Assert.True((bool)e["data"]!["manual"]!));
+        }
+        finally
+        {
+            await deadline.CancelAsync();
+            try { await run; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task UsageLimitTimeoutAndCancellationLeaveNoResumableWait()
+    {
+        using var f = new Fixture();
+        var project = f.Store.ProjectPath("proj1");
+        using var cancelled = new CancellationTokenSource();
+        using (var first = UsageLimitWait.Create(project))
+        using (var second = UsageLimitWait.Create(project))
+        {
+            Assert.True(UsageLimitWait.TryResume(f.Store, "proj1", second.Id));
+            Assert.False(await first.WaitAsync(TimeSpan.FromMilliseconds(20), default));
+            Assert.True(await second.WaitAsync(TimeSpan.FromSeconds(1), default));
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromMinutes(30), cancelled.Token));
+        }
+        var directory = Path.Combine(project, ".factory", "usage-waits");
+        Assert.Empty(Directory.GetFiles(directory));
+        var stale = Guid.NewGuid().ToString("N");
+        File.WriteAllText(Path.Combine(directory, stale), "");
+        Assert.False(UsageLimitWait.TryResume(f.Store, "proj1", stale));
+    }
+
     [Theory]
     [InlineData("rate-success", true)]
     [InlineData("rate-exhausted", false)]
@@ -109,6 +186,75 @@ public sealed class PiTransportTests
             Assert.NotNull(data["retryAt"]);
         }
         Assert.Equal(succeeds ? 1 : 0, events.Count(row => (string?)row["kind"] == "agent.rate_limit.recovered"));
+    }
+
+    [Theory]
+    [InlineData("TypeError: fetch failed", true)]
+    [InlineData("Codex error: fetch failed: connect ETIMEDOUT", true)]
+    [InlineData("socket hang up", true)]
+    [InlineData("fetch failed: getaddrinfo EAI_AGAIN example.test", true)]
+    [InlineData("fetch failed: UND_ERR_CONNECT_TIMEOUT", true)]
+    [InlineData("fetch failed: ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE", true)]
+    [InlineData("fetch failed: 401 unauthorized", false)]
+    [InlineData("fetch failed: invalid API key", false)]
+    [InlineData("fetch failed: unable to verify the first certificate (ECONNRESET)", false)]
+    [InlineData("fetch failed: ERR_TLS_CERT_ALTNAME_INVALID", false)]
+    [InlineData("fetch failed: unsupported protocol", false)]
+    [InlineData("Codex error: The usage limit has been reached", false)]
+    [InlineData("Failed to parse schema", false)]
+    public void TransportRetryRequiresTransientProviderError(string error, bool retry) =>
+        Assert.Equal(retry, PiAgentRunner.IsTransientTransportError(error));
+
+    [Theory]
+    [InlineData("transport-success", null, 2)]
+    [InlineData("transport-exhausted", "ECONNRESET", 3)]
+    [InlineData("transport-mixed", "ECONNRESET", 2)]
+    [InlineData("transport-certificate", "CERT_HAS_EXPIRED", 0)]
+    [InlineData("transport-aborted", "handshake failure", 0)]
+    public async Task TransportFailureContinuesQaInTheSameSessionWithBoundedRetries(string prompt, string? error, int transportRetries)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = new PiAgentRunner(new FactoryOptions
+        {
+            PiCliPath = Path.Combine(AppContext.BaseDirectory, "FakePi.mjs"), AgentTimeoutSeconds = 15
+        }, rateLimitDelay: TimeSpan.FromMilliseconds(10), transportRetryDelay: TimeSpan.FromMilliseconds(10));
+        var request = new AgentRequest(AgentRole.Qa, "task-135", f.Store.ProjectPath("proj1"), "Test instructions", prompt);
+        if (error is null)
+            Assert.Equal("Resumed after connection failure", (await runner.RunAsync(request, journal, default)).Summary);
+        else
+            Assert.Contains(error, (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(request, journal, default))).Message);
+        var events = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")).Select(Json.Parse<JsonObject>).ToArray();
+        var retries = events.Where(row => (string?)row["kind"] is "agent.transport.retry" or "agent.rate_limit.retry").ToArray();
+        Assert.Equal(transportRetries + (prompt == "transport-mixed" ? 1 : 0), retries.Length);
+        Assert.Equal(transportRetries, retries.Count(row => (string?)row["kind"] == "agent.transport.retry"));
+        Assert.Equal(transportRetries, events.Count(row => (string?)row["kind"] == "agent.transport.resumed"));
+        Assert.Equal(error is null ? 1 : 0, events.Count(row => (string?)row["kind"] == "agent.transport.recovered"));
+        for (var i = 0; i < retries.Length; i++)
+        {
+            var data = retries[i]["data"]!;
+            Assert.Equal(i + 1, (int?)data["retry"]);
+            Assert.Equal(3, (int?)data["maxRetries"]);
+            Assert.NotNull(data["retryAt"]);
+            Assert.Equal(prompt == "transport-mixed" && i == 1 ? "rateLimit" : "transport", (string?)data["reason"]);
+            Assert.DoesNotContain("fetch failed", data.ToJsonString());
+        }
+    }
+
+    [Fact]
+    public async Task CancellationStopsTransportRetryBeforeNextPrompt()
+    {
+        using var f = new Fixture();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"), line =>
+        {
+            if (line.Contains("agent.transport.retry")) cancellation.Cancel();
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Runner().RunAsync(Request(f, "transport-success"), journal, cancellation.Token));
+        var events = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")).Select(Json.Parse<JsonObject>).ToArray();
+        var first = Assert.Single(events, row => (string?)row["kind"] == "agent.transport.retry");
+        Assert.Equal(5, (double?)first["data"]?["delaySeconds"]);
+        Assert.DoesNotContain(events, row => (string?)row["kind"] == "agent.transport.resumed");
     }
 
     [Fact]

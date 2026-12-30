@@ -140,6 +140,9 @@
 .kanban-timing > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 4px; }
 .kanban-timing > div + div dt { padding-left: 19px; }
 .kanban-timing dd { margin: 0; color: var(--ink); font-variant-numeric: tabular-nums; }
+.kanban-timing div:first-child dd { font-weight: 650; color: var(--accent); }
+.kanban-card-fields .kanban-partial dt, .kanban-timing .kanban-partial dt { color: var(--warning); }
+.ticket-overview dt svg { vertical-align: middle; margin-right: 4px; }
 .kanban-card-usage { margin-top: 8px; }
 .kanban .usage-summary { display: flex; flex-wrap: wrap; gap: 1px 6px; justify-content: space-between; }
 .kanban .usage-summary > span:first-child::after { content: none; }

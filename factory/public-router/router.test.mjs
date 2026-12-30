@@ -163,6 +163,36 @@ test('routes dev and stage HTML and API through a declared browser service with 
   } finally { await Promise.all([close(router), close(app)]); await rm(root, { recursive: true, force: true }); }
 });
 
+test('pinned Stage and Prod keep their mounts and separate sessions while Dev is being rebuilt', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-releases-'));
+  const app = http.createServer((req, res) => {
+    res.setHeader('Set-Cookie', 'session=new; Path=/; HttpOnly; Secure; SameSite=Lax');
+    res.end(req.url + '|' + (req.headers.cookie ?? ''));
+  });
+  const origin = 'http://127.0.0.1:' + await listen(app);
+  const router = createRouter({ root, isAlive: async () => true });
+  const base = 'http://127.0.0.1:' + await listen(router) + '/app/Test/';
+  const dir = path.join(root, 'projects', 'Test', '.factory');
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'state.json'), '{');
+    for (const target of ['stage', 'production']) {
+      const mount = target === 'stage' ? '/app/Test/stage/' : '/app/Test/';
+      const service = { name: 'web', browserEntryPoint: true, healthUrl: origin + mount, proxyHealthUrl: origin + mount + 'api/health' };
+      await writeFile(path.join(dir, target + '-runtime.json'), JSON.stringify({ project: 'Test',
+        runtime: { releaseId: 'a'.repeat(32), status: 'running', urls: [service.healthUrl], publicBasePath: mount }, services: [service] }));
+    }
+    const prod = await fetch(base + 'assets/app.js');
+    assert.equal(await prod.text(), '/app/Test/assets/app.js|');
+    const cookie = prod.headers.getSetCookie()[0].split(';')[0];
+    assert.match(cookie, /^sfr\.[a-f0-9]+\.production\.session=new$/);
+    const headers = { cookie };
+    assert.equal(await (await fetch(base + 'api/health', { headers })).text(), '/app/Test/api/health|session=new');
+    assert.equal(await (await fetch(base + 'stage/api/health', { headers })).text(), '/app/Test/stage/api/health|');
+    assert.equal((await fetch(base + 'dev/')).status, 503);
+  } finally { await Promise.all([close(router), close(app)]); await rm(root, { recursive: true, force: true }); }
+});
+
 test('proxies the Vite WebSocket only to the active dev frontend', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'public-router-ws-'));
   const front = http.createServer((req, res) => res.writeHead(200).end('http'));

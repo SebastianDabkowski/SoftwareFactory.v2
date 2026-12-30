@@ -72,10 +72,15 @@ public sealed partial class FactoryOrchestrator
             var done = state.Plan.Tasks.Where(t => t.Status == WorkStatus.Done).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
             // A Self Fix application finding requires a technical decision before the developer
             // can repair the existing task. It must not be reduced to a QA-only checkpoint retry.
-            var readyRepairs = state.Plan.Tasks.Where(t => SelfFixAssignment(t) is not null && t.DependsOn.All(done.Contains))
+            var readyRepairs = state.Plan.Tasks.Where(t => t.DependsOn.All(done.Contains)
+                    && (SelfFixAssignment(t) is not null || authorizedRetries.Contains(t.Id) && QaPreviewPolicy.CanVerifyIntegrations(store, state, t)))
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyQa = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.DependsOn.All(done.Contains)
-                    && (HasQaDockerResumeCheckpoint(project, t) || QaPreviewPolicy.CanRecheck(store, project, t)))
+                    && (HasQaDockerResumeCheckpoint(project, t) || QaPreviewPolicy.CanRecheck(store, project, t)
+                        || ReviewCheckpoint.LegacyQaFailure(store, project, t)
+                        || (t.FailureKind == FailureKind.Infrastructure && t.Execution.Checkpoint is { } point
+                            && point.Attempt == t.Attempts && point.Workspace == t.ReworkWorkspace
+                            && PiAgentRunner.IsTransientTransportError(t.Error ?? ""))))
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyInterrupted = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.FailureKind == FailureKind.Interrupted
                     && t.DependsOn.All(done.Contains)).Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
@@ -89,7 +94,7 @@ public sealed partial class FactoryOrchestrator
                 ? (new SprintProposal
                 {
                     TaskIds = readyRepairs,
-                    Goal = $"Naprawa aplikacji zgłoszona przez Self Fix dla {string.Join(", ", readyRepairs)}.",
+                    Goal = $"Weryfikacja i naprawa po decyzji Architekta dla {string.Join(", ", readyRepairs)}.",
                     DemoSteps = ["Odtwórz zgłoszone błędy i sprawdź kryteria akceptacji po poprawce."]
                 }, null)
                 : readyQa.Count > 0
@@ -118,7 +123,12 @@ public sealed partial class FactoryOrchestrator
             // Refinement may have added the project's first frontend task from owner feedback.
             if (state.Plan.Tasks.Any(t => selected.Contains(t.Id) && HasFrontend(t))
                 && !await EnsureDesignAsync(state, journal, retryInterrupted, ct)) return state;
-            await ApproveSelfFixRepairsAsync(state, state.Plan.Tasks.Where(t => selected.Contains(t.Id)), journal, ct);
+            // These shortcuts have no sprint refinement. Keep the saved work and ask the
+            // Architect for the resume decision that refinement would otherwise provide.
+            if (automaticDeploymentRecovery || readyRepairs.Count == 0 && (readyQa.Count > 0 || readyInterrupted.Count > 0))
+                await ApproveScheduledRecoveryAsync(state, selected, automaticDeploymentRecovery, journal, ct);
+            else
+                await ApproveSelfFixRepairsAsync(state, state.Plan.Tasks.Where(t => selected.Contains(t.Id)), journal, ct);
             var sprint = SprintPlanner.Begin(state, selected);
             sprint.AutomaticDeploymentRecovery = automaticDeploymentRecovery;
             sprint.Goal = proposal.Goal;
@@ -150,6 +160,7 @@ public sealed partial class FactoryOrchestrator
                     state.Error = null;
                     SprintPlanner.Finish(state, sprint, SprintStatus.Completed, "MVP, final regression and local deployment preparation accepted.");
                     store.Save(state);
+                    await ArchiveReleaseAsync(state, sprint, journal, ct);
                     await journal.AppendAsync("sprint.completed", "sprint", "orchestrator", sprint);
                     journal.SprintId = null;
                     if (!automaticDeploymentRecovery && new FeedbackInbox(store).HasUnread(state)) continue; // notes appended while agents worked enter the next sprint immediately
@@ -182,6 +193,8 @@ public sealed partial class FactoryOrchestrator
                     SprintPlanner.Finish(state, sprint, SprintStatus.NeedsRework, "Quality defects remain; open bugs and unfinished MVP work move to the next sprint.");
                 }
                 store.Save(state);
+                if (sprint.Status == SprintStatus.Completed)
+                    await ArchiveReleaseAsync(state, sprint, journal, ct);
                 await journal.AppendAsync(sprint.Status == SprintStatus.Completed ? "sprint.completed" : "sprint.needsrework", "sprint", "orchestrator", sprint);
             }
             catch (RevisionRequiredException ex)
@@ -211,13 +224,17 @@ public sealed partial class FactoryOrchestrator
                         throw;
                     }
                 }
-                SprintPlanner.Finish(state, sprint, SprintStatus.NeedsRework,
-                    phase == "implementation" ? "Final regression failed; a dedicated repair task and bug enter the next sprint."
-                        : "Deployment quality gate rejected the result; its bug enters the next correction sprint.");
+                var launchRepair = phase == "deployment" ? DeploymentRegressionRecovery.TryRoute(store, state) : null;
+                var summary = phase == "implementation" ? "Final regression failed; a dedicated repair task and bug enter the next sprint."
+                    : "Deployment quality gate rejected the result; its bug enters the next correction sprint.";
+                SprintPlanner.Finish(state, sprint, SprintStatus.NeedsRework, launchRepair?.Summary ?? summary);
                 state.Status = ProjectStatus.Blocked;
-                state.Error = ex.Message;
+                state.Error = launchRepair?.Summary ?? ex.Message;
                 store.Save(state);
+                if (launchRepair is not null)
+                    await journal.AppendAsync("deployment.regression.routed", "deployment", "orchestrator", launchRepair);
                 await journal.AppendAsync("sprint.needsrework", "sprint", "orchestrator", sprint);
+                if (launchRepair is not null) continue;
                 if (phase == "deployment" && ex.ReportedBy == AgentRole.Reviewer
                     && state.Deployment.IdenticalReviewRejections >= 2)
                 {

@@ -118,24 +118,32 @@ internal sealed class AgentEvalDashboard(FactoryStore store) : IDisposable
                 catch (ArgumentException) { /* Not a project. */ }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { partial = true; }
             }
-            if (model is null && (role is null or nameof(AgentRole.SelfFix)))
+            if (model is null && (role is null or nameof(AgentRole.SelfFix) or nameof(AgentRole.DevOps) or nameof(AgentRole.FactoryDeveloper)))
             {
                 var history = FactoryView.ReadSelfFixHistory();
                 partial |= history.Length >= 60; // The Python monitor retains only the last 60 interventions.
-                foreach (var entry in history.DistinctBy(e => (e?.Project, e?.Sprint, e?.Task, e?.Attempts, e?.Outcome, e?.At)))
+                foreach (var entry in history.DistinctBy(e => (e?.Project, e?.Sprint, e?.Task, e?.Attempts, e?.Outcome, e?.At, e?.Agent)))
                 {
                     if (entry is null || !projects.Contains(entry.Project) || !IsSlug(entry.Task)) continue;
+                    var repairRole = entry.Agent switch
+                    {
+                        null or "selffix" => nameof(AgentRole.SelfFix), // Older history predates specialists.
+                        "devops" => nameof(AgentRole.DevOps),
+                        "factorydeveloper" => nameof(AgentRole.FactoryDeveloper),
+                        _ => null
+                    };
+                    if (repairRole is null) continue;
                     var (outcome, label) = entry.Outcome switch
                     {
                         "verified" => ("pass", "Poprawka przeszła weryfikację"),
                         "awaitingRouterApproval" => ("pass", "Testy routera przeszły, trwa oczekiwanie na akceptację"),
-                        "failed" => ("error", "Przebieg Self Fix zakończył się błędem"),
+                        "failed" => ("error", "Próba naprawy zakończyła się błędem"),
                         "noChange" => ("skip", "Brak zmiany do weryfikacji"),
                         _ => (null, null)
                     };
                     if (outcome is not null && label is not null)
-                        Include(new($"self-fix-{entry.At.UtcTicks}-{entry.Task}-{entry.Attempts}-{entry.Outcome}",
-                            entry.At, entry.Project, nameof(AgentRole.SelfFix), entry.Task, "self-fix-validation",
+                        Include(new($"self-fix-{repairRole}-{entry.At.UtcTicks}-{entry.Project}-{entry.Task}-{entry.Attempts}-{entry.Outcome}",
+                            entry.At, entry.Project, repairRole, entry.Task, "self-fix-validation",
                             outcome, [new(label, outcome == "pass")], null));
                 }
             }

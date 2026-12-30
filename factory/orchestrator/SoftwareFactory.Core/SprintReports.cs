@@ -5,10 +5,12 @@ namespace SoftwareFactory.Core;
 
 public static class SprintReports
 {
-    public static string SourceFingerprint(string root)
+    public static string SourceFingerprint(string root) =>
+        SourceFingerprint(root, File.Exists(FactoryStore.SafePath(root, ".factory/import.json")));
+
+    internal static string SourceFingerprint(string root, bool imported, bool legacyBrowserData = false)
     {
-        var imported = File.Exists(FactoryStore.SafePath(root, ".factory/import.json"));
-        var hashes = WorkspaceManager.Hashes(root).Where(pair => imported && !pair.Key.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) && PlanValidator.IsImportSource(pair.Key)
+        var hashes = WorkspaceManager.Hashes(root, null, default, legacyBrowserData).Where(pair => imported && !pair.Key.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) && PlanValidator.IsImportSource(pair.Key)
             || pair.Key.StartsWith("src/", StringComparison.Ordinal)
             || pair.Key.StartsWith("tests/", StringComparison.Ordinal) || pair.Key.StartsWith("scripts/", StringComparison.Ordinal))
             .OrderBy(pair => pair.Key, StringComparer.Ordinal).ToList();

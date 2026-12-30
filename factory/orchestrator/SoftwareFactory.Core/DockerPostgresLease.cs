@@ -20,10 +20,12 @@ internal sealed class DockerPostgresLease(ICommandRunner commands, string root, 
         if (spec is null) return null;
         DeploymentValidator.ValidatePostgres(spec);
         var storage = await RuntimePostgresStorage.GetAsync(store, project, spec, commands, ct, environment);
-        return await StartAsync(spec, store.ProjectPath(project), commands, ct, storage);
+        return await StartAsync(spec, store.ProjectPath(project), commands, ct, storage,
+            recoverRelease: environment is FactoryEnvironment.Stage or FactoryEnvironment.Production);
     }
 
-    private static async Task<DockerPostgresLease?> StartAsync(LocalPostgres? spec, string root, ICommandRunner commands, CancellationToken ct, RuntimePostgresStorage? storage)
+    private static async Task<DockerPostgresLease?> StartAsync(LocalPostgres? spec, string root, ICommandRunner commands,
+        CancellationToken ct, RuntimePostgresStorage? storage, bool recoverRelease = false)
     {
         if (spec is null) return null;
         DeploymentValidator.ValidatePostgres(spec);
@@ -46,13 +48,17 @@ internal sealed class DockerPostgresLease(ICommandRunner commands, string root, 
             "--env", "POSTGRES_DB=" + Database, "--env", "POSTGRES_PASSWORD", image], TimeoutSeconds: 15),
             root, CancellationToken.None, new Dictionary<string, string> { ["POSTGRES_PASSWORD"] = password });
         var id = create.Output.TrimStart().Split('\n', 2)[0].Trim();
-        if (create.ExitCode != 0 || id.Length != 64 || !id.All(char.IsAsciiHexDigit))
+        var reconnect = recoverRelease && storage is not null && create.ExitCode != 0
+            && create.Output.Contains("Conflict", StringComparison.OrdinalIgnoreCase) && create.Output.Contains(name, StringComparison.Ordinal);
+        if (reconnect)
+            id = await FindIdleReleaseDatabaseAsync(storage!, commands, root, name, image, ct);
+        else if (create.ExitCode != 0 || id.Length != 64 || !id.All(char.IsAsciiHexDigit))
             throw new IOException("Could not create managed local PostgreSQL. Check Docker Linux mode and image availability. "
                 + create.Output.Replace(password, "[REDACTED]", StringComparison.Ordinal));
         var lease = new DockerPostgresLease(commands, root, id, password, storage?.Volume);
         try
         {
-            await lease.CheckedAsync(["start", id], ct, 40);
+            if (!reconnect) await lease.CheckedAsync(["start", id], ct, 40);
             var mapping = (await lease.CheckedAsync(["port", id, "5432/tcp"], ct)).Trim();
             const string loopback = "127.0.0.1:";
             if (!mapping.StartsWith(loopback, StringComparison.Ordinal)
@@ -73,7 +79,7 @@ internal sealed class DockerPostgresLease(ICommandRunner commands, string root, 
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             { throw new IOException("Managed PostgreSQL did not become ready within 45 seconds."); }
-            if (storage is not null)
+            if (storage is not null && !reconnect)
             {
                 // pg_isready proves only server readiness. Confirm that restored data accepts the saved credentials.
                 var auth = await commands.RunAsync(new("docker", ["exec", id, "sh", "-c",
@@ -89,10 +95,36 @@ internal sealed class DockerPostgresLease(ICommandRunner commands, string root, 
         }
         catch
         {
-            await lease.DisposeAsync();
+            if (!reconnect) await lease.DisposeAsync();
             throw;
         }
     }
+
+    // Called only under the target supervisor lease, after RuntimePostgresStorage has verified the volume owner.
+    // Adopt a live, unused database after a host restart, never destroy a conflicting container by name.
+    private static async Task<string> FindIdleReleaseDatabaseAsync(RuntimePostgresStorage storage, ICommandRunner commands,
+        string root, string name, string image, CancellationToken ct)
+    {
+        const string format = "{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Running}}|{{range .Mounts}}{{.Name}}:{{.Destination}};{{end}}|{{.HostConfig.NetworkMode}}";
+        var inspect = await commands.RunAsync(new("docker", ["inspect", "--type", "container", "--format", format, name],
+            TimeoutSeconds: 10), root, ct);
+        var fields = inspect.Output.Trim().Split('|');
+        var target = storage.MajorVersion >= 18 ? "/var/lib/postgresql" : "/var/lib/postgresql/data";
+        if (inspect.ExitCode != 0 || fields.Length != 6 || fields[0].Length != 64 || !fields[0].All(char.IsAsciiHexDigit)
+            || fields[1] != "/" + name || fields[2] != image || fields[3] != "true"
+            || fields[4] != $"{storage.Volume}:{target};" || fields[5] != "bridge")
+            throw new IOException("Conflicting PostgreSQL container does not match the saved running release database. Nothing was stopped.");
+        const string clients = "SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND backend_type='client backend'";
+        var check = await commands.RunAsync(new("docker", ["exec", "--env", "PGPASSWORD", fields[0], "psql", "-X", "-w",
+            "-h", "127.0.0.1", "-U", "postgres", "-d", Database, "-Atq", "-c", clients], TimeoutSeconds: 10),
+            root, ct, new Dictionary<string, string> { ["PGPASSWORD"] = storage.Password });
+        if (check.ExitCode != 0 || check.Output.Trim() != "0")
+            throw new IOException("Release PostgreSQL identity could not be confirmed or another client is connected. Nothing was stopped.");
+        return fields[0];
+    }
+
+    internal async Task<bool> IsDisposableAtAsync(int port, CancellationToken ct) =>
+        volume is null && (await CheckedAsync(["port", id, "5432/tcp"], ct, 5)).Trim() == $"127.0.0.1:{port}";
 
     private async Task<string> CheckedAsync(string[] args, CancellationToken ct, int timeout = 15)
     {

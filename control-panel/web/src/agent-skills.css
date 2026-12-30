@@ -24,6 +24,7 @@
 .skill-editor fieldset { margin: 17px 0; padding: 0; border: 0; min-width: 0; }
 .skill-editor legend { padding: 0; font-size: 13px; font-weight: 650; margin-bottom: 8px; }
 .skill-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr)); gap: 7px; }
+.skill-team h4 { font-size: 13px; margin: 10px 0 7px; color: var(--muted); }
 .skill-roles label { padding: 6px 9px; border-radius: 9px; border: 1px solid var(--line); }
 .skill-roles label:hover { background: var(--hover); }
 .skill-roles label:has(:checked) { background: var(--accent-soft); border-color: var(--accent); }

@@ -43,7 +43,7 @@ public static class DeploymentValidator
         if (plan.LaunchVerification is null) throw new InvalidDataException("launchVerification cannot be null.");
         if (plan.LaunchVerification.Count > 0) PlanValidator.ValidateCommands(plan.LaunchVerification);
         var windows = OperatingSystem.IsWindows();
-        if (!preview && !plan.Verification.Any(c => IsTestWrapper(c, windows)))
+        if (!preview && !plan.IncrementOnly && !plan.Verification.Any(c => IsTestWrapper(c, windows)))
             throw new InvalidDataException($"Deployment verification must execute scripts/test.{(windows ? "ps1" : "sh")} from project root.");
         if (plan.Services is not { Count: > 0 and <= 5 }) throw new InvalidDataException("Deployment needs 1-5 foreground services.");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -78,7 +78,9 @@ public static class DeploymentValidator
         }
     }
 
-    public static LocalDeployment StagePlan(LocalDeployment deployment)
+    public static LocalDeployment StagePlan(LocalDeployment deployment) => StagePlan(deployment, false);
+
+    internal static LocalDeployment StagePlan(LocalDeployment deployment, bool increment)
     {
         if (deployment.StageServices is not { Count: > 0 })
             throw new InvalidDataException("Stage deployment plan is missing; the Deployer must prepare stageServices.");
@@ -86,7 +88,7 @@ public static class DeploymentValidator
         if (deployment.StagePreparation.Count > 0) PlanValidator.ValidateCommands(deployment.StagePreparation);
         var plan = new LocalDeployment
         {
-            Verification = deployment.Verification, LaunchVerification = deployment.LaunchVerification,
+            IncrementOnly = increment, Verification = deployment.Verification, LaunchVerification = deployment.LaunchVerification,
             Services = deployment.StageServices, StagePreparation = deployment.StagePreparation, Postgres = deployment.Postgres, ProbeBootstrap = deployment.ProbeBootstrap
         };
         Validate(plan);

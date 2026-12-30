@@ -2,7 +2,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using SoftwareFactory.Core;
 
-internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, ProjectUsage usage, ILogger<ProjectDeletion> log)
+internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, ProjectUsage usage,
+    ProjectDiskUsage disk, ILogger<ProjectDeletion> log)
 {
     private sealed record DeleteRequest(string? Confirmation, string? Revision);
     private sealed record Preview(string Project, string DisplayName, string Revision, bool HasWorkspaces, bool HasDatabase);
@@ -69,7 +70,7 @@ internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, Pr
     }
 
     private static IResult Error(int status, string message) => Results.Problem(statusCode: status, title: message);
-    private static Conflict Busy() => new("Projekt jest zajęty. Zatrzymaj Dev i Stage i poczekaj na zakończenie operacji.");
+    private static Conflict Busy() => new("Projekt jest zajęty. Zatrzymaj Dev, Stage i Prod i poczekaj na zakończenie operacji.");
 
     private Preview Inspect(string name, bool runtimeLocksHeld = false)
     {
@@ -79,16 +80,19 @@ internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, Pr
             || state.Sprints is null || state.Sprints.Any(s => s is null || s.Status == SprintStatus.Running))
             throw new Conflict("Projekt ma aktywny sprint lub oczekuje na wznowienie. Poczekaj na zakończenie pracy.");
         var stage = new StageRuntimeStateStore(store).Read(name)?.Runtime;
+        var prod = new StageRuntimeStateStore(store, FactoryEnvironment.Production).Read(name)?.Runtime;
         if (state.Runtime == null || state.Runtime.Status is RuntimeStatus.Starting or RuntimeStatus.Running
             || SupervisorProbe.Alive(store, name, state.Runtime)
-            || stage != null && (stage.Status is RuntimeStatus.Starting or RuntimeStatus.Running || RuntimeControl.SupervisorAlive(stage)))
+            || stage != null && (stage.Status is RuntimeStatus.Starting or RuntimeStatus.Running || RuntimeControl.SupervisorAlive(stage))
+            || prod != null && (prod.Status is RuntimeStatus.Starting or RuntimeStatus.Running || RuntimeControl.SupervisorAlive(prod)))
             throw Busy();
 
         // Both supervisors and the QA preview own separate leases. The server may
         // have been restarted while a previous command still holds one of them.
-        foreach (var file in new[] { "project.lock", "stage-runtime.lock", "qa-preview.lock", "runtime-repair.lock" })
+        foreach (var file in new[] { "project.lock", "stage-runtime.lock", "production-runtime.lock", "stage-operation.lock",
+            "production-operation.lock", "qa-preview.lock", "runtime-repair.lock" })
         {
-            if (runtimeLocksHeld && file is "project.lock" or "stage-runtime.lock") continue;
+            if (runtimeLocksHeld && file is "project.lock" or "stage-runtime.lock" or "production-runtime.lock") continue;
             var lease = FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/{file}");
             if (!File.Exists(lease)) continue;
             try { using var probe = File.Open(lease, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
@@ -106,12 +110,13 @@ internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, Pr
             state = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))),
             created = File.GetCreationTimeUtc(path), updated = File.GetLastWriteTimeUtc(path),
             feedback = File.GetLastWriteTimeUtc(FactoryStore.SafePath(store.Root, $"projects/{name}/docs/feedback.md")),
-            stage = File.GetLastWriteTimeUtc(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/stage-runtime.json"))
+            stage = File.GetLastWriteTimeUtc(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/stage-runtime.json")),
+            production = File.GetLastWriteTimeUtc(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/production-runtime.json"))
         }));
         return new(name, displayName, Convert.ToHexStringLower(revision), hasWorkspaces, metadata.Length > 0);
     }
 
-    private string[] DatabaseFiles(string name) => new[] { $"{name}.bin", $"{name}.stage.bin" }
+    private string[] DatabaseFiles(string name) => new[] { $"{name}.bin", $"{name}.stage.bin", $"{name}.production.bin" }
         .Select(file => FactoryStore.SafePath(store.Root, ".secrets/postgres/" + file)).Where(File.Exists).ToArray();
 
     private void Detach(string name, string revision, string id, string staging)
@@ -126,6 +131,7 @@ internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, Pr
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         using var devLock = HoldRuntimeLock("project.lock");
         using var stageLock = HoldRuntimeLock("stage-runtime.lock");
+        using var productionLock = HoldRuntimeLock("production-runtime.lock");
         var preview = Inspect(name, runtimeLocksHeld: devLock != null);
         if (preview.Revision != revision) throw new Conflict("Projekt się zmienił. Otwórz potwierdzenie ponownie.");
 
@@ -175,6 +181,7 @@ internal sealed class ProjectDeletion(FactoryStore store, CommandQueue queue, Pr
             throw;
         }
         usage.Forget(name);
+        disk.Forget(name);
     }
 
     private static void CreatePrivateDirectory(string path)

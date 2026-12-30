@@ -11,6 +11,13 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
     private const int MaxParallel = 2;
     private const int MaxHistory = 50;
 
+    internal static string? EnvironmentLane(string action) => action switch
+    {
+        "stage-launch" or "stage-stop" => "stage",
+        "production-launch" or "production-stop" => "production",
+        _ => null
+    };
+
     public IReadOnlyList<Job> Recent()
     {
         lock (_gate) return _jobs.Values.OrderByDescending(j => j.StartedAt).ToArray();
@@ -31,13 +38,17 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
     }
 
     public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null,
-        DeploymentSelfFix? deploymentSelfFix = null, PreparedImport? import = null, bool automaticRepair = false)
+        DeploymentSelfFix? deploymentSelfFix = null, PreparedImport? import = null, bool automaticRepair = false,
+        string? releaseId = null)
     {
         if (cliDll is null) throw new InvalidOperationException("Commands are disabled.");
         lock (_gate)
         {
             var running = _jobs.Values.Where(j => j.Status == "running").ToArray();
-            if (running.Length >= MaxParallel || running.Any(j => string.Equals(j.Project, project, StringComparison.OrdinalIgnoreCase)))
+            var lane = EnvironmentLane(action);
+            if (running.Count(j => (EnvironmentLane(j.Action) is null) == (lane is null)) >= MaxParallel
+                || running.Any(j => string.Equals(j.Project, project, StringComparison.OrdinalIgnoreCase)
+                    && EnvironmentLane(j.Action) == lane))
                 return null;
             if (automaticRepair && (action != "runtime-repair" || !AutoRuntimeRepair)) return null;
             // A request may have passed its initial validation just before a deletion.
@@ -49,7 +60,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             var createdOnly = import != null && action == "create";
             var job = new Job(Guid.NewGuid(), project, action, action == "createAndStart" ? (import == null ? "create" : "start") : action,
                 createdOnly ? "succeeded" : "running", now, createdOnly ? now : null, createdOnly ? 0 : null)
-                { ImportedFiles = import?.Summary.FileCount, SkippedFiles = import?.Summary.SkippedCount };
+                { ImportedFiles = import?.Summary.FileCount, SkippedFiles = import?.Summary.SkippedCount, ReleaseId = releaseId };
             if (import != null)
             {
                 using var guard = store.HoldProjectPath(project, exclusive: true);
@@ -148,7 +159,12 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             };
             var args = process.StartInfo.ArgumentList;
             foreach (var arg in new[] { executable, command, job.Project, "--root", store.Root }) args.Add(arg);
-            if (step is "start" or "retry" or "launch" or "stage-launch" or "quality" or "glossary") args.Add("--allow-exec");
+            if (step is "start" or "retry" or "launch" or "stage-launch" or "production-launch" or "quality" or "glossary") args.Add("--allow-exec");
+            if (job.ReleaseId is { } releaseId && step is "stage-launch" or "production-launch")
+            {
+                args.Add("--release");
+                args.Add(releaseId);
+            }
             if (step == "retry") args.Add("--retry-failed");
             if (deploymentSelfFix is not null)
             {
@@ -182,4 +198,5 @@ internal sealed record Job(Guid Id, string Project, string Action, string Step, 
 {
     public int? ImportedFiles { get; init; }
     public int? SkippedFiles { get; init; }
+    public string? ReleaseId { get; init; }
 }

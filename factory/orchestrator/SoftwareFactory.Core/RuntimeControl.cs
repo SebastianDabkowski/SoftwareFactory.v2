@@ -41,7 +41,7 @@ public static class RuntimeControl
             if (!OperatingSystem.IsLinux() || runtime.SessionId is not { } session
                 || !Guid.TryParseExact(session, "N", out _)) return false;
             var args = File.ReadAllText($"/proc/{pid}/cmdline").Split('\0');
-            return args.Length > 7 && args[2] is "runtime-host" or "stage-run"
+            return args.Length > 7 && args[2] is "runtime-host" or "stage-run" or "production-run"
                 && args[6] == "--session" && args[7] == session && !process.HasExited;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception

@@ -66,7 +66,9 @@ public static class SprintPlanner
         while (plan.Tasks.Any(t => t.Id == $"repair-{number:D4}") || state.RetiredTasks.Any(t => t.Task.Id == $"repair-{number:D4}")) number++;
         var paths = plan.Tasks.Where(t => !t.IsRepair).SelectMany(t => t.OwnedPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var framework = deploymentTestPath?.EndsWith(".csproj", StringComparison.Ordinal) == true;
-        if (framework)
+        var source = deploymentTestPath?.StartsWith("src/", StringComparison.Ordinal) == true;
+        var proxy = source && DeploymentRegressionRecovery.ProxyConfig(deploymentTestPath!);
+        if (framework || source)
             paths = [deploymentTestPath!];
         else if (deploymentTestPath is not null)
             paths = paths.Where(path => path.StartsWith("src/", StringComparison.Ordinal)
@@ -76,8 +78,13 @@ public static class SprintPlanner
         {
             Id = $"repair-{number:D4}", IsRepair = true,
             Title = framework ? "Naprawić konfigurację projektu testowego .NET (NETSDK1013)"
+                : proxy ? "Usunąć dane prywatne z logów błędów proxy Vite"
+                : source ? $"Naprawić błąd uruchomienia w {Path.GetFileName(deploymentTestPath)}"
                 : deploymentTestPath is null ? "Naprawic regresje koncowej weryfikacji MVP" : "Zbadac i naprawic regresje E2E wykryta podczas wdrozenia",
             Description = (deploymentTestPath is null ? "The host's final regression failed after accepted tasks. "
+                : source ? $"Fix the launch regression in {deploymentTestPath}. Preserve the deployment scripts and acceptance gates. "
+                    + (proxy ? "For both Vite dev and preview, preserve mounted API rewriting and forward the full query. On upstream reset return HTTP 502 and log only 'API proxy upstream unavailable', with no request URL, exception details or credentials. Verify using an isolated loopback upstream and a synthetic marker. " : "")
+                    + "Use a finite isolated reproduction for this source task. The Deployer's latest launch harness may exist only in the saved deployment workspace. The host reruns it after source acceptance. "
                 : framework ? $"The deployment gate reproduced NETSDK1013 in {deploymentTestPath}. Check MSBuild property inheritance and restore the target framework using the established project configuration. Verify dotnet test on a clean copy without bin/obj and confirm tests actually ran. Do not change application behavior or suppress tests. "
                 : $"The deployment test wrapper failed in the accepted browser scenario {deploymentTestPath}. Determine whether application behavior or the regression test is at fault. Preserve keyboard navigation, route and acceptance assertions; do not skip tests, disable default tracing or raise timeouts to mask the failure. ")
                 + "Inspect the current accepted implementation and fix this specific defect incrementally. "

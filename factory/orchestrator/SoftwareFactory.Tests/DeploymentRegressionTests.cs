@@ -7,6 +7,9 @@ public sealed class DeploymentRegressionTests
 {
     private const string Spec = "tests/e2e/specs/post-contract.spec.ts";
     private const string Repair = "repair-0001";
+    private const string ViteConfig = "src/frontend/vite.config.ts";
+    private const string ProxyBlock = $"bug-0001 remains a frontend source blocker. The accepted {ViteConfig} has no safe upstream-error handler.";
+    private const string ProxyFailure = "[verify-launch] FAILED: NF6: dev mounted proxy failure diagnostics: NF6: synthetic proxy token appeared in captured output";
     private const string ProjectFile = "tests/backend/Sample.Tests/Sample.Tests.csproj";
     private const string MissingFramework = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>";
     private const string FrameworkBlock = $"Reproduced bug-0001 on a clean copy. dotnet test {ProjectFile} failed with NETSDK1013.";
@@ -228,6 +231,193 @@ public sealed class DeploymentRegressionTests
         Assert.Null(DeploymentRegressionRecovery.TryRoute(f.Store, state));
         Assert.Null(state.Bugs[0].SourceRepairTaskId);
         Assert.Equal(WorkStatus.Failed, state.Deployment.Status);
+    }
+
+    [Theory]
+    [InlineData(true, AgentRole.Reviewer)]
+    [InlineData(false, AgentRole.Reviewer)]
+    [InlineData(true, AgentRole.Qa)]
+    public void ConfirmedLaunchRegressionAssignsOnlyTheFrontendConfigAndKeepsReleaseGated(bool structured, AgentRole reviewer)
+    {
+        using var f = new Fixture();
+        var state = SeedProxyBlock(f, reviewer);
+        if (structured) state.Deployment.SourceRegression = new("bug-0001", ViteConfig);
+        var checkpoint = state.Deployment.ReworkWorkspace;
+
+        Assert.NotNull(DeploymentRegressionRecovery.TryRoute(f.Store, state));
+
+        var repair = Assert.Single(state.Plan!.Tasks, task => task.IsRepair);
+        Assert.Equal(WorkStatus.Pending, repair.Status);
+        Assert.Equal(ViteConfig, Assert.Single(repair.OwnedPaths));
+        Assert.Equal(AgentRole.FrontendDeveloper, ImplementationRole.For(repair));
+        Assert.False(repair.ProjectWideAccess);
+        Assert.Equal("task-101", Assert.Single(repair.DependsOn));
+        Assert.Equal(state.Plan.Verification, repair.Verification);
+        var ticket = Assert.Single(state.Bugs);
+        Assert.Equal("deployment", ticket.TaskId);
+        Assert.Equal(repair.Id, ticket.SourceRepairTaskId);
+        Assert.Equal(BugStatus.Open, ticket.Status);
+        Assert.Equal(WorkStatus.Pending, state.Deployment.Status);
+        Assert.Equal(checkpoint, state.Deployment.ReworkWorkspace);
+
+        // Even a replay after the source work is done must not bypass deployment review.
+        repair.Status = WorkStatus.Done;
+        state.Deployment.Status = WorkStatus.Failed;
+        state.Deployment.FailureKind = FailureKind.Infrastructure;
+        Assert.Null(DeploymentRegressionRecovery.TryRoute(f.Store, state));
+        Assert.Single(state.Plan.Tasks, task => task.IsRepair);
+        Assert.Equal(BugStatus.Open, ticket.Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HostLaunchFailureCanRouteBeforeAnotherDeployerTurnOnlyWithMatchingCurrentEvidence(bool current)
+    {
+        using var f = new Fixture();
+        var state = SeedProxyBlock(f);
+        var comments = Assert.Single(state.Bugs).Comments;
+        if (current) comments[^1] = comments[^1] with { Attempt = state.Deployment.Attempts };
+        state.Deployment.FailureKind = FailureKind.Quality;
+        state.Deployment.Error = comments[^1].Body;
+        Assert.Null(state.Deployment.SourceRegression);
+
+        var route = DeploymentRegressionRecovery.TryRoute(f.Store, state);
+
+        if (!current)
+        {
+            Assert.Null(route);
+            Assert.Null(state.Bugs[0].SourceRepairTaskId);
+            return;
+        }
+        Assert.NotNull(route);
+        var repair = Assert.Single(state.Plan!.Tasks, task => task.IsRepair);
+        Assert.Equal(ViteConfig, Assert.Single(repair.OwnedPaths));
+        Assert.Equal(AgentRole.FrontendDeveloper, ImplementationRole.For(repair));
+        Assert.Equal(repair.Id, state.Bugs[0].SourceRepairTaskId);
+        Assert.Equal(WorkStatus.Pending, state.Deployment.Status);
+    }
+
+    [Theory]
+    [InlineData("src/frontend/src/client.ts", true)]
+    [InlineData("src/frontend/src/other.ts", false)]
+    public void StructuredLaunchFailureMustIdentifyTheReviewedApplicationFile(string observedPath, bool matches)
+    {
+        const string file = "src/frontend/src/client.ts";
+        using var f = new Fixture();
+        var state = SeedLaunchBlock(f, file, AgentRole.Reviewer,
+            $"The API client in {file}:24 does not preserve the mounted path.",
+            $"[verify-launch] FAILED: expected mounted API response in {observedPath}",
+            $"The mounted API assertion failed in {file}.");
+        state.Deployment.SourceRegression = new("bug-0001", file);
+
+        var route = DeploymentRegressionRecovery.TryRoute(f.Store, state);
+
+        if (!matches)
+        {
+            Assert.Null(route);
+            Assert.Null(state.Bugs[0].SourceRepairTaskId);
+            return;
+        }
+        Assert.NotNull(route);
+        var repair = Assert.Single(state.Plan!.Tasks, task => task.IsRepair);
+        Assert.Equal(file, Assert.Single(repair.OwnedPaths));
+        Assert.Equal(AgentRole.FrontendDeveloper, ImplementationRole.For(repair));
+        Assert.Equal(repair.Id, state.Bugs[0].SourceRepairTaskId);
+    }
+
+    [Theory]
+    [InlineData("unowned")]
+    [InlineData("stale-source")]
+    [InlineData("missing-checkpoint")]
+    [InlineData("missing-review")]
+    [InlineData("wrong-file")]
+    [InlineData("not-host")]
+    [InlineData("wrong-command")]
+    [InlineData("infrastructure")]
+    [InlineData("wrong-ticket")]
+    [InlineData("closed-ticket")]
+    public void LaunchRegressionRequiresCurrentIndependentEvidenceForTheSameFileAndTicket(string reason)
+    {
+        using var f = new Fixture();
+        var state = SeedProxyBlock(f);
+        state.Deployment.SourceRegression = new("bug-0001", ViteConfig);
+        var ticket = Assert.Single(state.Bugs);
+        var host = ticket.Comments[^1];
+        switch (reason)
+        {
+            case "unowned": state.Plan!.Tasks[0].OwnedPaths.Remove(ViteConfig); break;
+            case "stale-source": Write(f.Store.ProjectPath("proj1"), ViteConfig, "// already changed"); break;
+            case "missing-checkpoint": state.Deployment.ReworkWorkspace = "gone"; break;
+            case "missing-review": ticket.ReportedBy = AgentRole.Deployer; break;
+            case "wrong-file": ticket.Description = ticket.Description.Replace(ViteConfig, "src/frontend/other.ts"); break;
+            case "not-host": ticket.Comments[^1] = host with { Author = AgentRole.Deployer }; break;
+            case "wrong-command": ticket.Comments[^1] = host with { Body = host.Body.Replace("verify-launch.mjs", "other.mjs") }; break;
+            case "infrastructure": ticket.Comments[^1] = host with { Body = host.Body.Replace(ProxyFailure, "[verify-launch] FAILED: Docker unavailable") }; break;
+            case "wrong-ticket": state.Deployment.SourceRegression = new("bug-0002", ViteConfig); break;
+            case "closed-ticket": ticket.Status = BugStatus.Resolved; break;
+        }
+        Assert.Null(DeploymentRegressionRecovery.TryRoute(f.Store, state));
+        Assert.Null(ticket.SourceRepairTaskId);
+        Assert.DoesNotContain(state.Plan!.Tasks, task => task.IsRepair);
+        Assert.Equal(WorkStatus.Failed, state.Deployment.Status);
+    }
+
+    [Fact]
+    public async Task ResumingSavedLaunchFailureSendsTheRepairThroughSprintPlanningBeforeFrontendWork()
+    {
+        using var f = new Fixture();
+        var state = SeedProxyBlock(f);
+        f.Store.Save(state);
+        f.Agents.OnRun = request => Task.FromResult(request.Role == AgentRole.FrontendDeveloper
+            ? new AgentResult { Status = "blocked", Summary = "Simulated implementation blocker" }
+            : f.Agents.Default(request));
+
+        var result = await Factory(f).StartAsync("proj1", true, retryFailed: true);
+
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
+        Assert.Equal(WorkStatus.Pending, result.Deployment.Status);
+        Assert.Equal(state.Deployment.Attempts, result.Deployment.Attempts);
+        Assert.Equal(Repair, Assert.Single(result.Bugs).SourceRepairTaskId);
+        Assert.Equal(BugStatus.Open, result.Bugs[0].Status);
+        var calls = f.Agents.Calls.ToList();
+        var planning = Assert.Single(calls, r => r is { Role: AgentRole.Architect, TaskId: "sprint-planning" });
+        var developer = Assert.Single(calls, r => r is { Role: AgentRole.FrontendDeveloper, TaskId: Repair });
+        Assert.True(calls.IndexOf(planning) < calls.IndexOf(developer));
+        Assert.DoesNotContain(calls, r => r.Role == AgentRole.Deployer || r.TaskId == "task-101");
+    }
+
+    private static ProjectState SeedProxyBlock(Fixture f, AgentRole reviewer = AgentRole.Reviewer)
+        => SeedLaunchBlock(f, ViteConfig, reviewer,
+            $"The Vite proxy in {ViteConfig}:10 logs private order tokens on upstream failure.", ProxyFailure, ProxyBlock);
+
+    private static ProjectState SeedLaunchBlock(Fixture f, string file, AgentRole reviewer, string review, string output,
+        string blocked)
+    {
+        var state = f.Store.Load("proj1");
+        state.Status = ProjectStatus.Blocked;
+        state.Plan = f.Plan;
+        f.Plan.Tasks[0].Status = WorkStatus.Done;
+        f.Plan.Tasks[0].OwnedPaths.Add(file);
+        Write(f.Store.ProjectPath("proj1"), file, file == ViteConfig
+            ? "export default { server: { proxy: {} }, preview: { proxy: {} } };" : "export const api = '/api';");
+        var checkpoint = new WorkspaceManager(f.Store).CreateForInspection("proj1", new() { Id = "deployment", Attempts = 3 });
+        Write(checkpoint.Root, DeploymentValidator.LaunchHarnessFile, "// launch probe");
+        state.Deployment.Attempts = 3;
+        state.Deployment.Status = WorkStatus.Failed;
+        state.Deployment.FailureKind = FailureKind.Infrastructure;
+        state.Deployment.Error = "Deployer blocked: " + blocked;
+        state.Deployment.ReworkWorkspace = Path.GetFileName(checkpoint.Root);
+        var command = new CommandSpec("node", [DeploymentValidator.LaunchHarnessFile], TimeoutSeconds: 900, RequireCleanExit: true);
+        var failure = "Verification failed (1): node\nCommand: " + Json.Serialize(command) + "\n" + output;
+        state.Bugs.Add(new()
+        {
+            Id = "bug-0001", TaskId = "deployment", ReportedBy = reviewer, ReportedAtAttempt = 1, LastOccurrenceAttempt = 3,
+            Title = $"{reviewer}: poprawki do deployment — Launch scripts",
+            Description = review,
+            Comments = [new("host", DateTimeOffset.UtcNow, null, "changesRequested", failure, 2)]
+        });
+        return state;
     }
 
     private static async Task<ProjectState> SeedFrameworkBlock(Fixture f)

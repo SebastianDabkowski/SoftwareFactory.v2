@@ -41,20 +41,22 @@ public sealed record StageAdminCredentials(string Login, string Password)
         // The proxy can strip the mount before forwarding. CRM still needs the browser-facing
         // path to scope its session and CSRF cookies separately for every project and environment.
         if (bootstrap is { LoginEnvironment: "CRM__BootstrapEmail", PasswordEnvironment: "CRM__BootstrapPassword" }
-            && publicBasePath?.Split('/') is ["", "app", { Length: > 0 }, "dev" or "stage", ""])
+            && publicBasePath?.Split('/') is ["", "app", { Length: > 0 }, "dev" or "stage", ""] or ["", "app", { Length: > 0 }, ""])
             environment["CRM_PATH_BASE"] = publicBasePath.TrimEnd('/');
     }
 }
 
-/// <summary>Private bootstrap credentials for one project's persistent staging data.</summary>
-public sealed class StageAdminCredentialStore(FactoryStore store)
+/// <summary>Private bootstrap credentials scoped to a project's persistent environment.</summary>
+public sealed class StageAdminCredentialStore(FactoryStore store, FactoryEnvironment environment = FactoryEnvironment.Stage)
 {
-    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("SoftwareFactory.StageAdmin.v1");
-    private static string PathFor(FactoryStore store, string project) => FactoryStore.SafePath(store.ProjectPath(project), ".factory/stage-admin.credentials");
+    private readonly byte[] Entropy = Encoding.UTF8.GetBytes(environment == FactoryEnvironment.Stage
+        ? "SoftwareFactory.StageAdmin.v1" : "SoftwareFactory.ProductionAdmin.v1");
+    private string Login => $"factory-{environment.Key()}-admin";
+    private string PathFor(string project) => FactoryStore.SafePath(store.ProjectPath(project), $".factory/{environment.Key()}-admin.credentials");
 
     public StageAdminCredentials? Read(string project)
     {
-        var path = PathFor(store, project);
+        var path = PathFor(project);
         if (!File.Exists(path)) return null;
         if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(path) & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) != 0)
             throw new UnauthorizedAccessException("Stage administrator credentials must be private to the factory user.");
@@ -64,25 +66,25 @@ public sealed class StageAdminCredentialStore(FactoryStore store)
         try
         {
             var value = Json.Parse<StageAdminCredentials>(Encoding.UTF8.GetString(clear));
-            if (value.Login != "factory-stage-admin" || value.Password is not { Length: 52 } || !value.Password.StartsWith("Aa1!", StringComparison.Ordinal))
+            if (value.Login != Login || value.Password is not { Length: 52 } || !value.Password.StartsWith("Aa1!", StringComparison.Ordinal))
                 throw new InvalidDataException("Invalid stage credentials file.");
             return value;
         }
         finally { CryptographicOperations.ZeroMemory(clear); }
     }
 
-    // Called while the project lock is held. Never silently replace existing credentials.
+    // Called under a runtime lease. Never silently replace existing credentials.
     public StageAdminCredentials GetOrCreate(string project)
     {
         if (Read(project) is { } existing) return existing;
-        var value = new StageAdminCredentials("factory-stage-admin", "Aa1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)));
+        var value = new StageAdminCredentials(Login, "Aa1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)));
         var clear = Encoding.UTF8.GetBytes(Json.Serialize(value));
         try
         {
             var bytes = OperatingSystem.IsWindows() ? ProtectedData.Protect(clear, Entropy, DataProtectionScope.CurrentUser) : clear;
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            using var file = new FileStream(PathFor(store, project), options);
+            using var file = new FileStream(PathFor(project), options);
             file.Write(bytes); file.Flush(flushToDisk: true);
             return value;
         }

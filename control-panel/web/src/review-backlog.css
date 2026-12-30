@@ -1,0 +1,11 @@
+.review-backlog { overflow-wrap: anywhere; }
+.review-backlog ul { margin: 14px 0 0; padding: 0; list-style: none; }
+.review-backlog li { border-top: 1px solid var(--line); padding: 14px 0; }
+.review-backlog li:last-child { padding-bottom: 0; }
+.review-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: 12px; }
+.review-meta button { color: var(--accent); font-size: 13px; font-weight: 650; }
+.review-meta time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.review-severity { border-radius: 6px; background: var(--surface-soft); color: var(--ink); padding: 3px 8px; font-weight: 650; }
+.review-backlog li p { margin-top: 7px; font-size: 14px; white-space: pre-wrap; }
+.review-backlog li summary { margin-top: 8px; color: var(--accent); font-size: 13px; }
+.review-backlog li details p { padding: 10px 12px; background: var(--surface-soft); border-radius: 8px; font-size: 13px; }

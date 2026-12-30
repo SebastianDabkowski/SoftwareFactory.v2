@@ -1,17 +1,19 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace SoftwareFactory.Core;
 
 /// <summary>One isolated Pi RPC process per invocation; team context is routed by the host.</summary>
 public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = null, TimeSpan? rateLimitDelay = null,
-    TimeSpan? usageLimitDelay = null) : IAgentRunner
+    TimeSpan? usageLimitDelay = null, TimeSpan? transportRetryDelay = null) : IAgentRunner
 {
     internal const string NoFinalTextError = "Pi returned no final assistant text.";
     internal const string OutputLimitError = "Pi reached the model output token limit before completing the report.";
 
     public async Task<AgentResult> RunAsync(AgentRequest request, EventJournal journal, CancellationToken cancellationToken)
     {
+        ProjectAgentPolicy.RequireProjectRole(request.Role);
         using var capture = request is { Role: AgentRole.Qa, Purpose: "qa" }
             ? PlaywrightCapture.Start(request.WorkingDirectory) : null;
         AgentResult? result = null;
@@ -79,6 +81,9 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         if (!string.IsNullOrWhiteSpace(profile.Model)) { args.Add("--model"); args.Add(profile.Model); }
         if (!string.IsNullOrWhiteSpace(profile.Provider)) { args.Add("--provider"); args.Add(profile.Provider); }
         var info = ProcessTools.PiStartInfo(options, request.WorkingDirectory, args);
+        info.Environment.Remove("FACTORY_QA_BINDING_SOCKET");
+        if (!repair && !readOnly && request.DevBindingSocket is { } socket)
+            info.Environment["FACTORY_QA_BINDING_SOCKET"] = socket;
         // Keep ordinary Git commands run from Pi tools out of the host-managed repository.
         if (File.Exists(Path.Combine(request.WorkingDirectory, ".git")))
             info.Environment["GIT_DIR"] = Path.Combine(request.WorkingDirectory, ".git", "host-only");
@@ -106,6 +111,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         var usageSequence = 0;
         const int maxTransientRetries = 3;
         var transientRetries = 0;
+        var transportRetry = false;
+        var providerError = false;
         const int maxUsageRetries = 24;
         var usageRetries = 0;
         var responseRetries = 0;
@@ -183,12 +190,13 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                 {
                     var message = record["message"]!;
                     var stopReason = message["stopReason"]?.ToString();
+                    providerError = stopReason == "error";
                     outputLimited = stopReason == "length" || message["rawStopReason"]?.ToString() == "incomplete.max_output_tokens";
                     finalError = stopReason is "error" or "aborted"
                         ? message["errorMessage"]?.ToString() ?? "Provider failed or aborted." : null;
                     if (transientRetries > 0 && stopReason is ("toolUse" or "stop"))
                     {
-                        await journal.AppendAsync("agent.rate_limit.recovered", request.TaskId, request.Role.ToString(),
+                        await journal.AppendAsync(transportRetry ? "agent.transport.recovered" : "agent.rate_limit.recovered", request.TaskId, request.Role.ToString(),
                             new { previousRetries = transientRetries }, request.InvocationId);
                         transientRetries = 0;
                     }
@@ -205,25 +213,33 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
                     if (accepted && finalError is not null && IsUsageLimit(finalError) && usageRetries < maxUsageRetries)
                     {
                         usageRetries++;
-                        var delay = usageLimitDelay ?? TimeSpan.FromHours(1);
+                        var delay = usageLimitDelay ?? TimeSpan.FromMinutes(30);
+                        using var pause = store is not null && journal.ProjectRoot(store) is { } projectRoot
+                            ? UsageLimitWait.Create(projectRoot) : null;
                         await journal.AppendAsync("agent.usage_limit.retry", request.TaskId, request.Role.ToString(),
-                            new { retry = usageRetries, maxRetries = maxUsageRetries, delaySeconds = delay.TotalSeconds, retryAt = DateTimeOffset.UtcNow + delay },
+                            new { retry = usageRetries, maxRetries = maxUsageRetries, delaySeconds = delay.TotalSeconds,
+                                retryAt = DateTimeOffset.UtcNow + delay, waitId = pause?.Id },
                             request.InvocationId);
-                        await RetryAfterAsync(delay, "The previous model response stopped at the usage limit. Continue this task in the same conversation and workspace. Do not repeat completed actions.");
+                        await RetryAfterAsync(delay, "The previous model response stopped at the usage limit. Continue this task in the same conversation and workspace. Do not repeat completed actions.", pause);
                         continue;
                     }
-                    // A provider can alternate explicit overload and 429 responses during the same outage.
+                    // A single provider outage may alternate network errors, overload and HTTP 429.
+                    // Only a settled provider error is eligible. Never replay a tool failure or an abort.
                     var overloaded = finalError is not null && IsProviderOverloaded(finalError);
-                    if (accepted && finalError is not null && !IsUsageLimit(finalError)
-                        && (overloaded || IsRateLimit(finalError)) && transientRetries < maxTransientRetries)
+                    transportRetry = finalError is not null && IsTransientTransportError(finalError);
+                    if (accepted && providerError && finalError is not null && !IsUsageLimit(finalError)
+                        && (transportRetry || overloaded || IsRateLimit(finalError)) && transientRetries < maxTransientRetries)
                     {
-                        var delay = rateLimitDelay ?? TimeSpan.FromSeconds(30);
+                        var delay = transportRetry
+                            ? transportRetryDelay ?? TimeSpan.FromSeconds(5 << transientRetries)
+                            : rateLimitDelay ?? TimeSpan.FromSeconds(30);
                         transientRetries++;
-                        await journal.AppendAsync("agent.rate_limit.retry", request.TaskId, request.Role.ToString(),
+                        var reason = transportRetry ? "transport" : overloaded ? "providerOverloaded" : "rateLimit";
+                        await journal.AppendAsync(transportRetry ? "agent.transport.retry" : "agent.rate_limit.retry", request.TaskId, request.Role.ToString(),
                             new { retry = transientRetries, maxRetries = maxTransientRetries, delaySeconds = delay.TotalSeconds,
-                                retryAt = DateTimeOffset.UtcNow + delay, reason = overloaded ? "providerOverloaded" : "rateLimit" }, request.InvocationId);
-                        var cause = overloaded ? "provider overload" : "rate limiting (HTTP 429)";
-                        await RetryAfterAsync(delay, $"The previous model response failed due to {cause}. Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary.");
+                                retryAt = DateTimeOffset.UtcNow + delay, reason }, request.InvocationId);
+                        var cause = transportRetry ? "a connection failure" : overloaded ? "provider overload" : "rate limiting (HTTP 429)";
+                        await RetryAfterAsync(delay, $"The previous model response failed due to {cause}. Continue the same task from the existing conversation and workspace. Do not repeat completed actions; inspect the current state if necessary.", transport: transportRetry);
                         continue;
                     }
                     if (!repair && !decisionRetried && accepted && !outputLimited && finalError is null
@@ -358,15 +374,24 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             finally { await stderrTask; }
         }
 
-        async Task RetryAfterAsync(TimeSpan delay, string message)
+        async Task RetryAfterAsync(TimeSpan delay, string message, UsageLimitWait? pause = null, bool transport = false)
         {
             var remaining = TimeSpan.FromSeconds(options.AgentTimeoutSeconds) - (watch.Elapsed - waitingTime);
             if (remaining <= TimeSpan.Zero) throw new TimeoutException($"Pi agent {request.Role} exceeded {options.AgentTimeoutSeconds}s.");
             timeout.CancelAfter(Timeout.InfiniteTimeSpan);
             var waitStarted = watch.Elapsed;
-            await Task.Delay(delay, ct);
+            if (pause is null) await Task.Delay(delay, ct);
+            else
+            {
+                var manual = await pause.WaitAsync(delay, ct);
+                await journal.AppendAsync("agent.usage_limit.resumed", request.TaskId, request.Role.ToString(),
+                    new { waitId = pause.Id, retry = usageRetries, manual }, request.InvocationId);
+            }
             waitingTime += watch.Elapsed - waitStarted;
             timeout.CancelAfter(remaining);
+            if (transport)
+                await journal.AppendAsync("agent.transport.resumed", request.TaskId, request.Role.ToString(),
+                    new { retry = transientRetries }, request.InvocationId);
             commandId = Guid.NewGuid().ToString("N");
             accepted = false;
             finalError = null;
@@ -419,7 +444,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         if (result.Status is not ("complete" or "blocked" or "needsInput" or "needsVerification"))
             throw new InvalidDataException($"Invalid agent status: {result.Status}.");
         if (result.Summary is null || result.Messages is null || result.Messages.Count > 8
-            || result.Messages.Any(m => m is null || !Enum.IsDefined(m.To) || m.To == role || string.IsNullOrWhiteSpace(m.Body) || m.Body.Length > 32000))
+            || result.Messages.Any(m => !ProjectAgentPolicy.ValidMessage(role, m)))
             throw new InvalidDataException("Invalid agent messages: use an array of {to,body} objects or an empty array.");
         if (result.Status == "needsInput" && result.Messages.Count == 0
             || result.Status == "needsVerification" && (role != AgentRole.Deployer || taskId != "deployment" || result.Deployment is null || result.Messages.Count != 0))
@@ -452,6 +477,19 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
 
     internal static bool IsProviderOverloaded(string error) =>
         error.Contains("Our servers are currently overloaded. Please try again later", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsTransientTransportError(string error)
+    {
+        // Node may report only "fetch failed". If a cause is present it must be a known
+        // transient signal. Never retry by changing credentials or certificate validation.
+        const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+        if (Regex.IsMatch(error, @"certificate|\b(?:CERT_\w+|ERR_TLS_CERT_\w+|UNABLE_TO_VERIFY_\w+|401|403|unauthorized|forbidden|aborted)\b", flags))
+            return false;
+        return Regex.IsMatch(error, @"^(?:(?:Codex error|TypeError):\s*)*fetch failed[.]?\s*$"
+            + @"|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)"
+            + @"|ERR_TLS_HANDSHAKE_TIMEOUT|ERR_SSL_SSL[/_]TLS_ALERT_HANDSHAKE_FAILURE|ssl/tls alert handshake failure"
+            + @"|socket hang up|connection reset by peer|client network socket disconnected before secure TLS connection was established)\b", flags);
+    }
 
     private static bool IsRateLimit(string error) =>
         System.Text.RegularExpressions.Regex.IsMatch(error, @"(?<!\d)429(?!\d)")

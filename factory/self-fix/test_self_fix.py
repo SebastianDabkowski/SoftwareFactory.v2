@@ -37,8 +37,10 @@ class RepairTests(unittest.TestCase):
 
     def run_monitor(self, repair, model):
         main = worker["main"]
-        with patch.dict(main.__globals__, repair=repair, run=model), patch.dict(os.environ,
-                SELF_FIX_ENABLED="1", SELF_FIX_FACTORY_ROOT=str(self.root), STATE_DIRECTORY=str(self.cache)):
+        # Restoring os.environ in place drops empty Git configuration values on Windows.
+        settings = dict(os.environ, SELF_FIX_ENABLED="1", SELF_FIX_FACTORY_ROOT=str(self.root),
+                        STATE_DIRECTORY=str(self.cache))
+        with patch.dict(main.__globals__, repair=repair, run=model), patch.object(os, "environ", settings):
             main()
 
     def test_timeout_budget_is_per_phase_and_timer_resumes_the_saved_decision(self):
@@ -163,6 +165,331 @@ class RepairTests(unittest.TestCase):
         with patch.dict(fn.__globals__, ask_self_fix=ask):
             return fn(self.root, self.root, self.incident, {}, self.phases.append, self.decision)
 
+    def prepare_specialists(self):
+        definitions = self.root / "factory" / "agents"
+        definitions.mkdir(parents=True)
+        for role in ("devops", "factorydeveloper"):
+            (definitions / f"{role}.md").write_bytes((SOURCE.parent / "agents" / f"{role}.md").read_bytes())
+        (self.root / "factory.json").write_text(json.dumps({"agentProfiles": {
+            "SelfFix": {"model": "triage-model"}, "devOps": {"model": "ops-model"},
+            "FactoryDeveloper": {"model": "factory-model"}}}))
+        self.decision.update(owner="factory", diagnosis="Missing step", plan="Check the contract")
+        name = "factory/orchestrator/SoftwareFactory.Core/Preview.cs"
+        path = self.root / name
+        path.parent.mkdir(parents=True)
+        path.write_text("before\n")
+        return {"summary": "New check", "edits": [{"path": name, "before": "before", "after": "after"}]}
+
+    def test_self_fix_refusal_routes_preview_to_devops_then_factory_developer(self):
+        edits = self.prepare_specialists()
+        ask = Mock(side_effect=[{"reason": "HTTPS preview lacks isolated SMTP. token=private-key"},
+                                {"owner": "factory", "plan": "Verify isolated listeners."}, edits])
+        diff, summary, assignment = self.propose(ask)
+        self.assertIn("+after", diff)
+        self.assertIsNone(assignment)
+        self.assertEqual(summary, "New check")
+        self.assertEqual(self.phases, ["repairing", "devops", "factorydeveloper"])
+        self.assertEqual(self.decision["agent"], "factorydeveloper")
+        self.assertEqual([c.args[1] for c in ask.call_args_list], [
+            ["--model", name, "--thinking", "low"] for name in ("triage-model", "ops-model", "factory-model")])
+        self.assertIn("# DevOps", ask.call_args_list[1].args[3])
+        self.assertIn("# Factory Developer", ask.call_args_list[2].args[3])
+        self.assertEqual(ask.call_args.args[4]["devOpsPlan"], "Verify isolated listeners.")
+        self.assertNotIn("private-", str(ask.call_args_list))
+        self.assertEqual((self.root / edits["edits"][0]["path"]).read_text(), "before\n")
+
+    def test_non_environment_repair_skips_devops_and_rejects_application_edit(self):
+        edits = self.prepare_specialists()
+        edits["edits"][0]["path"] = "factory/projects/project-a/src/App.cs"
+        ask = Mock(side_effect=[{"reason": "Unclear validator rule"}, edits])
+        with self.assertRaises(worker["ResponseSchemaError"]):
+            self.propose(ask)
+        self.assertEqual(self.phases, ["repairing", "factorydeveloper"])
+
+    def test_devops_project_handoff_requires_architect_and_ba(self):
+        self.prepare_specialists()
+        ask = Mock(side_effect=[{"reason": "Missing isolated test"}, {"owner": "project", "plan": "Test fixture"}])
+        diff, _, assignment = self.propose(ask)
+        self.assertIsNone(diff)
+        self.assertIn("BA", assignment)
+        self.assertIn("task-103", assignment)
+        self.assertIn("Test fixture", assignment)
+        self.assertEqual(self.phases, ["repairing", "devops"])
+
+    def test_missing_operator_prerequisite_stops_at_devops_and_keeps_history(self):
+        self.prepare_specialists()
+        ask = Mock(side_effect=[{"reason": "Missing sandbox"}, {"owner": "operator", "plan": "Provide sandbox"}])
+        diff, summary, assignment = self.propose(ask)
+        self.assertIsNone(diff)
+        self.assertIsNone(assignment)
+        self.assertEqual(self.phases, ["repairing", "devops"])
+        worker["record_history"](self.cache, self.incident, "noChange", summary, decision=self.decision)
+        entry = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))[0]
+        self.assertEqual((entry["agent"], entry["owner"]), ("devops", "operator"))
+        for phase in ("devops", "waiting"):
+            worker["write_status"](self.cache, True, phase, incident=self.incident, agent="devops")
+            status = json.loads((self.cache / "status.json").read_text())
+            self.assertEqual(status.get("agent"), "devops" if phase == "devops" else None)
+
+    def blocked_browser_harness(self):
+        state = json.loads(self.state.read_text())
+        state["deployment"] = {"plan": {"postgres": {"connectionStringEnv": "ConnectionStrings__PrivateDb"}}}
+        task = state["plan"]["tasks"][0]
+        task.update(failureKind="developerBlocked", reworkWorkspace="attempt-5", ownedPaths=["tests/browser"],
+                    comments=[dict(author="reviewer", kind="changesRequested", attempt=4),
+                              dict(author="frontendDeveloper", kind="blocked", attempt=5, body="private-comment")],
+                    error=("FrontendDeveloper blocked: Added a stop in tests/browser/playwright.preview.config.ts: "
+                           "hosted writes cannot run without a verifiable binding to the disposable database and "
+                           "non-delivering sinks. Missing isolation guard. Local verification passed. "
+                           "No hosted writes were attempted. SMTP sink receipt unconfirmed. "
+                           "Host verification and independent QA remain required. token=private-key"))
+        self.state.write_text(json.dumps(state))
+        return state
+
+    def test_preview_binding_gap_routes_only_a_technical_assignment_without_model_or_patch(self):
+        state = self.blocked_browser_harness()
+        ask = Mock(side_effect=AssertionError("Do not forward project data to a specialist"))
+        for role, author in (("FrontendDeveloper", "frontendDeveloper"), ("Developer", "developer")):
+            task = state["plan"]["tasks"][0]
+            task["error"] = task["error"].replace("FrontendDeveloper", role)
+            if role == "Developer":
+                task["error"] = task["error"].replace("Local verification", "Local checks").replace("SMTP", "inFakt")
+            task["comments"][-1]["author"] = author
+            self.state.write_text(json.dumps(state))
+            self.decision.clear()
+            diff, summary, feedback = self.propose(ask)
+            self.assertIsNone(diff)
+            self.assertEqual(self.decision["owner"], "project")
+            for term in ("Architekta", "task-103", "wznowieniu", "tests/browser", "zleć deweloperowi", "Dev", "PostgreSQL",
+                         "SMTP", "inFakt", "zatrzymaj zapisy", "QA", "Reviewera"):
+                self.assertIn(term, feedback)
+            self.assertLessEqual(len(feedback), 1600)
+            self.assertNotIn("private", str((summary, feedback, self.decision)).lower())
+            self.assertEqual(json.loads(self.state.read_text()), state)
+        ask.assert_not_called()
+
+    def test_preview_binding_review_requires_the_managed_browser_attempt_and_no_other_blocker(self):
+        state = self.blocked_browser_harness()
+        task = state["plan"]["tasks"][0]
+        deployment = state["deployment"]
+        eligible = worker["preview_binding_review"]
+        self.assertFalse(eligible(self.incident, task, {}))
+        self.assertFalse(eligible((*self.incident[:-1], "provider-filter"), task, deployment))
+        for change in (dict(failureKind="infrastructure"), dict(reworkWorkspace=None), dict(attempts=6),
+                       dict(ownedPaths=["tests/browser-other"]), dict(comments=[]),
+                       dict(comments=[dict(author="frontendDeveloper", kind="blocked", attempt=4)]),
+                       dict(error=task["error"].replace("FrontendDeveloper", "Qa")),
+                       dict(error=task["error"].replace("passed", "failed")),
+                       dict(error=task["error"].replace("disposable database", "database")),
+                       dict(error=task["error"] + " Missing provider credentials.")):
+            with self.subTest(change=change):
+                self.assertFalse(eligible(self.incident, {**task, **change}, deployment))
+        for author, kind in (("qa", "changesRequested"), ("reviewer", "changesRequested"),
+                             ("architect", "blocked"), ("ba", "blocked"), ("selfFix", "changesRequested")):
+            comments = task["comments"] + [dict(author=author, kind=kind, attempt=5)]
+            self.assertFalse(eligible(self.incident, dict(task, comments=comments), deployment))
+
+    def test_preview_binding_review_keeps_operator_receipt_and_respects_panel_retry_limit(self):
+        self.blocked_browser_harness()
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        receipt = self.cache / ("repair-mail-triage-" + key)
+        receipt.write_text("noChange")
+        worker["record_history"](self.cache, self.incident, "noChange", "Previous refusal",
+                                 decision=dict(agent="devops", owner="operator"))
+        repair = Mock()
+        self.run_monitor(repair, Mock())
+        repair.assert_not_called()
+        self.assertEqual(receipt.read_text(), "noChange")
+
+        # A fresh incident may request a handoff. The panel remains authoritative across attempts.
+        state = json.loads(self.state.read_text())
+        task = state["plan"]["tasks"][0]
+        task.update(attempts=6, reworkWorkspace="attempt-6")
+        task["comments"][-1]["attempt"] = 6
+        self.state.write_text(json.dumps(state))
+        fresh, = worker["blocked_sprints"](self.root)
+        request = self.cache / "resume" / (worker["resume_identity"](fresh) + "-feedback.json")
+        def acknowledge(_):
+            payload = json.loads(request.read_text(encoding="utf-8"))
+            self.assertEqual(payload["attempts"], 6)
+            self.assertIn("tests/browser", payload["feedback"])
+            request.with_suffix(".done").write_text("already-forwarded")
+        repair = Mock(wraps=worker["repair"])
+        settings = dict(os.environ, SELF_FIX_REPO="synthetic", SELF_FIX_VERIFY=sys.executable, SELF_FIX_LOCAL="0")
+        with patch.object(os, "environ", settings), \
+                patch.object(worker["time"], "sleep", side_effect=acknowledge):
+            for _ in range(2):
+                self.run_monitor(repair, Mock(return_value="base"))
+        repair.assert_called_once()
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual([row["outcome"] for row in history], ["alreadyForwarded", "noChange"])
+        self.assertNotIn("private-key", str(history))
+
+    def test_specialist_timeout_preserves_handoff_instead_of_repeating_diagnosis(self):
+        edits = self.prepare_specialists()
+        ask = Mock(side_effect=[{"reason": "Isolated email"}, {"owner": "factory", "plan": "Check the port"},
+                                worker["ModelTimeout"]("pi", 480), edits])
+        with self.assertRaises(worker["ModelTimeout"]):
+            self.propose(ask)
+        file = self.cache / "checkpoint.json"
+        worker["save_model_retry"](file, self.decision, {"factorydeveloper": 1})
+        self.decision = json.loads(file.read_text())["decision"]
+        self.assertIn("+after", self.propose(ask)[0])
+        self.assertEqual(self.phases, ["repairing", "devops", "factorydeveloper", "factorydeveloper"])
+
+    def test_specialists_use_only_their_assigned_skills(self):
+        folder = self.root / ".agent-skills"
+        content = b"---\nname: operations\ndescription: Check evidence\n---\nRead evidence."
+        version = worker["hashlib"].sha256(content).hexdigest().upper()
+        path = folder / "versions" / version / "operations" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+        (folder / "catalog.json").write_text(json.dumps([
+            dict(name="operations", roles=["devops"], version=version, enabled=True)]))
+        flags = worker["self_fix_skill_flags"]
+        self.assertEqual(flags(self.root, "devops"), ["--skill", str(path.resolve())])
+        self.assertEqual(flags(self.root, "factorydeveloper"), [])
+        self.assertEqual(flags(self.root), [])
+
+    def test_legacy_no_change_requires_exact_request_and_only_escalates_once(self):
+        edits = self.prepare_specialists()
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        original = self.cache / ("repair-mail-triage-" + key)
+        original.write_text("noChange")
+        worker["record_history"](self.cache, self.incident, "noChange", "No HTTPS preview proof",
+                                 decision=self.decision)
+        calls = []
+        def repair(incident, root, candidate, report, decision):
+            calls.append(incident)
+            self.decision = decision
+            ask = Mock(side_effect=[{"owner": "factory", "plan": "Fix host"}, edits])
+            self.assertIn("+after", self.propose(ask)[0])
+            self.assertEqual(self.phases, ["devops", "factorydeveloper"])
+            self.assertEqual(ask.call_args.args[4]["operatorObservation"], "Reported evidence")
+            return "verified"
+        request = self.cache / ("escalate-" + key + ".json")
+        self.run_monitor(repair, Mock())
+        request.write_text(json.dumps({"incident": [*self.incident[:3], 1, self.incident[-1]]}))
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [])
+        request.write_text(json.dumps({"incident": self.incident, "context": "Reported evidence"}))
+        self.run_monitor(repair, Mock())
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [self.incident])
+        self.assertEqual(original.read_text(), "noChange")
+        self.assertEqual((self.cache / ("specialist-" + key)).read_text(), "verified")
+
+    def test_queue_receipt_does_not_confirm_start_or_rerun_after_interruption(self):
+        repair = Mock()
+        directory = self.cache / "resume"
+        directory.mkdir()
+        receipt = directory / (worker["resume_identity"](self.incident) + ".done")
+        receipt.write_text("queued")
+        self.assertEqual(worker["await_resume"](receipt, Mock()), "retryQueued")
+        self.assertEqual(worker["await_resume"](receipt, Mock(), handoff=True), "handedOff")
+        receipt.write_text("interrupted")
+        self.assertEqual(worker["await_resume"](receipt, Mock()), "resumeInterrupted")
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        marker = self.cache / ("repair-mail-triage-" + key)
+        marker.write_text("resumed")
+        self.run_monitor(repair, Mock())
+        self.assertFalse((self.cache / "history.json").exists())
+        marker.write_text("retryQueued")
+        data = dict(zip(("project", "sprint", "task", "attempts"), self.incident))
+        receipt.with_suffix(".result").write_text(json.dumps(dict(data, outcome="resumeInterrupted")))
+        self.run_monitor(repair, Mock())
+        self.run_monitor(repair, Mock())
+        self.assertEqual(worker["reported_resume"](self.cache, self.incident, "retryQueued"), "resumeInterrupted")
+        self.assertEqual(marker.read_text(), "retryQueued")
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in history], ["resumeInterrupted"])
+        repair.assert_not_called()
+
+    def test_new_sprint_is_reported_once_even_when_no_longer_blocked(self):
+        repair = Mock()
+        self.state.write_text(json.dumps(dict(status="running")))
+        directory = self.cache / "resume"
+        directory.mkdir()
+        result = directory / (worker["resume_identity"](self.incident) + "-feedback.result")
+        data = dict(zip(("project", "sprint", "task", "attempts"), self.incident))
+        result.write_text(json.dumps(dict(data, outcome="sprintStarted", startedSprint="sprint-0003")))
+        self.run_monitor(repair, Mock())
+        self.run_monitor(repair, Mock())
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in history], ["sprintStarted"])
+        self.assertIn("sprint-0003", history[0]["summary"])
+        repair.assert_not_called()
+
+    def test_declined_devops_handoff_gets_one_host_only_review_without_repeating_feedback(self):
+        self.prepare_specialists()
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        (self.cache / ("repair-mail-triage-" + key)).write_text("noChange")
+        (self.cache / ("specialist-" + key)).write_text("handedOff")
+        worker["record_history"](self.cache, self.incident, "handedOff", "Preview assignment",
+                                 decision=dict(agent="devops", owner="project", plan="Check preview"))
+        state = json.loads(self.state.read_text())
+        comments = state["plan"]["tasks"][0]["comments"] = [
+            dict(id="self-fix-sprint-0002-5", author="selfFix", kind="changesRequested", attempt=5),
+            dict(id="task-103-self-fix-sprint-0002-5-architecture-Ba-blocked", author="ba", kind="blocked",
+                 attempt=4, body="No product change. token=private-value")]
+        calls = []
+        def repair(incident, root, candidate, report, decision):
+            calls.append(incident)
+            self.decision = decision
+            ask = Mock(return_value={"owner": "project", "plan": "Cannot establish isolation"})
+            diff, _, feedback = self.propose(ask)
+            self.assertIsNone(diff)
+            self.assertIsNone(feedback)
+            self.assertEqual(self.phases, ["factorydeveloper"])
+            self.assertIn("No product change", ask.call_args.args[4]["projectDecision"])
+            self.assertNotIn("private-value", str(ask.call_args))
+            return "noChange"
+        self.state.write_text(json.dumps(state))
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [])
+        comments[-1]["attempt"] = 5
+        self.state.write_text(json.dumps(state))
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [], "A business refusal cannot authorize a technical escalation")
+        comments[-1].update(author="architect", id="task-103-self-fix-sprint-0002-5-architecture-Architect-blocked",
+                            body="No product change. Cannot establish preview isolation. token=private-value")
+        self.state.write_text(json.dumps(state))
+        directory = self.cache / "resume"
+        directory.mkdir()
+        pending = directory / (worker["resume_identity"](self.incident) + "-feedback.pending")
+        pending.touch()
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [], "The retry is still running")
+        data = dict(zip(("project", "sprint", "task", "attempts"), self.incident))
+        pending.unlink()
+        pending.with_suffix(".result").write_text(json.dumps(dict(data, outcome="resumeBlocked")))
+        self.run_monitor(repair, Mock())
+        self.run_monitor(repair, Mock())
+        self.assertEqual(calls, [self.incident])
+        self.assertEqual((self.cache / ("factory-review-" + key)).read_text(), "noChange")
+
+    def test_declined_review_handoff_is_bound_to_matching_assignment_and_attempt(self):
+        worker["record_history"](self.cache, self.incident, "handedOff", "Repair the runner",
+                                 decision=dict(agent="devops", owner="project", plan="Check the preview"))
+        state = json.loads(self.state.read_text())
+        comments = state["plan"]["tasks"][0]["comments"] = [
+            dict(author="selfFix", kind="changesRequested", attempt=5),
+            dict(author="architect", kind="blocked", attempt=5, body="Preview unavailable.")]
+        def declined():
+            self.state.write_text(json.dumps(state))
+            return worker["declined_handoff"](self.root, self.cache, self.incident)
+        for prefix in ("review-", "isolated-repair-", "rework-"):
+            assignment = f"self-fix-{prefix}sprint-0002-5"
+            comments[0]["id"] = assignment
+            comments[1]["id"] = "task-103-self-fix-sprint-0002-5-architecture-Architect-blocked"
+            self.assertIsNone(declined())
+            comments[1]["id"] = f"task-103-{assignment}-architecture-Architect-blocked"
+            self.assertEqual(declined()["agent"], "factorydeveloper")
+        for invalid in ("self-fix-review-sprint-0001-5", "self-fix-review-sprint-0002-4", "self-fix-other-sprint-0002-5"):
+            comments[0]["id"] = invalid
+            comments[1]["id"] = f"task-103-{invalid}-architecture-Architect-blocked"
+            self.assertIsNone(declined())
+
     def test_application_finding_goes_to_architect_with_BA_without_patch(self):
         before = self.state.read_bytes()
         ask = Mock(side_effect=[{"diagnosis": "Client issue"}, {"owner": "project", "plan": "Check the form"},
@@ -172,6 +499,8 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.phases, ["diagnosing", "planning", "forwarding"])
         self.assertIn("Architekta", assignment)
         self.assertIn("BA", assignment)
+        self.assertIn("Tylko w sprawach biznesowych", assignment)
+        self.assertIn("wznowieniu", assignment)
         self.assertIn("task-103", assignment)
         self.assertNotIn("untrusted", assignment)
         self.assertNotIn("private-value", str(ask.call_args_list))

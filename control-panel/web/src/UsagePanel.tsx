@@ -44,7 +44,7 @@ export function UsageBreakdown({ usage }: { usage: UsageTotals }) {
 }
 
 const timestamp = new Intl.DateTimeFormat('pl-PL', { dateStyle: 'short', timeStyle: 'medium' });
-function duration(ms: number | null, extra = 0) {
+export function duration(ms: number | null, extra = 0) {
   if (ms === null) return '—';
   const seconds = Math.floor((ms + extra) / 1000);
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
@@ -87,7 +87,7 @@ function Timing({ timing }: { timing: ProjectTiming }) {
       <div><dt>Suma sesji</dt><dd>{duration(timing.sessionMs, delta * timing.runningCount)}</dd><small>{countSessions(timing.sessionCount)}{active && ` · w toku ${timing.runningCount}`}</small></div>
       <div><dt>Łączny czas zadań</dt><dd>{duration(timing.taskMs, delta * timing.runningCount)}</dd><small>Rozpoczęto {timing.taskCount}/{timing.totalTasks}</small></div>
     </dl>
-    <p className="muted">Czas zadań obejmuje przerwy między próbami. Suma sesji obejmuje tylko czas pracy. Równoległe zadania liczą się osobno w obu sumach.</p>
+    <p className="muted">Łączny czas zadań obejmuje przerwy między próbami. Suma sesji obejmuje też oczekiwanie na model. Czas pracy bez przerw i oczekiwania znajdziesz na kartach zadań. Zadania równoległe liczą się osobno.</p>
     {timing.partial && <p className="notice">{timing.attemptCount > timing.sessionCount
       ? `Czas sesji zapisano dla ${timing.sessionCount} z ${timing.attemptCount} prób. Pozostałe próby pominięto w sumie sesji.`
       : 'Historia czasu jest niepełna. Pokazujemy tylko zapisane przedziały.'}</p>}

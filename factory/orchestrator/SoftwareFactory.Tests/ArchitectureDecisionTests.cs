@@ -43,7 +43,7 @@ public sealed class ArchitectureDecisionTests
     }
 
     [Fact]
-    public async Task ArchitectReportSurvivesParsingAndJournalAfterBusinessDecision()
+    public async Task TechnicalArchitectReportSurvivesParsingAndJournalWithoutBusinessRoundTrip()
     {
         using var f = new Fixture();
         var history = f.Store.HistoryPath("proj1");
@@ -54,15 +54,15 @@ public sealed class ArchitectureDecisionTests
         f.Agents.OnRun = request => Task.FromResult(request.Role == AgentRole.Architect
             ? PiAgentRunner.ParseResult(json) : f.Agents.Default(request));
         await team.ExecuteAsync(AgentRole.Architect, "task-101", f.Store.ProjectPath("proj1"), "Design", default);
-        var calls = f.Agents.Calls.ToArray();
-        Assert.Equal(AgentRole.Ba, calls[0].Role);
-        Assert.Contains("architectureDecisions", calls[1].Instructions);
+        var call = Assert.Single(f.Agents.Calls);
+        Assert.Equal(AgentRole.Architect, call.Role);
+        Assert.Contains("architectureDecisions", call.Instructions);
         var row = Assert.Single(File.ReadLines(Path.Combine(history, "events.jsonl"))
             .Select(line => JsonSerializer.Deserialize<JsonElement>(line)),
             x => x.GetProperty("kind").GetString() == "agent.response" && x.GetProperty("agent").GetString() == "Architect");
         Assert.Equal("task-101", row.GetProperty("taskId").GetString());
         Assert.Equal("sprint-0001", row.GetProperty("sprintId").GetString());
-        Assert.Equal(calls[1].InvocationId, row.GetProperty("invocationId").GetString());
+        Assert.Equal(call.InvocationId, row.GetProperty("invocationId").GetString());
         Assert.Equal(Entry.Decision, row.GetProperty("data").GetProperty("architectureDecisions")[0].GetProperty("decision").GetString());
     }
 }

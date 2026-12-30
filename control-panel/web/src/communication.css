@@ -163,13 +163,24 @@
 .map-history li + li { border-top: 1px solid var(--line); }
 .map-history time, .map-history li > span { color: var(--muted); font-size: 12px; }
 .map-history .button { min-height: 32px; padding: 5px 10px; }
-.agent-counts { gap: 14px; font-size: 13px; }
+.factory-repair-notice {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; padding: 11px 16px;
+  background: color-mix(in srgb, var(--warning-soft) 67%, var(--surface)); color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 22%, transparent); border-radius: 12px; font-size: 13px;
+}
+.factory-repair-notice a { display: flex; align-items: center; gap: 5px; margin-left: auto; font-size: 12px; font-weight: 650; color: inherit; }
+.factory-repair-notice a:hover { text-decoration: underline; }
+.agent-counts { gap: 8px 14px; flex-wrap: wrap; font-size: 13px; }
 .agent-counts span { gap: 6px; }
 .agent-counts span + span { padding-left: 15px; border-left: 1px solid light-dark(#d8dfe9, var(--line)); }
 .agent-counts .dot { width: 6px; height: 6px; margin-right: 3px; }
 .directory { margin: 28px 0; }
 .directory-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-.directory-head h2 { font-size: 21px; }
+.directory-head h2 { display: flex; align-items: center; gap: 10px; font-size: 21px; }
+.directory-head h2 svg { color: var(--accent); }
+.directory-repair { border-top: 1px solid var(--line); padding-top: 24px; }
+.directory-repair .directory-head h2 svg { color: var(--warning); }
+.directory-repair .agent-head .tile-icon { background: var(--warning-soft); }
 .switch-group { display: flex; padding: 3px; background: light-dark(#e9edf5, var(--surface)); border-radius: 9px; }
 .switch-group button { color: var(--muted); font-size: 12px; font-weight: 570; border: 0; background: none; border-radius: 7px; padding: 7px 14px; }
 .switch-group button[aria-pressed=true] { color: var(--ink); background: light-dark(#fff, var(--accent-soft)); box-shadow: 0 1px 4px #14285220; }
@@ -243,6 +254,8 @@
   .agent-grid { gap: 12px; }
   .directory { margin-block: 20px; }
   .directory-head h2 { font-size: 18px; }
+  .agent-counts span:first-child { width: 100%; }
+  .agent-counts span + span { padding-left: 0; border-left: none; }
   .switch-group button { padding: 7px 9px; }
 }
 @container (max-width: 500px) {

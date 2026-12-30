@@ -21,6 +21,7 @@ const purposes: Record<string, string> = {
   'implementation-verification': 'Weryfikacja zmiany',
 };
 const roleNames: Record<string, string> = {
+  DevOps: 'DevOps', FactoryDeveloper: 'Factory Developer',
   Qa: 'QA', Ba: 'BA', FrontendDeveloper: 'Frontend Developer', LogAnalyst: 'Log Analyst', CodeQuality: 'Code Quality', SelfFix: 'Self Fix',
   DesignSystem: 'Design System',
 };

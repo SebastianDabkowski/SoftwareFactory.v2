@@ -300,6 +300,7 @@ public sealed partial class FactoryOrchestrator
                 + "Do not return blocked merely because the host has not yet executed your candidate probes. Do not request execution from Architect/team consultation (read-only). Return blocked only for a genuine external/source blocker. "
                 + "If you reproduced a browser regression in accepted tests/ already recorded by the host in an OPEN deployment ticket, return status=blocked, approved=false, messages=[], sourceRegression:{bugId,testPath}. Use the exact ticket ID and project-relative .spec file, describe the assertion and observed behavior, and retain the full scripts. Do not use this field for Docker, missing tools or other environment blockers. The host will corroborate against its own failure evidence; this is never an approval. "
                 + "Also use this handoff for a host-recorded NETSDK1013 empty TargetFramework reproduced by dotnet test in a clean copy without bin/obj. Set testPath to the exact tests/...csproj from the plan, include NETSDK1013 and the command in the summary, and leave the project file to the Developer. "
+                + "For a source defect confirmed by the host launch harness and QA or Reviewer in the same open deployment ticket, set sourceRegression.testPath to the exact reviewed src/ file. Preserve the failing scenario. Include its precise assertion and path in the report, never private values. Do not edit that source or report infrastructure failures as regressions. "
                 + "After host checks, Reviewer and integration pass, the host performs the separate persistent launch. No push, admin privileges, production or secrets.", ct, feedbackImages: feedbackImages);
             state.Deployment.Execution.DeveloperSummary = result.Summary;
             await CommitChangesAsync(journal, workspace, task, AgentRole.Deployer, result.Summary);
@@ -475,7 +476,8 @@ public sealed partial class FactoryOrchestrator
                 if (!StageReleaseSnapshots.MatchesSource(root, sourceHashes))
                     throw new RevisionRequiredException("Stage preparation changed accepted source files.");
             }
-            return await VerifyServiceLaunchAsync(stage, root, journal, ct, checks, "stage", publicBasePath);
+            var probe = ReleaseServicePlan.ForProbe(store, project, stage, root);
+            return await VerifyServiceLaunchAsync(probe, root, journal, ct, checks, "stage", publicBasePath);
         }
         finally
         {

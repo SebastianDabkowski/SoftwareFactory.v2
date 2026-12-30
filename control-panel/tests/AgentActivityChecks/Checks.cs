@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
 using SoftwareFactory.Core;
 
 var start = new DateTimeOffset(2026, 12, 13, 23, 12, 14, TimeSpan.Zero);
@@ -27,11 +28,17 @@ void Check(bool ok, string description)
 
 var prompt = Row(-20, "agent.prompt", new { prompt = "private text" });
 var settled = Row(0, "pi.event", new { type = "agent_settled" });
+var transport = Row(1, "agent.transport.retry", new { delaySeconds = 15, retry = 1, maxRetries = 3 });
+Check(Read(2, prompt, settled, transport).Waits.Single() is { Reason: "transport", WaitId: null },
+    "Transport errors must be separate from model quota");
+var recovered = Read(17, prompt, settled, transport, Row(16, "agent.transport.resumed", new { retry = 1 }));
+Check(recovered.Waits.Count == 0 && recovered.Active.Single().Id == architect,
+    "Resume the transport invocation after backoff");
 var retryAt = start.AddHours(1);
 var limited = Row(0, "agent.usage_limit.retry", new { retry = 1, maxRetries = 1, delaySeconds = 3600, retryAt });
 var wait = Read(1200, prompt, settled, limited);
 Check(wait.Active.Count == 0 && wait.Waits.Single() is
-    { Role: "architect", Reason: "usageLimit", TaskId: "sprint-planning", SprintId: null, Retry: 1, MaxRetries: 1 } usage
+    { Role: "architect", Reason: "usageLimit", TaskId: "sprint-planning", SprintId: null, Retry: 1, MaxRetries: 1, WaitId: null } usage
     && usage.Id == architect && usage.At == start && usage.RetryAt == retryAt, "Planning wait outlives the active timeout");
 Check(!JsonSerializer.Serialize(wait).Contains("private text"), "Activity summary must omit prompt data");
 var late = Read(3610, limited, Row(3601, "pi.stderr", new { text = "background" }));
@@ -44,6 +51,27 @@ var active = Read(3602, prompt, settled, limited, resumed);
 Check(active.Waits.Count == 0 && active.Active.Single().Id == architect, "Same invocation resumes after settled");
 Check(Read(3602, prompt, settled, limited, resumed, Row(3602, "agent.response", new { })).Active.Count == 0,
     "Completed retry no longer active");
+
+var firstWaitId = Guid.NewGuid().ToString("N");
+var nextWaitId = Guid.NewGuid().ToString("N");
+var firstWait = Row(0, "agent.usage_limit.retry", new { waitId = firstWaitId, delaySeconds = 1800 });
+var manualResume = Row(12, "agent.usage_limit.resumed", new { waitId = firstWaitId, manual = true });
+var nextWait = Row(14, "agent.usage_limit.retry", new { waitId = nextWaitId, delaySeconds = 1800 });
+var waitingAgent = Read(5, prompt, settled, firstWait).Waits.Single();
+Check(waitingAgent.WaitId == firstWaitId && waitingAgent.RetryAt == start.AddMinutes(30),
+    "A valid wait id belongs to a single 30-minute usage-limit pause");
+var manuallyResumed = Read(13, prompt, settled, firstWait, manualResume);
+Check(manuallyResumed.Waits.Count == 0 && manuallyResumed.Active.Single().StartedAt == start.AddSeconds(12),
+    "An explicit resume immediately restores the invocation to active before the next Pi event");
+Check(Read(15, firstWait, manualResume, nextWait, manualResume).Waits.Single().WaitId == nextWaitId,
+    "A duplicate wake event cannot clear a later wait of the same invocation");
+Check(Read(1801, firstWait, Row(1800, "agent.usage_limit.resumed", new { waitId = firstWaitId, manual = false }))
+    .Active.Single().Id == architect, "The timer also resumes the same invocation");
+Check(Read(5, Row(0, "agent.rate_limit.retry", new { waitId = firstWaitId, delaySeconds = 30 })).Waits.Single().WaitId is null,
+    "HTTP 429 and provider backoff cannot be overridden");
+foreach (var malformedId in new[] { "../bad", Guid.Empty.ToString("N"), Guid.NewGuid().ToString(), firstWaitId + " " })
+    Check(Read(5, Row(0, "agent.usage_limit.retry", new { waitId = malformedId, delaySeconds = 1800 })).Waits.Single().WaitId is null,
+        "A malformed id must never enable a resume action");
 
 var rateLimited = Row(10, "agent.rate_limit.retry", new { retry = 2, maxRetries = 3, delaySeconds = 30 }, true);
 var blocked = Read(11, limited, "{bad json", rateLimited);
@@ -67,13 +95,58 @@ Console.WriteLine("Agent activity checks passed.");
 
 var scratch = Directory.CreateTempSubdirectory("factory-agent-evals-");
 var selfFixState = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATE");
+var selfFixStatus = Environment.GetEnvironmentVariable("FACTORY_SELF_FIX_STATUS_PATH");
 try
 {
     Environment.SetEnvironmentVariable("FACTORY_SELF_FIX_STATE", scratch.FullName);
+    Environment.SetEnvironmentVariable("FACTORY_SELF_FIX_STATUS_PATH", null);
     var store = new FactoryStore(scratch.FullName);
     store.Initialize();
+    await File.WriteAllTextAsync(Path.Combine(store.Root, "factory.json"), Json.Serialize(options));
+    var view = new FactoryView(store, NullLogger<FactoryView>.Instance,
+        new ProjectUsage(store, NullLogger<ProjectUsage>.Instance),
+        new CommandQueue(null, store, NullLogger<CommandQueue>.Instance));
+    foreach (var (id, name) in new[] { ("devops", "DevOps"), ("factorydeveloper", "Factory Developer") })
+    {
+        await File.WriteAllTextAsync(Path.Combine(store.Root, "agents", id + ".md"), "Read-only repair instructions");
+        await File.WriteAllTextAsync(Path.Combine(store.Root, "status.json"), Json.Serialize(new
+        {
+            phase = "verifying", mode = "repair", updatedAt = start, project = "beta", agent = id
+        }));
+        var overview = JsonSerializer.SerializeToElement(await view.OverviewAsync(false, default), Json.Options);
+        var agent = overview.GetProperty("agents").EnumerateArray().Single(a => a.GetProperty("id").GetString() == id);
+        Check(agent.GetProperty("name").GetString() == name && agent.GetProperty("hasDefinition").GetBoolean()
+            && agent.GetProperty("invocations").GetArrayLength() == 0
+            && overview.GetProperty("selfFix").GetProperty("agent").GetString() == id,
+            "The specialist remains visible during verification without faking project agent calls.");
+    }
     store.CreateProject("alpha");
     store.CreateProject("beta");
+    async Task<DateTimeOffset?> LastActivity(string project)
+    {
+        var overview = JsonSerializer.SerializeToElement(await view.OverviewAsync(false, default), Json.Options);
+        var item = overview.GetProperty("projects").EnumerateArray().Single(p => p.GetProperty("name").GetString() == project);
+        var at = item.GetProperty("lastAgentActivityAt");
+        return at.ValueKind == JsonValueKind.Null ? null : at.GetDateTimeOffset();
+    }
+    Check(await LastActivity("beta") is null, "State writes alone are not agent activity");
+    var events = Path.Combine(store.HistoryPath("alpha"), "events.jsonl");
+    await File.WriteAllTextAsync(events, string.Join('\n', prompt, settled, Row(-2, "agent.response", new { }),
+        Row(50, "runtime.started", new { }), Row(60, "agent.usage_limit.retry", new { }), ""));
+    Check(await LastActivity("alpha") == start, "The newest genuine agent event wins even out of order");
+    await File.AppendAllTextAsync(events, Row(20, "agent.prompt", new { }, parallel: true));
+    Check(await LastActivity("alpha") == start, "Uncommitted agent activity is ignored");
+    await File.AppendAllTextAsync(events, "\n");
+    Check(await LastActivity("alpha") == start.AddSeconds(20), "Polling picks up a new invocation before it consumes tokens");
+    await File.WriteAllTextAsync(events, Row(-1, "agent.error", new { }) + "\n");
+    Check(await LastActivity("alpha") == start.AddSeconds(-1), "Replacing the journal drops stale activity");
+    await File.WriteAllTextAsync(Path.Combine(scratch.FullName, "history.json"), Json.Serialize(new[] {
+        new FactoryView.SelfFixHistoryEntry(start, "alpha", "sprint-0001", "task-101", 1, "noChange", "Review", [])
+    }));
+    Check(await LastActivity("alpha") == start && await LastActivity("beta") is null,
+        "A Self Fix action affects only the project being repaired");
+    File.Delete(Path.Combine(scratch.FullName, "history.json"));
+    Console.WriteLine("Project activity timestamps passed.");
     using var dashboard = new AgentEvalDashboard(store);
     Task<AgentEvalDashboard.Report> Evals(string mode = "online", string? role = null, string? project = null, int days = 7,
         string? model = null) => dashboard.ReadAsync(mode, days, role, project, model, start, default);
@@ -151,13 +224,34 @@ try
         && repairs.Recent.Select(e => e.Id).Distinct().Count() == 4
         && !Json.Serialize(repairs).Contains("private summary") && (await Evals(role: "SelfFix", project: "alpha")).Recent.Length == 0,
         "Self Fix measures only known projects and validation states without incident contents");
+    var sampleRepair = history.First();
+    var specialistHistory = history.Concat([
+        sampleRepair with { Agent = "devops" },
+        sampleRepair with { Agent = "factorydeveloper" },
+        sampleRepair with { Agent = "reviewer" }
+    ]);
+    await File.WriteAllTextAsync(Path.Combine(scratch.FullName, "history.json"), Json.Serialize(specialistHistory));
+    var repairResults = await Evals(project: "beta");
+    Check((await Evals(role: "SelfFix")).Recent.Length == 4
+        && (await Evals(role: "DevOps")).ByRole.Single() is { Role: "DevOps", Passed: 1 }
+        && (await Evals(role: "FactoryDeveloper")).ByRole.Single() is { Role: "FactoryDeveloper", Passed: 1 }
+        && repairResults.Recent.Count(r => r.Purpose == "self-fix-validation") == 6
+        && repairResults.Recent.Where(r => r.Purpose == "self-fix-validation").Select(r => r.Id).Distinct().Count() == 6,
+        "Attribute repair validation to its specialist, keep legacy Self Fix rows and ignore non-repair roles.");
     Console.WriteLine("Agent eval dashboard checks passed.");
 
     ProjectNeedChecks.Run(store);
     Console.WriteLine("Project need checks passed.");
+
+    await ProjectDiskChecks.RunAsync(store);
+    Console.WriteLine("Project disk usage checks passed.");
+
+    SelfFixResumeChecks.Run(store);
+    Console.WriteLine("Self Fix handoff checks passed.");
 }
 finally
 {
     Environment.SetEnvironmentVariable("FACTORY_SELF_FIX_STATE", selfFixState);
+    Environment.SetEnvironmentVariable("FACTORY_SELF_FIX_STATUS_PATH", selfFixStatus);
     scratch.Delete(recursive: true);
 }

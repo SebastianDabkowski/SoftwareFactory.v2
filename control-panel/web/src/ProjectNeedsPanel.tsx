@@ -47,46 +47,51 @@ export function ProjectNeedsPanel({ project, needs = [], cards, enabled, saved, 
     }
   }
 
-  return <section className="panel inset project-needs" aria-labelledby="needs-heading">
-    <h2 id="needs-heading">Potrzeby projektu</h2>
-    <p className="muted">Architekt uzgodni zakres z analitykiem biznesowym (BA). Po akceptacji zaktualizuje cel i wymagania oraz przygotuje zadania dla zespołu.</p>
-    <form onSubmit={submit}>
-      <label className="field">Opis potrzeby
-        <textarea required rows={8} maxLength={limit} value={text} disabled={!enabled || saving}
-          aria-describedby="need-hint need-limit"
-          placeholder="Opisz, kto potrzebuje zmiany, w jakiej sytuacji i jaki efekt chce osiągnąć. Pomiń hasła i inne poufne dane."
-          onChange={event => { setText(event.target.value); setError(''); }} />
-      </label>
-      {error && <p className="notice" role="alert">{error}</p>}
-      <div className="need-actions">
-        <p id="need-hint" className="muted" role="status">{!enabled ? 'Dodawanie potrzeb jest teraz niedostępne.'
-          : duplicate ? 'Ta potrzeba już czeka na analizę.'
-            : <>{nextStep(project)} Analiza i realizacja zadań zużywają płatne tokeny.</>}</p>
-        <span id="need-limit" className="muted">{text.length} / {limit}</span>
-        <button type="submit" className="button primary" disabled={!canSend}>{saving ? 'Dodawanie…' : 'Dodaj do analizy'}</button>
-      </div>
-    </form>
-    {needs.length > 0 && <div className="need-history">
-      <h3>Historia potrzeb <span className="count">{needs.length}</span></h3>
-      {[...needs].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).map(need => {
-        const [label, tone] = need.outcome ? outcomes[need.outcome] : ['Czeka na analizę', 'blue'];
-        return <details key={need.id}>
-          <summary>
-            <span className={`badge ${tone}`}>{label}</span>
-            <span className="need-description">{need.description}</span>
-            <time className="muted" dateTime={need.createdAt}>{new Date(need.createdAt).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' })}</time>
-          </summary>
-          {need.reason && <p>{need.reason}</p>}
-          {need.analysis && need.analysis !== need.reason && <p className="muted">{need.analysis}</p>}
-          {need.taskIds.length > 0 && <div className="need-tasks">Powiązane zadania
-            {need.taskIds.map(id => {
-              const task = tasks.get(id);
-              return task ? <button type="button" className="text-button mono" key={id} title={task.title}
-                onClick={() => openTask(task)}>{id}</button> : <span className="mono" key={id}>{id}</span>;
-            })}
-          </div>}
-        </details>;
-      })}
-    </div>}
+  return <section className="panel" aria-labelledby="needs-heading">
+    <details className="inset project-needs">
+      <summary className="section-toggle">
+        <h2 id="needs-heading">Potrzeby projektu</h2>
+        {needs.length > 0 && <span className="count">{needs.length}</span>}
+      </summary>
+      <p className="muted">Architekt uzgodni zakres z analitykiem biznesowym (BA). Po akceptacji zaktualizuje cel i wymagania oraz przygotuje zadania dla zespołu.</p>
+      <form onSubmit={submit}>
+        <label className="field">Opis potrzeby
+          <textarea required rows={8} maxLength={limit} value={text} disabled={!enabled || saving}
+            aria-describedby="need-hint need-limit"
+            placeholder="Opisz, kto potrzebuje zmiany, w jakiej sytuacji i jaki efekt chce osiągnąć. Pomiń hasła i inne poufne dane."
+            onChange={event => { setText(event.target.value); setError(''); }} />
+        </label>
+        {error && <p className="notice" role="alert">{error}</p>}
+        <div className="need-actions">
+          <p id="need-hint" className="muted" role="status">{!enabled ? 'Dodawanie potrzeb jest teraz niedostępne.'
+            : duplicate ? 'Ta potrzeba już czeka na analizę.'
+              : <>{nextStep(project)} Analiza i realizacja zadań zużywają płatne tokeny.</>}</p>
+          <span id="need-limit" className="muted">{text.length} / {limit}</span>
+          <button type="submit" className="button primary" disabled={!canSend}>{saving ? 'Dodawanie…' : 'Dodaj do analizy'}</button>
+        </div>
+      </form>
+      {needs.length > 0 && <div className="need-history">
+        <h3>Historia potrzeb <span className="count">{needs.length}</span></h3>
+        {[...needs].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).map(need => {
+          const [label, tone] = need.outcome ? outcomes[need.outcome] : ['Czeka na analizę', 'blue'];
+          return <details key={need.id}>
+            <summary>
+              <span className={`badge ${tone}`}>{label}</span>
+              <span className="need-description">{need.description}</span>
+              <time className="muted" dateTime={need.createdAt}>{new Date(need.createdAt).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' })}</time>
+            </summary>
+            {need.reason && <p>{need.reason}</p>}
+            {need.analysis && need.analysis !== need.reason && <p className="muted">{need.analysis}</p>}
+            {need.taskIds.length > 0 && <div className="need-tasks">Powiązane zadania
+              {need.taskIds.map(id => {
+                const task = tasks.get(id);
+                return task ? <button type="button" className="text-button mono" key={id} title={task.title}
+                  onClick={() => openTask(task)}>{id}</button> : <span className="mono" key={id}>{id}</span>;
+              })}
+            </div>}
+          </details>;
+        })}
+      </div>}
+    </details>
   </section>;
 }

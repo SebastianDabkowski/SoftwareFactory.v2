@@ -24,7 +24,7 @@ internal static class ProjectBoard
     }
 
     public static BoardView Build(ProjectState state, IReadOnlyList<PanelSubmission> entries, IReadOnlyDictionary<string, UsageTotals> usage,
-        IReadOnlyDictionary<string, UsageTotals> bugUsage)
+        IReadOnlyDictionary<string, UsageTotals> bugUsage, IReadOnlyDictionary<string, TaskTiming>? timings = null)
     {
         var tasks = state.Plan?.Tasks ?? [];
         var bugs = state.Bugs.Where(bug => bug.MergedIntoBugId is null).ToArray();
@@ -69,12 +69,15 @@ internal static class ProjectBoard
                 && decisions.GetValueOrDefault(need.Id).Receipt?.Id == task.FeedbackId);
             var author = task.FeedbackId is not null && !fromNeed ? "Owner" : task.IsRepair ? "Host" : "Architect";
             var sprint = sprints.FirstOrDefault(s => s.TaskIds.Contains(task.Id));
+            var timing = timings?.GetValueOrDefault(task.Id);
             var related = bugs.Where(b => b.TaskId == task.Id || b.SourceRepairTaskId == task.Id).Select(b => b.Id).ToArray();
             cards.Add(new(task.Id, task.Id, "task", task.Title, FactoryDiagnostics.Clip(task.Description), Column(task.Status, task.Execution.Phase),
                 author, sprint?.Id, task.Status == WorkStatus.Done, task.Status == WorkStatus.Failed ? "Wymaga poprawki lub wznowienia" : null,
                 FactoryDiagnostics.Clip(task.Error), task.AcceptanceCriteria.Take(20).Select(c => FactoryDiagnostics.Clip(c)).OfType<string>().ToArray(),
                 task.DependsOn, related, linked.Select(s => s.Id).ToArray(), task.Execution.CodeQuality, usage.GetValueOrDefault(task.Id),
-                task.StartTask, task.EndTask, task.SessionStart, task.SessionEnd, TaskComments(task)));
+                task.StartTask ?? timing?.StartedAt, task.EndTask ?? timing?.EndedAt,
+                task.SessionStart ?? timing?.Latest?.StartedAt, task.SessionEnd ?? timing?.Latest?.EndedAt,
+                TaskComments(task), Timing: timing));
         }
         foreach (var bug in bugs)
         {
@@ -188,7 +191,7 @@ internal sealed record BoardCard(string Id, string Number, string Kind, string T
     string? SprintId, bool Completed, string? Note, string? Error, IReadOnlyList<string> AcceptanceCriteria, IReadOnlyList<string> Dependencies,
     IReadOnlyList<string> RelatedIds, IReadOnlyList<string> SubmissionIds, CodeQualityReference? CodeQuality = null, UsageTotals? Usage = null,
     DateTimeOffset? StartTask = null, DateTimeOffset? EndTask = null, DateTimeOffset? SessionStart = null, DateTimeOffset? SessionEnd = null,
-    IReadOnlyList<BoardComment>? Comments = null, bool NeedsReply = false);
+    IReadOnlyList<BoardComment>? Comments = null, bool NeedsReply = false, TaskTiming? Timing = null);
 internal sealed record BoardComment(string Id, DateTimeOffset? At, string Author, string Kind, string Body, int? Attempt);
 internal sealed record BoardCounts(int Open, int Total, int Completed);
 internal sealed record BoardView(IReadOnlyList<BoardCard> Cards, BoardCounts Tasks, BoardCounts Bugs, IReadOnlyList<BoardSubmission> Submissions,

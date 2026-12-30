@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { postJson, request, type ProjectDetail } from './api';
 import './project-deletion.css';
 
-type Props = Pick<ProjectDetail, 'project' | 'stageRuntime'> & {
+type Props = Pick<ProjectDetail, 'project' | 'stageRuntime' | 'productionRuntime'> & {
   enabled: boolean;
   busy: boolean;
   onDeleted: (cleanupIncomplete: boolean) => void;
@@ -10,12 +10,12 @@ type Props = Pick<ProjectDetail, 'project' | 'stageRuntime'> & {
 type Preview = { project: string; displayName: string; revision: string; hasWorkspaces: boolean; hasDatabase: boolean };
 type Result = { deleted: true; cleanupIncomplete: boolean };
 
-function deletionBlock({ project, stageRuntime, enabled, busy }: Props) {
+function deletionBlock({ project, stageRuntime, productionRuntime, enabled, busy }: Props) {
   if (!enabled) return 'Usuwanie wymaga włączonego sterowania i aktualnych danych projektu.';
   if (project.activeSprintId || project.status === 'running') return 'Przed usunięciem projektu poczekaj na zakończenie sprintu.';
   const active = (status: string) => status === 'running' || status === 'starting';
-  if (project.runtime.supervisorAlive || active(project.runtime.status) || (stageRuntime && (stageRuntime.alive || active(stageRuntime.status))))
-    return 'Przed usunięciem projektu zatrzymaj działające środowiska Dev i Stage.';
+  if (project.runtime.supervisorAlive || active(project.runtime.status) || [stageRuntime, productionRuntime].some(r => r?.alive || (r && active(r.status))))
+    return 'Przed usunięciem projektu zatrzymaj działające środowiska Dev, Stage i Prod.';
   if (busy || project.lock !== 'free') return 'Projekt jest zajęty. Poczekaj na zakończenie operacji.';
 }
 

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { postJson, type BoardCard, type BoardColumn, type Submission } from './api';
-import { UsageBreakdown, UsageSummary } from './UsagePanel';
+import { duration as formatDuration, UsageBreakdown, UsageSummary } from './UsagePanel';
 import './kanban.css';
 
 const icons = {
@@ -28,10 +28,28 @@ function duration(start: string | null | undefined, end: string | null | undefin
   if (!start) return '—';
   const from = Date.parse(start), to = end ? Date.parse(end) : now;
   if (!Number.isFinite(from) || !Number.isFinite(to)) return '—';
-  let seconds = Math.max(0, Math.floor((to - from) / 1000));
-  const hours = Math.floor(seconds / 3600); seconds %= 3600;
-  const minutes = Math.floor(seconds / 60); seconds %= 60;
-  return [hours, minutes, seconds].map(value => String(value).padStart(2, '0')).join(':');
+  return formatDuration(Math.max(0, to - from));
+}
+
+function CardTimes({ card, now, details = false }: { card: BoardCard; now: number; details?: boolean }) {
+  const timing = card.timing;
+  const elapsed = timing?.runningAt ? Math.max(0, now - Date.parse(timing.runningAt)) : 0;
+  const waiting = timing?.waitingUntil && timing.runningAt
+    ? Math.max(0, Math.min(elapsed, Date.parse(timing.waitingUntil) - Date.parse(timing.runningAt))) : 0;
+  const limits = timing?.waitingForTransport ? 0 : waiting;
+  const transport = waiting - limits;
+  const wall = duration(card.startTask, card.endTask, now);
+  return <dl className={details ? 'kanban-card-fields' : 'kanban-timing'}>
+    {timing && <>
+      <div><dt><TicketIcon name="clock" />Czas pracy</dt><dd>{formatDuration(timing.activeMs, elapsed - waiting)}</dd></div>
+      <div><dt>Limity modelu</dt><dd>{formatDuration(timing.limitMs, limits)}</dd></div>
+      {(details || !!timing.transportMs || transport > 0) && <div><dt>Łączność</dt><dd>{formatDuration(timing.transportMs, transport)}</dd></div>}
+      {details && <div><dt>Między próbami</dt><dd>{formatDuration(timing.breakMs)}</dd></div>}
+    </>}
+    <div><dt>{!timing && <TicketIcon name="clock" />}Od startu</dt><dd>{wall}</dd></div>
+    <div><dt>Ostatnia sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div>
+    {timing?.partial && <div className="kanban-partial"><dt>Niepełna historia</dt><dd>—</dd></div>}
+  </dl>;
 }
 
 export function Kanban({ project, cards, selected, setSelected, submissions, feedbackError, canComment, onCommentSaved }: {
@@ -40,6 +58,11 @@ export function Kanban({ project, cards, selected, setSelected, submissions, fee
 }) {
   const [filter, setFilter] = useState<'all' | BoardCard['kind']>('all');
   const [now, setNow] = useState(() => Date.now());
+  const received = useMemo(() => Date.now(), [cards]);
+  // Use the server clock for open task sessions even if the viewer's device has clock skew.
+  const clock = (card: BoardCard) => card.timing
+    ? card.timing.runningAt ? Date.parse(card.timing.runningAt) + Math.max(0, now - received) : NaN
+    : now;
   useEffect(() => {
     if (!cards.some(card => card.startTask && !card.endTask)) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -64,7 +87,7 @@ export function Kanban({ project, cards, selected, setSelected, submissions, fee
         return <section key={column.id} className="kanban-column" data-stage={column.id} aria-labelledby={`kanban-${column.id}`}>
           <div className="kanban-column-head"><h3 id={`kanban-${column.id}`}>{column.title}</h3><span className="count" aria-label={`${items.length} kart`}>{items.length}</span></div>
           {items.length ? <ul className="kanban-list" tabIndex={0} aria-label={`Karty: ${column.title}`}>
-            {items.map(card => <TicketCard key={`${card.kind}:${card.id}`} card={card} now={now}
+            {items.map(card => <TicketCard key={`${card.kind}:${card.id}`} card={card} now={clock(card)}
               needsReply={card.needsReply || card.submissionIds.some(id => byId.get(id)?.awaitingReply)}
               open={() => setSelected(card)} />)}
           </ul> : <p className="kanban-empty">Brak kart</p>}
@@ -73,7 +96,7 @@ export function Kanban({ project, cards, selected, setSelected, submissions, fee
     </div></div>
     {active && <CardDialog project={project} card={active} reports={active.submissionIds.flatMap(id => {
       const item = byId.get(id); return item ? [item] : [];
-    })} now={now} canComment={canComment} onCommentSaved={onCommentSaved} close={() => setSelected(undefined)} />}
+    })} now={clock(active)} canComment={canComment} onCommentSaved={onCommentSaved} close={() => setSelected(undefined)} />}
   </section>;
 }
 
@@ -88,10 +111,7 @@ function TicketCard({ card, needsReply, now, open }: {
       <span title="Sprint"><TicketIcon name="sprint" />{card.sprintId ?? 'Bez sprintu'}</span>
       {!!card.comments?.length && <span aria-label={`Komentarze: ${card.comments.length}`} title="Komentarze"><TicketIcon name="comment" />{card.comments.length}</span>}
     </div>
-    {(card.startTask || card.sessionStart) && <dl className="kanban-timing">
-      <div><dt><TicketIcon name="clock" />Łącznie</dt><dd>{duration(card.startTask, card.endTask, now)}</dd></div>
-      <div><dt>Sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div>
-    </dl>}
+    {(card.startTask || card.sessionStart) && <CardTimes card={card} now={now} />}
     {card.usage && <p className="kanban-card-usage" title={card.kind === 'bug' ? 'Zużycie przypisane do błędu' : 'Zużycie zadania'}><UsageSummary usage={card.usage} /></p>}
     {needsReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true" />Wymaga odpowiedzi</p>}
     {card.note && <p className="kanban-card-note">{card.note}</p>}
@@ -125,12 +145,11 @@ function CardDialog({ project, card, reports, now, close, canComment, onCommentS
       <div><dt>Sprint</dt><dd>{card.sprintId ?? 'Nie przypisano'}</dd></div><div><dt>Autor</dt><dd>{card.author}</dd></div></dl>
     {awaitingReply && <p className="answer-needed"><span className="answer-indicator" aria-hidden="true" />Wymaga odpowiedzi</p>}
     {card.note && <p className="muted">{card.note}</p>}
-    <div className="ticket-overview"><dl className="kanban-card-fields"><div><dt>Łączny czas</dt><dd>{duration(card.startTask, card.endTask, now)}</dd></div>
-      <div><dt>Ostatnia sesja</dt><dd>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</dd></div></dl>
+    <div className="ticket-overview"><CardTimes card={card} now={now} details />
       <div><strong>Zużycie tokenów i koszt</strong>{card.usage ? <UsageSummary usage={card.usage} /> : <p className="muted">Brak danych</p>}</div></div>
     <details><summary>Szczegóły czasu</summary>
-      {card.startTask ? <><p>Łączny czas: <strong>{duration(card.startTask, card.endTask, now)}</strong><br />
-        Ostatnia sesja: <strong>{duration(card.sessionStart, card.sessionEnd ?? card.endTask, now)}</strong></p>
+      {card.startTask ? <>{card.timing && <p>Czas pracy to suma sesji po odjęciu oczekiwania na limity modelu, połączenie i dostępność dostawcy. Czas od startu obejmuje też przerwy między próbami. Ostatnia sesja obejmuje oczekiwanie.
+        {card.timing.partial && ' Brakuje części historii. Sumy obejmują tylko zapisane przedziały.'}</p>}
         <p className="muted">Pierwsze rozpoczęcie: {preciseDate(card.startTask)}<br />
           Początek ostatniej sesji: {card.sessionStart ? preciseDate(card.sessionStart) : '—'}<br />
           Koniec sesji: {card.sessionEnd ? preciseDate(card.sessionEnd) : '—'}<br />

@@ -3,6 +3,7 @@ let buffer = '';
 let rateMode = null, rateAttempts = 0, schemaMode = null, schemaAttempts = 0;
 let outputLimitMode = null;
 let usageLimitMode = null, usageAttempts = 0;
+let transportMode = null, transportAttempts = 0;
 process.stdin.setEncoding('utf8');
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const arg = (key, fallback) => process.argv.includes(key) ? process.argv[process.argv.indexOf(key) + 1] : fallback;
@@ -36,6 +37,21 @@ process.stdin.on('data', chunk => {
       send({type:'message_end',message:{role:'assistant',stopReason:limited ? 'error' : 'stop',
         errorMessage:limited ? 'Codex error: The usage limit has been reached' : undefined,
         content:limited ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Resumed after usage limit',approved:true,messages:[]})}]}});
+      send({type:'agent_settled',aborted:false});
+      continue;
+    }
+    if (command.message.startsWith('transport-') || transportMode) {
+      if (!transportMode) transportMode = command.message;
+      else if (!command.message.startsWith('The previous model response failed due to ') ||
+        !command.message.includes('Do not repeat completed actions')) throw Error('Expected same-session retry');
+      transportAttempts++;
+      const error = transportMode === 'transport-certificate' ? 'fetch failed: certificate has expired (CERT_HAS_EXPIRED)'
+        : transportMode === 'transport-success' && transportAttempts === 3 ? null
+        : transportMode === 'transport-mixed' && transportAttempts === 2 ? '429: RateLimitReached'
+        : transportAttempts === 1 ? 'fetch failed: 00BDCEEAE7780000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:../deps/openssl/openssl/ssl/record/rec_layer_s3.c:918:SSL alert number 40 (ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE)'
+        : 'fetch failed: read ECONNRESET';
+      send({type:'message_end',message:{role:'assistant',stopReason:transportMode === 'transport-aborted' ? 'aborted' : error ? 'error' : 'stop',
+        errorMessage:error,content:error ? [] : [{type:'text',text:JSON.stringify({status:'complete',summary:'Resumed after connection failure',approved:true,messages:[]})}]}});
       send({type:'agent_settled',aborted:false});
       continue;
     }

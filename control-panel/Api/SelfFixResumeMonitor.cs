@@ -22,6 +22,14 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
                         Complete(path, "rejected");
                     }
                 }
+                foreach (var path in Directory.EnumerateFiles(directory, "*.pending"))
+                {
+                    stoppingToken.ThrowIfCancellationRequested();
+                    try { Observe(path); }
+                    catch (IOException) { /* Retry a transient read on the next tick. */ }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException)
+                    { log.LogWarning(ex, "Invalid Self Fix resume tracking record"); }
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { log.LogWarning(ex, "Could not read Self Fix resume requests."); }
@@ -30,6 +38,18 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
 
     private void Process(string path)
     {
+        var pending = Path.ChangeExtension(path, ".pending");
+        if (File.Exists(Path.ChangeExtension(path, ".done")))
+        {
+            File.Delete(path);
+            return;
+        }
+        if (File.Exists(pending))
+        {
+            // Restart or failed acknowledgement. Never submit the same paid work again.
+            Complete(path, ReadPending(pending).JobId is null ? "interrupted" : "queued");
+            return;
+        }
         var info = new FileInfo(path);
         if (info.Length > 8192 || info.LinkTarget is not null) throw new InvalidDataException("Invalid request file.");
         var request = Json.Parse<Request>(File.ReadAllText(path));
@@ -61,33 +81,99 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
                 Complete(path, "superseded");
                 return;
             }
-            if (feedback is not null && !SaveFeedback(state, request, feedback))
+            if (feedback is not null && !SaveFeedback(state, request.Sprint, request.Task, feedback))
             {
                 Complete(path, "already-forwarded");
                 return;
             }
         }
-        // The panel keeps using the selected CLI for later jobs as well.
-        var job = queue.Submit(project, "retry", selfFixRevision: request.Revision, deploymentSelfFix: deploymentSelfFix);
-        if (job is null) return;
+        // Persist intent before queue admission. A crash during Submit leaves an uncertain outcome.
+        var tracking = new Pending(project, request.Sprint, request.Task, request.Attempts, null);
+        FactoryStore.AtomicWrite(pending, Json.Serialize(tracking));
+        Job? job;
+        try { job = queue.Submit(project, "retry", selfFixRevision: request.Revision, deploymentSelfFix: deploymentSelfFix); }
+        catch { File.Delete(pending); throw; }
+        if (job is null) { File.Delete(pending); return; }
+        FactoryStore.AtomicWrite(pending, Json.Serialize(tracking with { JobId = job.Id }));
         Complete(path, "queued");
-        log.LogInformation("Self Fix resumed {Project}/{Sprint}/{Task} (job {JobId})", project, request.Sprint, request.Task, job.Id);
+        log.LogInformation("Self Fix queued {Project}/{Sprint}/{Task} (job {JobId})", project, request.Sprint, request.Task, job.Id);
     }
 
-    private bool SaveFeedback(ProjectState state, Request request, string feedback)
+    private static Pending ReadPending(string path)
     {
-        var task = state.Plan!.Tasks.Single(item => item.Id == request.Task);
+        var info = new FileInfo(path);
+        if (info.Length > 8192 || info.LinkTarget is not null) throw new InvalidDataException("Invalid tracking file.");
+        return Json.Parse<Pending>(File.ReadAllText(path));
+    }
+
+    private void Observe(string path)
+    {
+        if (!File.Exists(Path.ChangeExtension(path, ".done")) || File.Exists(Path.ChangeExtension(path, ".json"))) return;
+        var record = ReadPending(path);
+        var job = queue.Recent().FirstOrDefault(j => j.Id == record.JobId && j.Project == record.Project && j.Action == "retry");
+        SprintRecord? started = null;
+        if (job is not null && File.Exists(store.StatePath(job.Project)))
+        {
+            // State is published atomically. The running CLI can hold the project lock for the entire sprint.
+            var sprints = store.Load(job.Project).Sprints;
+            var index = sprints.FindIndex(s => s.Id == record.Sprint);
+            if (index >= 0)
+                started = sprints.Skip(index + 1).FirstOrDefault(s => s.StartedAt >= job.StartedAt
+                    && (job.FinishedAt is null || s.StartedAt <= job.FinishedAt)
+                    && (record.Task == "sprint" || (record.Task == DeploymentSelfFix.TaskId
+                        ? s.AutomaticDeploymentRecovery : s.TaskIds.Contains(record.Task))));
+            if (started is null && job.Status == "running") return;
+        }
+        var outcome = started is not null ? "sprintStarted" : job is null ? "resumeInterrupted" : "resumeBlocked";
+        FactoryStore.AtomicWrite(Path.ChangeExtension(path, ".result"), Json.Serialize(new
+        {
+            record.Project, record.Sprint, record.Task, record.Attempts, outcome, startedSprint = started?.Id
+        }));
+        File.Delete(path);
+        log.LogInformation("Self Fix retry {JobId} for {Project}/{Sprint}/{Task}: {Outcome}",
+            record.JobId, record.Project, record.Sprint, record.Task, outcome);
+    }
+
+    internal bool SaveFeedback(ProjectState state, string sprint, string taskId, string feedback)
+    {
+        var task = state.Plan!.Tasks.Single(item => item.Id == taskId);
         const string reworkPrefix = "self-fix-rework-";
+        const string isolatedPrefix = "self-fix-isolated-repair-";
+        const string reviewPrefix = "self-fix-review-";
         var rework = WorkspaceManager.IsReworkConflict(task);
-        var id = (rework ? reworkPrefix : "self-fix-") + $"{request.Sprint}-{request.Attempts}";
+        var suffix = $"{sprint}-{task.Attempts}";
+        var id = (rework ? reworkPrefix : "self-fix-") + suffix;
         var previous = task.Comments.Where(c => c.Author == AgentRole.SelfFix && c.Kind == "changesRequested").ToArray();
         // A busy queue can leave the same request pending after its comment was saved.
         if (previous.Any(c => c.Id == id)) return true;
-        // Only a later rejected-workspace conflict can get one extra handoff per task.
-        if (previous.Length > 0 && (!rework || previous.Any(c => c.Attempt >= request.Attempts
-            || c.Id.StartsWith(reworkPrefix, StringComparison.Ordinal)))) return false;
+        if (rework)
+        {
+            if (previous.Any(c => c.Attempt >= task.Attempts || c.Id.StartsWith(reworkPrefix, StringComparison.Ordinal)))
+                return false;
+        }
+        else if (previous.Length > 0)
+        {
+            if (previous.Any(c => c.Id == isolatedPrefix + suffix || c.Id == reviewPrefix + suffix)) return true;
+            if (previous.Any(c => c.Attempt >= task.Attempts)) return false;
 
-        var comment = new TicketComment(id, DateTimeOffset.UtcNow, AgentRole.SelfFix, "changesRequested", feedback, request.Attempts);
+            var last = previous.MaxBy(c => c.Attempt)!;
+            bool Approved(string kind) => task.Comments.Any(c => c.Attempt == last.Attempt
+                && c.Id == $"{task.Id}-{last.Id}-architecture-Architect-{kind}"
+                && c.Author == AgentRole.Architect && c.Kind == kind);
+            if (last.Attempt <= 0 || !FactoryOrchestrator.CanRepairDevIntegration(store, state, task, last.Attempt))
+                return false;
+
+            if (Approved("verificationApproved") && !previous.Any(c => c.Id.StartsWith(isolatedPrefix, StringComparison.Ordinal)))
+                id = isolatedPrefix + suffix;
+            // Only a new finding after verified progress can reopen a repair. Further
+            // cycles also need a new Architect escalation for that specific rejection.
+            else if (Approved("update") && HasNewReviewAfterProgress(task, last.Attempt,
+                previous.Any(c => c.Id.StartsWith(reviewPrefix, StringComparison.Ordinal))))
+                id = reviewPrefix + suffix;
+            else return false;
+        }
+
+        var comment = new TicketComment(id, DateTimeOffset.UtcNow, AgentRole.SelfFix, "changesRequested", feedback, task.Attempts);
         task.Comments.Add(comment);
         task.RevisionFeedback.Add(feedback);
         task.RevisionFeedback = task.RevisionFeedback.TakeLast(10).ToList();
@@ -96,6 +182,37 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
             bug.Comments.Add(comment);
         store.Save(state);
         return true;
+    }
+
+    private static bool HasNewReviewAfterProgress(WorkItem task, int afterAttempt, bool requireDecision)
+    {
+        var known = task.Comments.Where(c => c.Attempt <= afterAttempt && c.Kind == "changesRequested"
+                && c.Author is AgentRole.Qa or AgentRole.Reviewer)
+            .SelectMany(FindingSummaries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return FactoryOrchestrator.PendingIntegrationReviews(task).Any(review => review.Attempt > afterAttempt
+            && (!requireDecision || task.Comments.SkipWhile(c => c.Id != review.Id).Skip(1).Any(c =>
+                c.Attempt == review.Attempt && c.Author == AgentRole.Architect && c.Kind == "reviewDecision"))
+            && task.Comments.Any(c => c.Author == AgentRole.Qa && c.Kind == "approved" && c.Attempt > afterAttempt
+                && (c.Attempt < review.Attempt || c.Attempt == review.Attempt && review.Author == AgentRole.Reviewer))
+            && FindingSummaries(review).Any(summary => !known.Contains(summary)));
+    }
+
+    // TaskReview.Classify puts blocking findings first. Changed evidence, severity,
+    // ordering or a rewritten closing paragraph must not buy another paid retry.
+    private static IEnumerable<string> FindingSummaries(TicketComment review)
+    {
+        static string Normalize(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var classified = false;
+        foreach (var line in review.Body.Split('\n', StringSplitOptions.TrimEntries))
+        {
+            if (!line.StartsWith("[Poważny · ", StringComparison.Ordinal) && !line.StartsWith("[Krytyczny · ", StringComparison.Ordinal)) break;
+            classified = true;
+            var start = line.IndexOf("] ", StringComparison.Ordinal);
+            var end = line.IndexOf(" — ", StringComparison.Ordinal);
+            if (start >= 0 && end > start + 2 && Normalize(line[(start + 2)..end]) is { Length: > 0 } summary)
+                yield return summary;
+        }
+        if (!classified && Normalize(review.Body) is { Length: > 0 } body) yield return body;
     }
 
     private static bool MatchesFailure(ProjectState state, SprintRecord sprint, Request request)
@@ -113,4 +230,5 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
     }
 
     private sealed record Request(string? Revision, string Project, string Sprint, string Task, int Attempts, string? Feedback);
+    private sealed record Pending(string Project, string Sprint, string Task, int Attempts, Guid? JobId);
 }

@@ -59,6 +59,7 @@ builder.Services.AddSingleton(new FactoryStore(root));
 builder.Services.AddSingleton<FactoryView>();
 builder.Services.AddSingleton<AgentEvalDashboard>();
 builder.Services.AddSingleton<ProjectUsage>();
+builder.Services.AddSingleton<ProjectDiskUsage>();
 builder.Services.AddSingleton<ServerMetrics>();
 builder.Services.AddSingleton<ScopeApproval>();
 builder.Services.AddSingleton<WorkspaceCleanup>();
@@ -134,6 +135,17 @@ api.MapGet("/projects/{name}", async (string name, FactoryView view, Cancellatio
     catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "Nie znaleziono projektu."); }
 });
 
+api.MapGet("/projects/{name}/disk-usage", async (string name, ProjectDiskUsage disk, CancellationToken ct) =>
+{
+    if (!ValidId(name)) return Error(400, "Nieprawidłowa nazwa projektu.");
+    try { return Results.Ok(await disk.ReadAsync(name, ct)); }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+    { return Error(404, "Nie znaleziono projektu."); }
+    catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException
+        or TimeoutException or System.ComponentModel.Win32Exception)
+    { return Error(503, "Nie udało się zmierzyć miejsca na dysku."); }
+});
+
 ProjectCodeArchive.Map(api);
 
 api.MapPost("/projects/{name}/display-name", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
@@ -166,7 +178,10 @@ api.MapGet("/projects/{name}/stage-admin", (string name, HttpContext context, Fa
     try
     {
         var state = store.Load(name);
-        if (state.Deployment.Plan?.ProbeBootstrap is not { } bootstrap) return Error(404, "Projekt nie deklaruje automatycznego konta administratora.");
+        var stageId = context.Request.Query["environment"] == "stage"
+            ? new StageRuntimeStateStore(store).Read(name)?.Runtime.ReleaseId : null;
+        var plan = stageId is not null ? StageReleaseSnapshots.ReadPlan(store, name, stageId) : state.Deployment.Plan;
+        if (plan?.ProbeBootstrap is not { } bootstrap) return Error(404, "Projekt nie deklaruje automatycznego konta administratora.");
         var credentials = new StageAdminCredentialStore(store).Read(name)?.ForBootstrap(bootstrap);
         return credentials is null ? Error(404, "Dane zostaną wygenerowane przy uruchomieniu aplikacji.") : Results.Ok(credentials);
     }
@@ -354,6 +369,28 @@ api.MapPost("/projects", async (HttpRequest request, FactoryStore store, Command
     if (Path.Exists(path)) return Error(409, "Projekt o tej nazwie już istnieje.");
     return Accepted(queue.Submit(name, body.StartAfterCreate ? "createAndStart" : "create", body.Goal.Trim()));
 });
+api.MapPost("/projects/{name}/usage-limit/resume", async (string name, HttpRequest request, FactoryStore store, CancellationToken ct) =>
+{
+    if (RequireControls() is { } rejected) return rejected;
+    if (!ValidId(name)) return Error(400, "Nieprawidłowa nazwa projektu.");
+    UsageLimitResumeRequest? body;
+    try { body = await request.ReadFromJsonAsync<UsageLimitResumeRequest>(ct); }
+    catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
+    if (AgentActivity.UsageWaitId(body?.WaitId) is not { } waitId)
+        return Error(400, "Brak poprawnego identyfikatora oczekiwania na limit.");
+    try
+    {
+        using var guard = store.HoldProjectPath(name);
+        if (!File.Exists(FactoryStore.SafePath(store.ProjectPath(name), ".factory/state.json")))
+            return Error(404, "Nie znaleziono projektu.");
+        // Signal the existing invocation only. A stale page must never start another sprint.
+        if (!UsageLimitWait.TryResume(store, name, waitId))
+            return Error(409, "To oczekiwanie na limit jest już nieaktualne. Odśwież stan projektu.");
+        return Results.Json(new { accepted = true }, statusCode: StatusCodes.Status202Accepted);
+    }
+    catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+    { return Error(409, "Nie udało się przekazać agentowi prośby o wznowienie. Odśwież stan projektu."); }
+});
 api.MapPost("/projects/{name}/actions", async (string name, HttpRequest request, FactoryStore store, CommandQueue queue, CancellationToken ct) =>
 {
     if (RequireControls() is { } rejected) return rejected;
@@ -361,9 +398,27 @@ api.MapPost("/projects/{name}/actions", async (string name, HttpRequest request,
     ActionRequest? body;
     try { body = await request.ReadFromJsonAsync<ActionRequest>(ct); }
     catch (System.Text.Json.JsonException) { return Error(400, "Niepoprawne dane JSON."); }
-    if (body?.Action is not ("start" or "retry" or "runtime-repair" or "launch" or "stop" or "stage-launch" or "stage-stop" or "quality" or "glossary")) return Error(400, "Nieznana operacja.");
-    if (body.Action is not ("stop" or "stage-stop") && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu i użycie modeli.");
+    if (body?.Action is not ("start" or "retry" or "runtime-repair" or "launch" or "stop" or "stage-launch" or "stage-stop" or "production-launch" or "production-stop" or "quality" or "glossary")) return Error(400, "Nieznana operacja.");
+    if (body.Action is "production-launch" or "production-stop" && PanelAuth.Current(request.HttpContext)?.Account.IsAdmin != true)
+        return Error(403, "Tylko administrator może zarządzać środowiskiem Prod.");
+    if (body.Action is not ("stop" or "stage-stop" or "production-stop") && !body.ConfirmExecution) return Error(400, "Wymagana jest zgoda na wykonanie kodu.");
     if (!File.Exists(FactoryStore.SafePath(store.Root, $"projects/{name}/.factory/state.json"))) return Error(404, "Nie znaleziono projektu.");
+    if (body.ReleaseId is not null || body.Action == "production-launch")
+    {
+        if (body.Action is not ("stage-launch" or "production-launch") || !Guid.TryParseExact(body.ReleaseId, "N", out _))
+            return Error(400, "Wybierz prawidłowe wydanie aplikacji.");
+        try
+        {
+            var release = StageReleaseSnapshots.Read(store, name, body.ReleaseId!);
+            if (!Directory.Exists(release.SourcePath)) return Error(404, "Brak plików wydania.");
+            _ = StageReleaseSnapshots.ReadPlan(store, name, release.Id);
+            return Accepted(queue.Submit(name, body.Action, releaseId: release.Id));
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { return Error(404, "Nie znaleziono wybranej wersji w tym projekcie."); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        { return Error(409, "Nie można potwierdzić planu uruchomienia wersji."); }
+    }
     if (body.Action == "runtime-repair")
     {
         try
@@ -468,7 +523,8 @@ internal sealed record SnykSettingsRequest(string? Token, bool Remove);
 internal sealed record CleanupRequest(string? PreviewId, bool ConfirmDelete);
 internal sealed record ScopeRequest(string? RequestId, bool ConfirmScope);
 internal sealed record CreateRequest(string? Name, string? Goal, bool StartAfterCreate, bool ConfirmExecution);
-internal sealed record ActionRequest(string? Action, bool ConfirmExecution);
+internal sealed record ActionRequest(string? Action, bool ConfirmExecution, string? ReleaseId = null);
+internal sealed record UsageLimitResumeRequest(string? WaitId);
 internal sealed record ProjectNeedRequest(string? Description);
 internal sealed record FeedbackRequest(string? Kind, string? Title, string? Description, ScreenshotRequest? Screenshot, bool ConfirmImageSharing);
 internal sealed record TicketCommentRequest(string? Text);

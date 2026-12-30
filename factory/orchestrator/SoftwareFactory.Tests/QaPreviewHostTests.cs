@@ -160,10 +160,11 @@ public sealed class QaPreviewHostTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan(bool needsFixture, bool missingCors)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    public async Task QaReceivesVerifiedCandidateWithoutDeploymentPlan(bool needsFixture, bool missingCors, bool missingIsolation)
     {
         using var f = new Fixture();
         var root = f.Store.ProjectPath("proj1");
@@ -202,9 +203,17 @@ public sealed class QaPreviewHostTests
                 request.Response.StatusCode = 200; request.Response.Close();
             }
         });
+        const string localReport = "Local checks passed with test doubles; hosted checks are pending.";
+        const string isolationBlock = "The current preview's test data store and non-delivering integrations are unconfirmed.";
+        f.Commands.OnRun = (_, _) => new CommandResult(0, "Independent host check ran");
         var qaCalls = 0;
         f.Agents.OnRun = async request =>
         {
+            if (request.Role == AgentRole.Developer)
+            {
+                _ = f.Agents.Default(request); // Create the candidate source change.
+                return new AgentResult { Status = "complete", Approved = false, Summary = localReport };
+            }
             if (request.Role == AgentRole.Deployer)
                 return new AgentResult { Summary = "Temporary candidate", Deployment = new LocalDeployment
                 { Services = [new("frontend", new("node", ["preview.mjs", appPort.ToString()]), $"http://127.0.0.1:{appPort}/", 10)] } };
@@ -214,6 +223,12 @@ public sealed class QaPreviewHostTests
             {
                 qaCalls++;
                 Assert.Contains($"HOST QA PREVIEW: the candidate from this workspace is running at http://127.0.0.1:{publicPort}/app/proj1/dev/", request.Prompt);
+                Assert.Contains(localReport, request.Prompt);
+                Assert.Contains("Independent host check ran", request.Prompt);
+                Assert.Contains("Local test results and preview readiness do not establish hosted isolation.", request.Prompt);
+                Assert.Contains("return status=blocked, approved=false, messages=[] without scopeRequest", request.Prompt);
+                if (missingIsolation)
+                    return new AgentResult { Status = "blocked", Approved = false, Summary = isolationBlock };
                 if (needsFixture && qaCalls == 1)
                     return new AgentResult { Status = "blocked", Summary = "VITE_DEMO_CSV_URL is not configured." };
                 if (needsFixture)
@@ -232,6 +247,16 @@ public sealed class QaPreviewHostTests
         var task = Assert.Single(state.Plan!.Tasks);
         if (missingCors)
             Assert.Contains("via CORS", task.Error);
+        else if (missingIsolation)
+        {
+            Assert.Equal(WorkStatus.Failed, task.Status);
+            Assert.Equal(FailureKind.Infrastructure, task.FailureKind);
+            Assert.Contains(isolationBlock, task.Error);
+            Assert.Equal("qa", task.Execution.Checkpoint?.Next);
+            Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Developer);
+            Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Reviewer);
+            Assert.False(File.Exists(FactoryStore.SafePath(root, "src/task-101/code.txt")));
+        }
         else
             Assert.True(task.Status == WorkStatus.Done, task.Error);
         await reply.WaitAsync(TimeSpan.FromSeconds(10));

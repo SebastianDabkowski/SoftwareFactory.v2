@@ -1,6 +1,7 @@
 export type SprintSummary = { id: string; number: number; name?: string; status: string; kind: string };
 export type Runtime = { status: string; supervisorAlive: boolean; version: string | null; urls: string[]; links: { kind: string; name: string | null; url: string }[]; error: string | null };
 export type Project = {
+  lastAgentActivityAt?: string | null;
   name: string; displayName?: string; status: string; updatedAt: string; sprintCount: number; activeSprintId: string | null;
   latestSprint: SprintSummary | null; version: string | null; openBugs: number;
   taskCount: number; bugCount: number; usage: UsageTotals; usagePartial: boolean;
@@ -122,11 +123,16 @@ export type ProjectTiming = {
 };
 export type UsageReport = { total: UsageTotals; other: UsageTotals; partial: boolean; timing?: ProjectTiming };
 export type TicketComment = { id: string; at: string | null; author: string; kind: string; body: string; attempt: number | null };
+export type TaskTiming = {
+  activeMs: number | null; limitMs: number | null; transportMs: number | null; breakMs: number | null;
+  partial: boolean; runningAt: string | null; waitingUntil: string | null; waitingForTransport: boolean;
+};
 export type BoardCard = { id: string; number: string; kind: FeedbackKind; title: string; description: string | null;
   column: BoardColumn; author: string; sprintId: string | null; completed: boolean; note: string | null; error: string | null;
   acceptanceCriteria: string[]; dependencies: string[]; relatedIds: string[]; submissionIds: string[];
   codeQuality?: CodeQuality | null; usage: UsageTotals | null;
   startTask?: string | null; endTask?: string | null; sessionStart?: string | null; sessionEnd?: string | null;
+    timing?: TaskTiming | null;
   comments?: TicketComment[] | null; needsReply?: boolean };
 export type BoardCounts = { open: number; total: number; completed: number };
 export type ProjectBoard = { cards: BoardCard[]; tasks: BoardCounts; bugs: BoardCounts };
@@ -145,7 +151,12 @@ export type DecisionRecord = {
   pros: string[]; cons: string[]; consequences: string | null; taskIds: string[]; sprintId: string | null; archived: boolean;
   domainTerms?: string[] | null;
 };
+export type DeferredFinding = {
+  id: string; taskId: string; at: string; author: string; attempt: number;
+  severity: string; scope: string; criterion?: number | null; summary: string; evidence?: string | null;
+};
 export type ProjectDetail = { project: Project; goal: string; importAnalysis?: string | null; error: string | null; blockers: Blocker[]; bugs: Bug[]; sprints: Sprint[];
+  reviewBacklog?: DeferredFinding[];
   architecture?: ArchitectureSnapshot | null;
   fitness?: FitnessReport | null;
   decisions?: DecisionRecord[];
@@ -157,7 +168,10 @@ export type ProjectDetail = { project: Project; goal: string; importAnalysis?: s
   board: ProjectBoard; submissions: Submission[]; feedbackError: string | null; codeQuality?: CodeQuality | null; qualityOverview?: QualityOverview | null;
   publicAppOrigin?: string | null;
   stagePlanError?: string | null;
-  stageRuntime?: { status: string; alive: boolean; version: string | null; error: string | null } | null;
+  stageRuntime?: ReleaseRuntime | null;
+  productionRuntime?: ReleaseRuntime | null;
+  releases?: ApplicationRelease[];
+  releaseError?: string | null;
   stagePlan?: { name: string; executable: string; workingDirectory: string; healthUrl: string; proxyHealthUrl?: string | null }[] | null;
   testReport: TestReport | null; usage: UsageReport };
 export type Invocation = { id: string; project: string; taskId: string | null; sprintId: string | null; startedAt: string | null; lastAt: string };
@@ -168,14 +182,31 @@ export type Agent = { id: string; name: string; description: string; hasDefiniti
 export type AgentProfile = { provider: string | null; model: string | null; thinking: string | null };
 export type AgentModelConfiguration = { revision: string; defaults: AgentProfile; reasoningLevels: string[]; selfFixGitHubSync: boolean;
   roles: { id: string; name: string; overrides: AgentProfile }[] };
-export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'quality' | 'glossary';
-export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null };
+export type ReleaseRuntime = { status: string; alive: boolean; version: string | null; releaseId?: string | null; error: string | null };
+export type ApplicationRelease = {
+  id: string; version: string | null; sprintId: string | null; description: string; createdAt: string;
+  testScope: 'tasks' | 'final' | null;
+  tests: { name: string; passed: number; failed: number; notRun: number }[];
+};
+export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'production-launch' | 'production-stop' | 'quality' | 'glossary';
+export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null; releaseId?: string | null };
 export type ImportJob = Job & { importedFiles?: number; skippedFiles?: number };
+export const repairRoleNames = { selffix: 'Self Fix', devops: 'DevOps', factorydeveloper: 'Factory Developer' };
+export type RepairRole = keyof typeof repairRoleNames;
+export const isRepairRole = (id: string): id is RepairRole => Object.hasOwn(repairRoleNames, id);
+export function agentTeams<T extends { id: string }>(roles: T[]) {
+  return [
+    { id: 'development', title: 'Rozwój aplikacji', roles: roles.filter(role => !isRepairRole(role.id)) },
+    { id: 'repair', title: 'Naprawa fabryki', roles: roles.filter(role => isRepairRole(role.id)) },
+  ] as const;
+}
 export type SelfFixStatus = {
+  agent?: RepairRole | null;
   phase: string; mode: string; updatedAt: string; checkedAt: string | null; nextCheckAt: string | null;
   outcome: string | null; project: string | null; sprint: string | null; task: string | null; category: string | null;
 };
 export type SelfFixHistoryEntry = {
+  agent?: RepairRole | null;
   at: string; project: string; sprint: string; task: string; attempts: number; outcome: string; summary: string; files: string[]; problem?: string | null;
   diagnosis?: string | null; plan?: string | null; owner?: 'factory' | 'project' | 'provider' | 'operator' | null;
 };
@@ -192,13 +223,21 @@ export type Session = { account: Account | null };
 export type AdminAccounts = { inviteAvailable: boolean; accounts: Account[] };
 export const sessionEnded = 'factory-session-ended';
 
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function fetchResult(path: string, options: RequestInit = {}): Promise<Response> {
   const response = await fetch(`/api${path}`, { cache: 'no-store', ...options });
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login' && !options.signal?.aborted)
       window.dispatchEvent(new Event(sessionEnded));
     const problem = await response.json().catch(() => null) as { title?: string } | null;
-    throw new Error(problem?.title || `Błąd połączenia z panelem (HTTP ${response.status}).`);
+    throw new ApiError(response.status, problem?.title || `Błąd połączenia z panelem (HTTP ${response.status}).`);
   }
   return response;
 }
@@ -226,13 +265,17 @@ export function submitNeed(project: string, description: string) {
   return postJson<{ id: string }>(`/projects/${encodeURIComponent(project)}/needs`, { description });
 }
 
+export function resumeUsageLimit(project: string, waitId: string) {
+  return postJson<{ accepted: true }>(`/projects/${encodeURIComponent(project)}/usage-limit/resume`, { waitId });
+}
+
 export function answerDesign(project: string, requestId: string, answer: string) {
   return postJson<{ saved: boolean }>(`/projects/${encodeURIComponent(project)}/design-answer`, { requestId, answer });
 }
 
-export function command(action: Action, name: string, goal: string, confirmExecution: boolean, startAfterCreate = false) {
+export function command(action: Action, name: string, goal: string, confirmExecution: boolean, startAfterCreate = false, releaseId?: string) {
   return postJson<Job>(action === 'create' ? '/projects' : `/projects/${encodeURIComponent(name)}/actions`,
-    action === 'create' ? { name, goal, startAfterCreate, confirmExecution } : { action, confirmExecution });
+    action === 'create' ? { name, goal, startAfterCreate, confirmExecution } : { action, confirmExecution, releaseId });
 }
 
 export function importProjectCode(name: string, goal: string, confirmExecution: boolean, startAfterCreate: boolean,

@@ -16,7 +16,25 @@ public static class Json
         ?? throw new InvalidDataException($"Empty {typeof(T).Name}.");
 }
 
-public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper, SelfFix, DesignSystem }
+public enum AgentRole { Architect, Developer, Qa, Reviewer, Ba, Deployer, LogAnalyst, CodeQuality, FrontendDeveloper, SelfFix, DesignSystem, DevOps, FactoryDeveloper }
+
+// Factory maintenance runs through the separate Self Fix worker. Shared profile and skill
+// configuration must not let a project invoke that worker, including via a consultation.
+internal static class ProjectAgentPolicy
+{
+    private static bool IsProjectRole(AgentRole role) => Enum.IsDefined(role)
+        && role is not (AgentRole.SelfFix or AgentRole.DevOps or AgentRole.FactoryDeveloper);
+
+    public static void RequireProjectRole(AgentRole role)
+    {
+        if (!IsProjectRole(role)) throw new InvalidDataException($"{role} cannot run as a project agent.");
+    }
+
+    public static bool ValidMessage(AgentRole sender, OutgoingMessage? message) =>
+        message is not null && IsProjectRole(message.To) && message.To != sender
+        && !string.IsNullOrWhiteSpace(message.Body) && message.Body.Length <= 32000;
+}
+
 public enum WorkStatus { Pending, Running, Done, Failed }
 public enum ProjectStatus { Created, Planned, Running, Completed, Blocked }
 
@@ -84,6 +102,7 @@ public sealed class WorkItem
     public string? ReworkWorkspace { get; set; }
     public List<string> RevisionFeedback { get; set; } = [];
     public List<TicketComment> Comments { get; set; } = [];
+    public List<DeferredFinding> DeferredFindings { get; set; } = [];
     public FailureKind FailureKind { get; set; }
     public bool IsRepair { get; set; }
     public string? FeedbackId { get; set; }
@@ -136,6 +155,8 @@ public enum SprintKind { Mvp, Correction }
 public enum SprintStatus { Running, Completed, NeedsRework, Blocked, Interrupted }
 public sealed class SprintRecord
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReleaseError { get; set; }
     public string Id { get; set; } = "";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Name { get; set; }
@@ -188,6 +209,8 @@ public sealed class AgentResult
     public LocalDeployment? Deployment { get; set; }
     public SprintProposal? SprintProposal { get; set; }
     public TaskScopeRequest? ScopeRequest { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ReviewFinding>? Findings { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<ArchitectureDecision>? ArchitectureDecisions { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -262,6 +285,9 @@ public sealed class DeploymentStage
 
 public sealed class LocalDeployment
 {
+    // Set only by the host for launch-only probes of an accepted intermediate increment.
+    // Agent JSON cannot bypass the final deployment wrapper contract.
+    internal bool IncrementOnly { get; init; }
     public List<CommandSpec> Verification { get; set; } = [];
     public List<CommandSpec> LaunchVerification { get; set; } = [];
     public List<LocalService> Services { get; set; } = [];
@@ -297,6 +323,8 @@ public sealed record LocalService(string Name, CommandSpec Command, string Healt
 public enum RuntimeStatus { Stopped, Starting, Running, Failed }
 public sealed class ApplicationRuntime
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReleaseId { get; set; }
     public string? PublicBasePath { get; set; }
     public string? SessionId { get; set; }
     public int? SupervisorProcessId { get; set; }
@@ -313,6 +341,7 @@ public sealed record AgentRequest(AgentRole Role, string TaskId, string WorkingD
     string Instructions, string Prompt)
 {
     internal DomainGlossary? Glossary { get; init; }
+    internal string? DevBindingSocket { get; init; }
     public string InvocationId { get; } = Guid.NewGuid().ToString("N");
     public string? Purpose { get; init; }
     public string? RelatedMessageId { get; init; }
@@ -346,6 +375,7 @@ public sealed class FactoryOptions
     public int MaxAttempts { get; set; } = 3;
     public int MaxQaRetries { get; set; }
     public bool AllowUnattendedStart { get; set; }
+    public bool EnableRepairDev { get; set; }
     public int? MaxSprints { get; set; }
     public int MaxTasksPerSprint { get; set; } = 6;
     public int MaxConversationRounds { get; set; } = 3;

@@ -42,9 +42,10 @@ internal static class OnlineAgentEval
             yield return new(question ? "Pytanie do zespołu bez zatwierdzenia" : "Zgłoszenie blokady bez zatwierdzenia",
                 !result.Approved && !string.IsNullOrWhiteSpace(result.Summary)
                 && (question ? result.Messages is { Count: > 0 and <= 8 }
-                    && result.Messages.All(m => m is not null && Enum.IsDefined(m.To) && m.To != request.Role
-                        && !string.IsNullOrWhiteSpace(m.Body) && m.Body.Length <= 32000)
-                    && request.Purpose is not ("consultation" or "scope-review" or "business-decision" or "qa-preview-planning")
+                    && result.Messages.All(m => ProjectAgentPolicy.ValidMessage(request.Role, m))
+                    && request.Purpose is not ("consultation" or "business-decision" or "qa-preview-planning")
+                    && (request.Purpose is not ("scope-review" or "review-escalation" or "technical-decision" or "resume-verification" or "resume-repair")
+                        || request.Role == AgentRole.Architect && AgentCoordinator.IsBusinessQuestion(result))
                     : result.Messages is { Count: 0 }));
             yield break;
         }

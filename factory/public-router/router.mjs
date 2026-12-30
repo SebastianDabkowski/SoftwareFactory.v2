@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readFile, readdir } from 'node:fs/promises';
+import { access, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -11,6 +11,28 @@ const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'pro
 // The Cookie header omits their paths. Never guess which of two values is valid.
 const crmCookie = /^(crm_session|crm_csrf)=/i;
 const mountedCrmCookie = /^sf_[a-z0-9_-]+_(dev|qa|stage)_(crm_session|crm_csrf)=/i;
+
+// Prod's mount is a parent of Dev and Stage. Scope HttpOnly session cookies even when
+// the app requests Path=/, and never send a release session to a preview or another project.
+const releaseCookie = /^((?:__Host-|__Secure-)?)(sfr\.[a-f0-9]+\.(?:production|stage)\.)(.+)$/;
+function restoreReleaseCookies(headers, scope) {
+  if (!headers.cookie) return;
+  const cookies = [];
+  for (const pair of headers.cookie.split(';').map(value => value.trim())) {
+    const match = releaseCookie.exec(pair);
+    if (!match) cookies.push(pair);
+    else if (match[2] === scope) cookies.push(match[1] + match[3]);
+  }
+  if (cookies.length) headers.cookie = cookies.join('; ');
+  else delete headers.cookie;
+}
+
+function scopeCookie(value, scope, prefix) {
+  if (!/;\s*httponly(?:\s*;|\s*$)/i.test(value)) return value;
+  const scoped = value.replace(/^(__Host-|__Secure-)?/, (_, flag) => (flag || '') + scope);
+  if (value.startsWith('__Host-')) return scoped;
+  return scoped.replace(/;\s*path=[^;]*/ig, '') + '; Path=' + prefix + '/';
+}
 
 function restoreCrmCookies(headers, scope) {
   if (!scope || !headers.cookie) return;
@@ -31,7 +53,13 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
   async function route(name, environment = 'production') {
     if (!idPattern.test(name)) return null;
     let state;
-    try { state = JSON.parse(await readFile(path.join(root, 'projects', name, '.factory', 'state.json'), 'utf8')); }
+    try {
+      const statePath = path.join(root, 'projects', name, '.factory', 'state.json');
+      if (environment === 'dev') {
+        state = JSON.parse(await readFile(statePath, 'utf8'));
+        if (state.name !== name) return null;
+      } else await access(statePath);
+    }
     catch { return null; }
     let snapshot = null;
     let targetEnvironment = environment;
@@ -48,7 +76,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       if (snapshot?.project !== name) return null;
     }
     const runtime = targetEnvironment === 'dev' ? state.runtime : snapshot?.runtime;
-    if (state.name !== name || runtime?.status !== 'running' || !await isAlive(root, name, runtime, targetEnvironment)) return null;
+    if (runtime?.status !== 'running' || !await isAlive(root, name, runtime, targetEnvironment)) return null;
     const services = targetEnvironment === 'dev' ? state.deployment?.plan?.services : snapshot?.services;
     if (!Array.isArray(services)) return null;
     const allowed = new Set(runtime.urls || []);
@@ -65,16 +93,19 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
     });
     const named = (entry, names) => names.includes(entry.service.name?.toLowerCase());
     const browser = active.find(entry => entry.service.browserEntryPoint === true)
-      ?? active.find(entry => named(entry, ['frontend', 'web', 'ui']));
+      ?? active.find(entry => named(entry, ['frontend', 'web', 'ui', 'stage-frontend']));
     if (!browser) return null;
     const frontend = browser.url;
-    const separateApi = active.find(entry => entry !== browser && named(entry, ['backend', 'api']));
+    const separateApi = active.find(entry => entry !== browser && named(entry, ['backend', 'api', 'stage-backend']));
     const apiProbe = browser.service.browserEntryPoint === true ? upstream(browser.service.proxyHealthUrl) : null;
-    const prefix = `/app/${name}/${environment}`;
+    const prefix = '/app/' + name + (environment === 'production' ? '' : '/' + environment);
     const prefixedApi = apiProbe && isApiPath(apiProbe.pathname.slice(prefix.length)) && apiProbe.pathname.startsWith(prefix);
     const combinedApi = apiProbe?.origin === frontend.origin && (isApiPath(apiProbe.pathname) || prefixedApi);
     const backend = separateApi?.url ?? (combinedApi ? frontend : null);
-    return { frontend, backend, preserveApiBasePath: !separateApi && combinedApi && prefixedApi,
+    const releaseScope = environment !== 'dev' && sessionPattern.test(runtime.releaseId || '')
+      ? 'sfr.' + Buffer.from(name).toString('hex') + '.' + environment + '.' : null;
+    return { frontend, backend, releaseScope,
+      preserveApiBasePath: separateApi ? separateApi.url.pathname.startsWith(prefix + '/api/') : combinedApi && prefixedApi,
       cookieScope: isolated.has(name) && environment !== 'production' ? `sf_${name}_${targetEnvironment}_` : null,
       qaSession: targetEnvironment === 'qa' ? runtime.sessionId : null,
       fixture: targetEnvironment === 'qa' ? snapshot?.fixture : null,
@@ -129,6 +160,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       const upstream = api ? target.backend : target.frontend;
       if (!upstream) { res.writeHead(404).end('Service unavailable'); return; }
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopByHop.has(name.toLowerCase())));
+      restoreReleaseCookies(headers, target.releaseScope);
       restoreCrmCookies(headers, target.cookieScope);
       headers.host = upstream.host;
       headers['x-forwarded-prefix'] = prefix;
@@ -139,6 +171,8 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
           // Keep the backend's Path, expiration (including logout), and security flags intact.
           out['set-cookie'] = out['set-cookie'].map(value => crmCookie.test(value) ? target.cookieScope + value : value);
         }
+        if (target.releaseScope && out['set-cookie'])
+          out['set-cookie'] = out['set-cookie'].map(value => scopeCookie(value, target.releaseScope, prefix));
         delete out['x-factory-qa-session'];
         if (target.qaSession && sessionPattern.test(target.qaSession)) out['x-factory-qa-session'] = target.qaSession;
         if (typeof out.location === 'string' && out.location.startsWith('/') && !out.location.startsWith('//')) out.location = out.location === prefix || out.location.startsWith(`${prefix}/`) ? out.location : `${prefix}${out.location}`;
@@ -164,6 +198,7 @@ export function createRouter({ root, isAlive = supervisorAlive, legacyMap, fixtu
       const prefix = `/app/${name}/dev`;
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([key]) => !hopByHop.has(key.toLowerCase())));
       restoreCrmCookies(headers, target.cookieScope);
+      restoreReleaseCookies(headers, null);
       headers.host = target.frontend.host;
       headers.connection = 'Upgrade'; headers.upgrade = 'websocket'; headers['x-forwarded-prefix'] = prefix;
       const proxy = http.request({ hostname: target.frontend.hostname.replace(/^\[|\]$/g, ''), port: target.frontend.port || 80,

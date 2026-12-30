@@ -419,6 +419,19 @@ test('Self Fix feedback is saved once before resuming the blocked task', async (
   assert.equal(saved.comments.filter(comment => comment.author === 'selfFix').length, 1);
   assert.equal(state.bugs[0].comments[0].id, saved.comments[0].id);
   await until(overview, data => data.jobs.some(job => job.project === project && job.status !== 'running'));
+  const observation = id => until(async () => JSON.parse(await readFile(join(directory, id + '.result'), 'utf8')), Boolean);
+  const result = await observation('self-fix-feedback-first');
+  assert.equal(result.outcome, 'resumeBlocked', 'the synthetic CLI failed before a sprint started');
+  assert.equal(result.task, request.task);
+  assert.equal(await readFile(join(directory, 'self-fix-feedback-first.done'), 'utf8'), 'queued');
+
+  // An admission with no surviving in-memory job must never be resubmitted after panel restart.
+  const orphan = 'self-fix-feedback-interrupted';
+  await writeFile(join(directory, orphan + '.pending'), JSON.stringify({ project, sprint: request.sprint,
+    task: request.task, attempts: request.attempts, jobId: null }));
+  assert.equal(await send(orphan, request), 'interrupted');
+  assert.equal((await observation(orphan)).outcome, 'resumeInterrupted');
+  assert.equal((await overview()).jobs.filter(job => job.project === project).length, 1);
   fixture.state.sprints.push({ ...fixture.state.sprints[0], id: 'sprint-0002', number: 2 });
   const later = fixture.state.plan.tasks.find(task => task.id === request.task);
   later.attempts = 7;
@@ -697,6 +710,7 @@ test('Self Fix history exposes intervention details and counts old and new entri
   entries[2] = { ...entries[2], outcome: 'handedOff', owner: 'project', diagnosis: 'Błąd aplikacji', plan: 'Napraw import.' };
   entries[3] = { ...entries[3], outcome: 'handedOff' };
   entries[4] = { ...entries[4], diagnosis: 'Diagnoza bez planu' };
+  entries[5] = { ...entries[5], agent: 'devops', owner: 'factory' };
   const file = join(directory, 'history.json');
   await writeFile(file, JSON.stringify(entries));
   try {
@@ -710,6 +724,7 @@ test('Self Fix history exposes intervention details and counts old and new entri
     assert.equal(history.length, entries.length);
     assert.equal(history[0].summary, entries[0].summary);
     assert.equal(history[0].problem, entries[0].problem);
+    assert.equal(history[5].agent, 'devops');
     assert.equal(history[1].problem ?? null, null);
     for (const field of ['diagnosis', 'plan', 'owner']) {
       assert.equal(history[0][field], entries[0][field]);
@@ -736,6 +751,7 @@ test('Self Fix history exposes intervention details and counts old and new entri
         await intervention.getByText(entries[0].plan, { exact: true }).waitFor();
         await intervention.getByText('Self Fix · kod fabryki').waitFor();
         const cards = page.locator('.self-fix-entry');
+        await cards.nth(5).getByText(/Próba 6 · DevOps/).waitFor();
         await cards.nth(2).getByText(/Zlecono naprawę Architektowi.*decyzja BA/).waitFor();
         await cards.nth(3).getByText('Zlecono wznowienie z uwagami Self Fix').waitFor();
         assert.equal(await cards.nth(3).locator('.self-fix-path').count(), 0);
@@ -759,7 +775,7 @@ test('Self Fix history exposes intervention details and counts old and new entri
 test('overview, project history, and stale status without a live supervisor', async () => {
   const data = await overview();
   assert.deepEqual(data.agents.map(agent => agent.id).sort(), [
-    'architect', 'ba', 'codequality', 'deployer', 'designsystem', 'developer', 'frontenddeveloper', 'loganalyst', 'qa', 'reviewer', 'selffix',
+    'architect', 'ba', 'codequality', 'deployer', 'designsystem', 'developer', 'devops', 'factorydeveloper', 'frontenddeveloper', 'loganalyst', 'qa', 'reviewer', 'selffix',
   ]);
   const design = data.agents.find(agent => agent.id === 'designsystem');
   assert.equal(design.name, 'Design System');
@@ -936,6 +952,47 @@ test('ADR preserves numbering, projects completed Architect decisions only and l
   assert.deepEqual(updated[0].taskIds, ['task-101']);
 });
 
+test('review backlog exposes deferred findings without reopening work', async () => {
+  const name = 'deferred-ui';
+  await seedAdr(name);
+  const detail = async () => (await fetch(api + '/api/projects/' + name)).json();
+  assert.deepEqual((await detail()).reviewBacklog, []);
+  const path = join(root, 'projects', name, '.factory', 'state.json');
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  state.plan.tasks[0].deferredFindings = [
+    { id: 'one', author: 'qa', attempt: 2, at: '2026-12-15T17:02:43Z',
+      finding: { severity: 'minor', scope: 'improvement', summary: 'Sortowanie wpisów', evidence: 'Lista ma stałą kolejność.' } },
+    { id: 'two', author: 'reviewer', attempt: 3, at: '2026-12-15T17:16:17Z',
+      finding: { severity: 'minor', scope: 'outOfScope', summary: 'Eksport danych', evidence: 'Cel obejmuje tylko import <CSV>.' } },
+  ];
+  await writeFile(path, JSON.stringify(state));
+  const result = await detail();
+  assert.deepEqual(result.reviewBacklog.map(item => [item.id, item.taskId, item.author, item.attempt]),
+    [['two', 'task-101', 'Reviewer', 3], ['one', 'task-101', 'Qa', 2]]);
+  assert.equal(result.board.bugs.total, 0);
+  assert.equal(result.board.tasks.open, 0);
+  if (process.env.PANEL_TEST_BROWSER !== '1') return;
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage({ viewport: { width: 360, height: 900 }, colorScheme: 'dark' });
+    await gotoAsAdmin(page, api + '/#/projects/' + name);
+    const panel = page.locator('.kanban + .review-backlog');
+    await panel.waitFor();
+    assert.equal(await panel.evaluate(el => el.open), false);
+    await panel.locator(':scope > summary').press('Enter');
+    const entry = panel.getByRole('listitem').first();
+    for (const label of ['Drobna', 'Poza zakresem', 'próba 3', 'Eksport danych'])
+      assert.ok((await entry.innerText()).includes(label));
+    await entry.locator('summary').click();
+    assert.ok((await entry.innerText()).includes('Cel obejmuje tylko import <CSV>.'));
+    assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await entry.getByRole('button', { name: 'task-101' }).click();
+    await page.locator('.kanban-dialog[open]').waitFor();
+    assert.match(await page.locator('#kanban-card-title').innerText(), /Import danych/);
+  } finally { await browser.close(); }
+});
+
 test('ADR detail after usage, task dialog and mobile layout', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const name = 'adr-ui';
   await seedAdr(name);
@@ -1081,6 +1138,89 @@ async function projectTiming(name) {
   assert.equal(response.status, 200);
   return (await response.json()).usage.timing;
 }
+
+async function seedCardTiming(name) {
+  await seedProjectTiming(name);
+  const file = join(root, 'projects', name, '.factory', 'history', 'events.jsonl');
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const event = (minute, kind, data, taskId = 'task-101') => rows.push({
+    at: timingAt(minute), taskId, kind, data, invocationId: 'invocation-' + taskId,
+    sprintId: minute < 60 ? 'sprint-0001' : 'sprint-0002',
+  });
+  event(5, 'agent.usage_limit.retry', { retryAt: timingAt(65), waitId: 'first' });
+  event(10, 'agent.usage_limit.resumed', { manual: true, waitId: 'first' });
+  event(12, 'agent.rate_limit.retry', { delaySeconds: 300 }, 'task-102');
+  event(61, 'agent.transport.retry', { delaySeconds: 60 });
+  event(62, 'agent.transport.resumed', {});
+  event(65, 'agent.usage_limit.retry', { delaySeconds: 3600, waitId: 'second' });
+  event(66, 'agent.usage_limit.resumed', { manual: true, waitId: 'first' });
+  rows.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  await writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+
+test('task timing separates work, breaks, quota and connection waits across attempts', async () => {
+  const name = 'timing-cards';
+  await seedCardTiming(name);
+  const response = await fetch(api + '/api/projects/' + name);
+  assert.equal(response.status, 200);
+  const { board } = await response.json();
+  const one = board.cards.find(c => c.id === 'task-101').timing;
+  assert.deepEqual([one.activeMs, one.limitMs, one.transportMs, one.breakMs], [19, 15, 1, 40].map(n => n * timingMinute));
+  assert.equal(one.partial, false);
+  assert.equal(one.runningAt, null);
+  const two = board.cards.find(c => c.id === 'task-102').timing;
+  assert.deepEqual([two.activeMs, two.limitMs, two.transportMs, two.breakMs], [25, 5, 0, 0].map(n => n * timingMinute));
+  assert.ok(!board.cards.find(c => c.id === 'task-103').timing);
+});
+
+test('task timing stops the active clock during a live quota wait, then clips it on interruption', async () => {
+  const name = 'timing-pause';
+  const dir = join(root, 'projects', name, '.factory');
+  await mkdir(join(dir, 'history'), { recursive: true });
+  const now = Date.now();
+  const at = minute => new Date(now + minute * timingMinute).toISOString();
+  const task = { id: 'task-101', startTask: at(-3), sessionStart: at(-3), status: 'running', attempts: 1 };
+  const save = status => writeFile(join(dir, 'state.json'), JSON.stringify({ name, status, plan: { tasks: [task] } }));
+  await save('running');
+  const row = (minute, kind, data = {}) => JSON.stringify({ at: at(minute), taskId: task.id, kind, data }) + '\n';
+  const file = join(dir, 'history', 'events.jsonl');
+  await writeFile(file, row(-3, 'task.started') + row(-2, 'agent.usage_limit.retry', { delaySeconds: 1800, waitId: 'quota' }));
+  const clock = async () => (await (await fetch(api + '/api/projects/' + name)).json()).board.cards.find(c => c.id === task.id).timing;
+  const active = await clock();
+  assert.equal(active.activeMs, timingMinute);
+  assert.ok(active.limitMs >= 2 * timingMinute && active.waitingUntil && active.runningAt);
+  await appendFile(file, row(0, 'sprint.interrupted', { stoppedAt: at(-1) }));
+  Object.assign(task, { status: 'failed', endTask: at(-1), sessionEnd: at(-1) });
+  await save('blocked');
+  const stopped = await clock();
+  assert.equal(stopped.activeMs, timingMinute);
+  assert.equal(stopped.limitMs, timingMinute);
+  assert.equal(stopped.runningAt, null);
+  assert.equal(stopped.waitingUntil, null);
+});
+
+test('task timing shown on cards and task details at mobile and desktop widths', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'timing-kanban';
+  await seedCardTiming(name);
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const width of [1440, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: width === 360 ? 'dark' : 'light' });
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      const button = page.getByRole('button', { name: 'Więcej o task-101', exact: true });
+      const card = page.locator('.kanban-card').filter({ has: button });
+      const summary = await card.locator('.kanban-timing').innerText();
+      for (const label of ['Czas pracy', 'Limity modelu', 'Łączność', 'Od startu', 'Ostatnia sesja', '00:19:00', '00:01:00', '01:15:00'])
+        assert.ok(summary.includes(label), label);
+      await button.click();
+      const overview = page.locator('.kanban-dialog .ticket-overview');
+      assert.match(await overview.innerText(), /00:40:00/);
+      assert.ok(await overview.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
 
 test('project timing counts parallel tasks and retries once, including projects with journal-only timing', async () => {
   for (const legacy of [false, true]) {
@@ -1349,6 +1489,45 @@ test('scenario report retains last full run, links requirements and shows failed
   assert.deepEqual(split.cases, {passed:5, failed:1, notRun:1});
 });
 
+test('projects follow last agent activity in the table, search and five recent links', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const data = await overview();
+    const sample = data.projects.find(p => p.name === 'sample-app');
+    const project = (name, day) => ({
+      ...sample, name, displayName: name,
+      updatedAt: new Date(Date.UTC(2026, 0, 10 - day)).toISOString(),
+      lastAgentActivityAt: day ? new Date(Date.UTC(2026, 0, day)).toISOString() : null,
+    });
+    data.projects = [
+      project('alpha', 0), project('team-b', 5), project('old', 1), project('team-c', 2),
+      project('zeta', 6), project('team-a', 5), project('omega', 3),
+    ];
+    const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+    page.setDefaultTimeout(7500);
+    await page.route('**/api/overview', route => route.fulfill({ json: data }));
+    await gotoAsAdmin(page, api + '/#/projects');
+    const rows = page.locator('.project-table tbody .project-name');
+    const recent = page.locator('.recent-projects .recent-name');
+    const ordered = ['zeta', 'team-a', 'team-b', 'omega', 'team-c', 'old', 'alpha'];
+    await rows.first().waitFor();
+    assert.deepEqual(await rows.allTextContents(), ordered);
+    assert.deepEqual(await recent.allTextContents(), ordered.slice(0, 5));
+
+    const search = page.getByRole('searchbox', { name: 'Szukaj projektu' });
+    await search.fill('team-');
+    assert.deepEqual(await rows.allTextContents(), ['team-a', 'team-b', 'team-c']);
+    assert.deepEqual(await recent.allTextContents(), ordered.slice(0, 5));
+    await search.clear();
+    data.projects[0].lastAgentActivityAt = '2026-01-07T00:00:00Z';
+    await page.locator('.refresh').click();
+    await rows.first().filter({ hasText: 'alpha' }).waitFor();
+    assert.deepEqual(await rows.allTextContents(), ['alpha', ...ordered.slice(0, -1)]);
+    assert.deepEqual(await recent.allTextContents(), ['alpha', ...ordered.slice(0, 4)]);
+  } finally { await browser.close(); }
+});
+
 test('project progress combines board tasks and bugs in the table and sidebar', async () => {
   const name = 'progress-sample';
   const dir = join(root, 'projects', name, '.factory');
@@ -1372,7 +1551,7 @@ test('project progress combines board tasks and bugs in the table and sidebar', 
   try {
     const page = await browser.newPage({viewport:{width:1440,height:950}});
     page.setDefaultTimeout(7500);
-    data.projects.find(p=>p.name===name).updatedAt='2099-01-01T00:00:00Z';
+    data.projects.find(p=>p.name===name).lastAgentActivityAt='2099-01-01T00:00:00Z';
     await page.route('**/api/overview',route=>route.fulfill({json:data}));
     await gotoAsAdmin(page,api+'/#/projects');
     const table = page.locator('.project-table tr').filter({hasText:name}).locator('.project-progress');
@@ -1385,6 +1564,55 @@ test('project progress combines board tasks and bugs in the table and sidebar', 
       assert.ok(await side.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
     }
   } finally {await browser.close();}
+});
+
+test('project disk usage is independent, expandable and scoped to the current project', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage({ viewport: {width: 1440, height: 900} });
+    page.setDefaultTimeout(15000);
+    await page.clock.install();
+    const detail = await (await fetch(api + '/api/projects/sample-app')).json();
+    const sample = { totalBytes: 1536 * 1024 ** 2, projectBytes: 512 * 1024 ** 2, workspaceBytes: 1024 ** 3,
+      sampledAt: '2026-12-28T12:23:00Z', estimated: false, partial: false };
+    let response = { json: sample }, count = 0;
+    await page.route('**/api/projects/sample-app/disk-usage', route => {
+      count++;
+      return route.fulfill(response);
+    });
+    await page.route('**/api/projects/other-app', route => route.fulfill({ json: {
+      ...detail, project: {...detail.project, name:'other-app'} } }));
+    await page.route('**/api/projects/other-app/disk-usage', route => route.fulfill({status:503, json:{title:'Unavailable'}}));
+    await gotoAsAdmin(page, api + '/#/projects/sample-app');
+    const state = page.locator('section').filter({ has: page.getByRole('heading', {name:'Stan projektu'}) });
+    const row = state.locator('.project-disk');
+    const summary = row.locator('summary');
+    await summary.getByText('1,5 GiB').waitFor();
+    assert.match(await summary.innerText(), /Miejsce na dysku/);
+    assert.equal(await row.locator('dl').isVisible(), false);
+    await summary.press('Enter');
+    await row.getByText('Pliki projektu i historia').waitFor();
+    assert.deepEqual(await row.locator('dd').allTextContents(), ['512 MiB', '1 GiB']);
+    assert.equal(await row.locator('time').getAttribute('datetime'), sample.sampledAt);
+    assert.match(await row.innerText(), /Bez wolumenów zewnętrznych/);
+    await page.clock.fastForward(10_000);
+    assert.equal(count, 1, 'regular project polling must not scan the disk');
+    response = { json: { ...sample, partial:true, estimated:true } };
+    await page.clock.fastForward(60_000);
+    await summary.getByText('Niepełne dane').waitFor();
+    assert.match(await summary.innerText(), /Szacunek/);
+    await page.setViewportSize({width:320, height:850});
+    await page.getByRole('button', {name:'Motyw ciemny',exact:true}).click();
+    assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth));
+    response = { status:503, json:{title:'Unavailable'} };
+    await page.clock.fastForward(60_000);
+    await summary.getByText('Poprzedni pomiar').waitFor();
+    assert.match(await summary.innerText(), /1,5 GiB/);
+    await page.goto(api + '/#/projects/other-app');
+    await row.getByText('Dane niedostępne').waitFor();
+    assert.doesNotMatch(await row.innerText(), /1,5 GiB|0 B/);
+  } finally { await browser.close(); }
 });
 
 test('agent waits replace misleading retry status and clear on recovery', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
@@ -1410,13 +1638,44 @@ test('agent waits replace misleading retry status and clear on recovery', { skip
     assert.match(await warning.innerText(), /Architekt · Planowanie sprintu/);
     assert.equal(await warning.locator('time').innerText(), '01:12:14');
     assert.match(await page.locator('.project-head-actions').innerText(), /Czeka na limit/);
+    const resume = warning.getByRole('button', {name:'Wznów teraz', exact:true});
+    assert.equal(await resume.count(), 0, 'legacy waits have no signal token');
+    assert.match(await warning.innerText(), /Ręczne wznowienie będzie dostępne od następnego uruchomienia fabryki/);
+    const first = 'a'.repeat(32), second = 'b'.repeat(32);
+    Object.assign(wait, {waitId:first, retryAt:'2026-12-13T23:42:14.000Z', maxRetries:24});
+    data.controlsEnabled = false;
+    await page.locator('.refresh').click();
+    await warning.getByText('za 30 min 0 s').waitFor();
+    assert.equal(await resume.count(), 0, 'read-only controls');
+    assert.doesNotMatch(await warning.innerText(), /Ręczne wznowienie/);
+    data.controlsEnabled = true;
+    await page.locator('.refresh').click();
+    await resume.waitFor();
+    assert.ok(await warning.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await page.setViewportSize({width: 360, height: 820});
     await page.getByRole('button', {name:'Motyw ciemny',exact:true}).click();
     assert.ok(await warning.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth));
+    const requests = [];
+    await page.route('**/api/projects/sample-app/usage-limit/resume', async route => {
+      const request = route.request();
+      requests.push([request.method(), request.headers()['x-factory-request'], request.postDataJSON()]);
+      await route.fulfill(requests.length === 1 ? {status:202, json:{accepted:true}} : {status:409, json:{title:'Nieaktualne'}});
+    });
+    await resume.evaluate(button => {button.click(); button.click();});
+    await page.getByText('Zlecono ponowienie wywołania').waitFor();
+    assert.ok(await warning.getByRole('button', {name:'Zlecono'}).isDisabled());
+    assert.deepEqual(requests, [['POST', '1', {waitId:first}]]);
     await page.setViewportSize({width: 1440, height: 900});
+    Object.assign(wait, {waitId:second, retry:2});
+    await page.locator('.refresh').click();
+    await resume.click();
+    await page.getByText('Oczekiwanie już się zakończyło').waitFor();
+    assert.ok(await warning.getByRole('button', {name:'Nieaktualne'}).isDisabled());
+    assert.deepEqual(requests, [['POST', '1', {waitId:first}], ['POST', '1', {waitId:second}]]);
     data.agentActivity.sampledAt = '2026-12-14T00:13:14.000Z';
     await page.locator('.refresh').click();
     await page.getByText('Termin próby minął.', {exact: false}).waitFor();
+    assert.equal(await warning.getByRole('button').count(), 0);
     activity.waits = [];
     await page.locator('.refresh').click();
     await page.getByText('Brak aktywności agentów od', {exact: false}).waitFor();
@@ -1443,6 +1702,8 @@ test('agent waits replace misleading retry status and clear on recovery', { skip
     assert.doesNotMatch(await warning.innerText(), /HTTP 429/);
     await warning.getByRole('link').click();
     assert.ok(page.url().endsWith('#/projects/sample-app'));
+    await warning.getByText(/Dostawca modelu jest chwilowo przeciążony/).waitFor();
+    assert.equal(await warning.getByRole('button').count(), 0);
   } finally { await browser.close(); }
 });
 
@@ -1713,7 +1974,7 @@ test('agent skills require admin access, enforce revisions and update immutable 
   assert.equal((await rawFetch(url)).status, 401);
   assert.equal((await rawFetch(url + '/create', { method:'POST', headers: { Cookie:adminCookies.get(api), 'Content-Type':'application/json' }, body:'{}' })).status, 403);
   const before = await (await fetch(url)).json();
-  assert.ok(before.roles.some(r => r.id === 'selffix'));
+  for (const id of ['selffix', 'factorydeveloper', 'devops']) assert.ok(before.roles.some(r => r.id === id));
   assert.ok(before.roles.some(r => r.id === 'designsystem'));
   const name = 'review-specs';
   const skill = { name, description:'Check each spec', instructions:'Read acceptance criteria.', roles:['qa','selffix'], enabled:true };
@@ -1831,7 +2092,7 @@ test('admin manages the Self Fix model and GitHub publishing independently', asy
   try {
     const before = await (await fetch(api + '/api' + route)).json();
     assert.equal(before.selfFixGitHubSync, false);
-    assert.ok(before.roles.some(role => role.id === 'selffix'));
+    for (const id of ['selffix', 'factorydeveloper', 'devops']) assert.ok(before.roles.some(role => role.id === id));
     const profile = { provider: 'fix-provider', model: 'fix-model', thinking: 'high' };
     const model = await post(`${route}/selffix`, { revision: before.revision, ...profile });
     assert.equal(model.status, 200);
@@ -2424,6 +2685,149 @@ async function seedRunnableProject(name, extra = {}) {
   }));
   return { dir, url };
 }
+
+
+async function seedReleaseProject(name) {
+  const { dir } = await seedRunnableProject(name, { plan: { tasks: [] } });
+  const meta = join(dir, '.factory'), statePath = join(meta, 'state.json');
+  const state = JSON.parse(await readFile(statePath, 'utf8'));
+  const server = join(dir, 'scripts', 'server.mjs');
+  const stage = await freePort();
+  state.deployment.plan.stageServices = [{ name: 'frontend', browserEntryPoint: true, healthUrl: 'http://127.0.0.1:' + stage + '/',
+    startupTimeoutSeconds: 10, command: { fileName: 'node', arguments: ['scripts/server.mjs', '--port', String(stage)] } }];
+  state.sprints = [];
+  for (const [number, goal, passed] of [[1, 'Rezerwacja miejsc i podsumowanie koszyka', 57], [2, 'Wybór terminu i filtrowanie wydarzeń', 75]]) {
+    const version = '0.1.' + number;
+    await writeFile(server, "import http from 'node:http';http.createServer((q,s)=>s.end('" + version +
+      "|'+process.env.FACTORY_DATA_DIR+'|'+(process.env.NODE_ENV??'stage'))).listen(Number(process.argv[3]),'127.0.0.1');");
+    const digests = [];
+    for (const path of (await readdir(join(dir, 'scripts'))).sort()) {
+      digests.push('scripts/' + path + ':' + createHash('sha256').update(await readFile(join(dir, 'scripts', path))).digest('hex').toUpperCase());
+    }
+    const fingerprint = createHash('sha256').update(digests.join('\n')).digest('hex');
+    state.applicationVersion = { version, revision: number, fingerprint };
+    const now = new Date().toISOString();
+    state.sprints.push({ id: 'sprint-000' + number, number, status: 'completed', startedAt: now, finishedAt: now, goal,
+      checks: [{ command: { fileName: 'dotnet', arguments: ['test', 'private-suite-arg'] }, exitCode: 0, at: now,
+        cases: { passed, failed: 0, notRun: 1 }, output: 'private-test-output' }], report: { version: state.applicationVersion, capturedAt: now } });
+    await writeFile(statePath, JSON.stringify(state));
+    execFileSync('dotnet', [cliDll, 'stage-prepare', name, '--root', root], { cwd: root, timeout: 30000, stdio: 'pipe' });
+  }
+  state.status = 'running';
+  state.activeSprintId = 'sprint-0003';
+  state.sprints.push({ id: state.activeSprintId, number: 3, goal: 'Nowe prace', status: 'running' });
+  state.deployment = { status: 'pending' };
+  await writeFile(server, "throw Error('Dev must not be executed');");
+  await writeFile(statePath, JSON.stringify(state));
+  const detail = async () => (await fetch(api + '/api/projects/' + name)).json();
+  return { meta, statePath, detail, action: '/projects/' + name + '/actions' };
+}
+
+test('release promotion starts Stage and Prod on different versions during an active sprint and stops each independently', async () => {
+  const name = 'release-api';
+  const { meta, detail, statePath, action } = await seedReleaseProject(name);
+  const original = await readFile(statePath, 'utf8');
+  const { releases } = await detail();
+  assert.deepEqual(releases.map(x => x.version), ['0.1.2', '0.1.1']);
+  assert.doesNotMatch(JSON.stringify(releases), /private-|server\.mjs|[Pp]assword|sourcePath/);
+  const [recent, previous] = releases;
+  assert.equal(previous.tests[0].passed, 57);
+  const deploy = { action: 'production-launch', releaseId: recent.id, confirmExecution: true };
+  const operator = await deletionOperator('release-operator');
+  assert.equal((await post(action, deploy, operator)).status, 403);
+  assert.equal((await post(action, { action: 'production-stop' }, operator)).status, 403);
+  assert.equal((await post(action, { ...deploy, confirmExecution: false })).status, 400);
+  assert.equal((await post(action, { ...deploy, releaseId: undefined })).status, 400);
+  assert.equal((await post(action, { ...deploy, releaseId: '../release-api' })).status, 400);
+  assert.equal((await post(action, { ...deploy, releaseId: randomBytes(16).toString('hex') })).status, 404);
+  const run = async (target, releaseId) => {
+    const response = await post(action, { action: target + (releaseId ? '-launch' : '-stop'), releaseId, confirmExecution: !!releaseId });
+    assert.equal(response.status, 202);
+    const job = await response.json();
+    const data = await until(overview, d => d.jobs.some(j => j.id === job.id && j.status !== 'running'), 60000);
+    assert.equal(data.jobs.find(j => j.id === job.id).exitCode, 0, target + ' operation failed');
+  };
+  const runtime = async target => JSON.parse(await readFile(join(meta, target + '-runtime.json'), 'utf8')).runtime;
+  try {
+    await Promise.all([run('stage', recent.id), run('production', previous.id)]);
+    const [stage, prod] = await Promise.all([runtime('stage'), runtime('production')]);
+    assert.notEqual(stage.urls[0], prod.urls[0]);
+    assert.equal(stage.releaseId, recent.id);
+    assert.equal(prod.releaseId, previous.id);
+    assert.match(await (await fetch(stage.urls[0])).text(), /^0\.1\.2\|.*stage-data\|/);
+    assert.match(await (await fetch(prod.urls[0])).text(), /^0\.1\.1\|.*production-data\|production$/);
+    assert.equal((await detail()).productionRuntime.alive, true);
+    await run('stage');
+    assert.equal((await fetch(prod.urls[0])).status, 200);
+    await run('production');
+    assert.equal(await readFile(statePath, 'utf8'), original);
+  } finally {
+    for (const target of ['stage', 'production']) {
+      const session = await runtime(target).catch(() => null);
+      if (session?.sessionId && ['running', 'starting'].includes(session.status)) {
+        await writeFile(join(meta, 'runtime', session.sessionId, 'stop.request'), session.sessionId);
+        await until(() => runtime(target), r => ['failed', 'stopped'].includes(r.status));
+      }
+    }
+  }
+});
+
+test('release selector and promotion dialogs stay available while sprint is running on desktop and mobile', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const name = 'release-ui';
+  const { meta, detail } = await seedReleaseProject(name);
+  const [recent, previous] = (await detail()).releases;
+  await writeFile(join(meta, 'stage-runtime.json'), JSON.stringify({ project: name, runtime:
+    { status: 'stopped', version: previous.version, releaseId: previous.id }, services: [] }));
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+      const page = await browser.newPage({ viewport, colorScheme: viewport.width > 600 ? 'dark' : 'light' });
+      const errors = [];
+      page.on('pageerror', e => errors.push(e.message));
+      await gotoAsAdmin(page, api + '/#/projects/' + name);
+      const panel = page.getByRole('region', { name: 'Wersje aplikacji' });
+      const toggle = panel.locator(':scope > details > summary');
+      assert.ok(await panel.evaluate(el => el.previousElementSibling.matches('.kanban')));
+      assert.equal(await toggle.evaluate(el => el.parentElement.open), false);
+      await toggle.click();
+      await panel.getByText('75/75 (100%)').waitFor();
+      const env = page.locator('.environment-row');
+      for (const row of await env.all()) {
+        await row.locator('summary strong').click();
+        await row.locator('.environment-content').waitFor();
+      }
+      await env.nth(0).getByRole('button', { name: 'Wdróż na Stage' }).click();
+      await page.getByRole('dialog').getByText('Wersja ' + recent.version).waitFor();
+      await page.keyboard.press('Escape');
+      await env.nth(1).getByRole('button', { name: 'Wdróż na Prod' }).click();
+      await page.getByRole('dialog').getByText('Wersja ' + previous.version).waitFor();
+      await page.keyboard.press('Escape');
+      await panel.getByRole('radio').last().check();
+      await toggle.press('Enter');
+      await panel.locator('input[type="radio"]').last().waitFor({ state: 'hidden' });
+      await toggle.click();
+      assert.ok(await panel.getByRole('radio').last().isChecked());
+      await panel.getByText('57/57 (100%)').waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      if (process.env.PANEL_RELEASE_SCREENSHOTS) {
+        await panel.screenshot({ path: join(process.env.PANEL_RELEASE_SCREENSHOTS, 'release-' + viewport.width + '.png') });
+        await page.locator('.environment-list').screenshot({ path: join(process.env.PANEL_RELEASE_SCREENSHOTS, 'environments-' + viewport.width + '.png') });
+      }
+      await panel.getByRole('button', { name: 'Wdróż na Prod' }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText('Wersja ' + previous.version).waitFor();
+      assert.equal(await dialog.getByRole('checkbox').isChecked(), false);
+      await page.route('**/api/projects/release-ui/actions', route => route.fulfill({ status: 409, json: { error: 'Test' } }));
+      const submitted = page.waitForRequest(r => r.url().endsWith('/release-ui/actions'));
+      await dialog.getByRole('checkbox').check();
+      await dialog.getByRole('button', { name: 'Potwierdź' }).click();
+      assert.deepEqual((await submitted).postDataJSON(), { action: 'production-launch', confirmExecution: true, releaseId: previous.id });
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
 
 test('launch and session-scoped stop use the actual factory supervisor', async () => {
   const name = 'runnable';
@@ -3474,6 +3878,64 @@ test('agent communication uses journal metadata, supports replay and respects re
   } finally { await browser.close(); }
 });
 
+test('agent communication isolates repairs, shows active repair notice and switches specialists without double counting', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
+  try {
+    const data = await overview();
+    const now = new Date().toISOString();
+    const project = 'sample-app';
+    const sprint = 'sprint-0002';
+    data.selfFix = { phase: 'devops', mode: 'repair', project, sprint, task: 'task-051', agent: 'devops',
+      updatedAt: now, checkedAt: now, nextCheckAt: null, outcome: null, category: null };
+    data.communications = [
+      { id: 'to-tech', at: now, project, from: 'architect', to: 'devops', taskId: 'private-repair' },
+      { id: 'to-project', at: now, project, from: 'selffix', to: 'architect', taskId: 'private-repair' },
+      { id: 'to-qa', at: now, project, from: 'developer', to: 'qa', taskId: 'task-051' },
+    ];
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 }, colorScheme: 'dark', reducedMotion: 'reduce' });
+    page.setDefaultTimeout(10000);
+    await page.route('**/api/overview', route => route.fulfill({ json: data }));
+    await gotoAsAdmin(page);
+    const map = page.getByRole('region', { name: 'Komunikacja agentów' });
+    const notice = page.getByText('Fabryka w naprawie', { exact: true });
+    await notice.waitFor();
+    await map.getByText('Developer → QA').waitFor();
+    assert.equal(await map.locator('.map-active-count').textContent(), '0');
+    assert.equal(await page.locator('.directory').count(), 0);
+    assert.equal(await page.locator('main').getByText(/DevOps|Factory Developer|Self Fix|private-repair/).count(), 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await map.getByRole('link', { name: /Zobacz agenty/ }).click();
+    const development = page.getByRole('region', { name: 'Rozwój aplikacji' });
+    const repair = page.getByRole('region', { name: 'Naprawa fabryki' });
+    await repair.waitFor();
+    assert.equal(await development.locator('.agent').count(), 10);
+    assert.deepEqual((await repair.locator('.agent h3').allTextContents()).sort(), ['DevOps', 'Factory Developer', 'Self Fix']);
+    await repair.getByRole('button', { name: 'Aktywne' }).click();
+    assert.deepEqual(await repair.locator('.agent h3').allTextContents(), ['DevOps']);
+    assert.equal(await development.locator('.agent').count(), 10);
+    await map.getByRole('button', { name: 'Historia wiadomości' }).click();
+    assert.equal(await map.getByRole('listitem').count(), 1);
+    assert.equal(await map.getByText(/private-repair/).count(), 0);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.emulateMedia({ colorScheme: 'light' });
+    const refresh = () => page.getByRole('button', { name: 'Odśwież dane' }).click();
+    data.selfFix.agent = 'factorydeveloper';
+    data.selfFix.phase = 'repairing';
+    await refresh();
+    await repair.getByRole('heading', { name: 'Factory Developer' }).waitFor();
+    assert.equal(await repair.locator('.agent').count(), 1);
+    assert.equal(await map.locator('.map-active-count').textContent(), '0');
+    data.selfFix.phase = 'waiting';
+    data.selfFix.outcome = 'noChange';
+    await refresh();
+    await notice.waitFor({ state: 'detached' });
+    assert.equal(await repair.locator('.agent').count(), 0);
+    await repair.getByRole('button', { name: 'Wszystkie' }).click();
+    assert.equal(await repair.locator('.agent').count(), 3);
+  } finally { await browser.close(); }
+});
+
 test('agent communication counts concurrent work per project and honors pause and reduced motion', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM });
@@ -3507,12 +3969,14 @@ test('agent communication counts concurrent work per project and honors pause an
     };
     const motion = () => map.evaluate(el => el.getAnimations({ subtree: true })
       .filter(anim => anim.playState === 'running' && anim.effect.getTiming().iterations === Infinity).length);
-    await check(5, 4);
+    await check(4, 3);
+    const notice = page.getByText('Fabryka w naprawie', { exact: true });
+    await notice.waitFor();
     assert.equal(await map.locator('.map-toolbar .factory-core .map-active-count').count(), 1);
     assert.equal(await map.locator('.map-plot .factory-core').count(), 0);
     const mappedRoles = await map.locator('.agent-node').evaluateAll(nodes => nodes.map(node => node.dataset.role));
-    assert.deepEqual(mappedRoles.sort(), data.agents.map(agent => agent.id).sort());
-    assert.equal(mappedRoles.length, 11);
+    assert.deepEqual(mappedRoles.sort(), data.agents.map(agent => agent.id).filter(id => !['devops', 'factorydeveloper', 'selffix'].includes(id)).sort());
+    assert.equal(mappedRoles.length, 10);
     assert.ok(await map.locator('.flow-link').count() > 0);
     assert.ok(await map.locator('.flow-stage:visible').count() > 0);
     assert.equal(await workers.filter({ hasText: 'Design System' }).count(), 1);
@@ -3569,7 +4033,7 @@ test('agent communication counts concurrent work per project and honors pause an
     await map.getByRole('button', { name: 'Wstrzymaj animacje' }).click();
     await until(motion, count => count === 0);
     await project.selectOption('sample-app');
-    await check(4, 4);
+    await check(3, 3);
     assert.equal(await developer.locator('.node-activity').textContent(), 'Pracuje');
     await project.selectOption('other-app');
     await check(1, 1);
@@ -3581,6 +4045,7 @@ test('agent communication counts concurrent work per project and honors pause an
     await page.setViewportSize({ width: 1440, height: 960 }); // The manual refresh button is desktop-only.
     data.selfFix.updatedAt = new Date(Date.now() - 86_400_000).toISOString();
     await page.getByRole('button', { name: 'Odśwież dane' }).click();
+    await notice.waitFor({ state: 'detached' });
     await check(4, 3);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await until(motion, count => count === 0);
@@ -3644,7 +4109,7 @@ test('desktop and mobile frontend: projects, sprint details, agents, operator di
       const history = page.locator('.sprint-history');
       const historyToggle = history.locator(':scope > summary');
       await board.waitFor();
-      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Potrzeby projektu', 'Wymagania projektu', 'Zadania i błędy', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Słownik domenowy 0', 'Historia sprintów 2']);
+      assert.deepEqual(await page.locator('main h2').allTextContents(), ['Sterowanie', 'Stan projektu', 'Środowiska aplikacji', 'Potrzeby projektu', 'Wymagania projektu', 'Zadania i błędy', 'Wersje aplikacji', 'Jakość kodu projektu', 'Architektura projektu', 'Raport testowy · Scenariusze E2E', 'Testy jednostkowe i integracyjne', 'Zużycie tokenów i koszt projektu', 'Decyzje architektoniczne (ADR) 0', 'Słownik domenowy 0', 'Historia sprintów 2']);
       const quality = page.getByRole('region', { name: 'Jakość kodu projektu' });
       const metrics = quality.getByRole('table', { name: 'Roslyn metrics' });
       await metrics.getByRole('row').filter({ hasText: 'Cyclomatic Complexity' }).getByText('12', { exact: true }).waitFor();
@@ -3859,6 +4324,9 @@ test('project needs can be submitted during a sprint and link to tasks only afte
     });
     await gotoAsAdmin(page, api + '/#/projects/sample-app');
     const panel = page.getByRole('region', { name: 'Potrzeby projektu' });
+    const toggle = panel.locator(':scope > details > summary');
+    assert.equal(await toggle.evaluate(el => el.parentElement.open), false);
+    await toggle.press('Enter');
     const field = panel.getByLabel('Opis potrzeby');
     const submit = panel.getByRole('button', { name: 'Dodaj do analizy' });
     await field.waitFor();
@@ -3868,6 +4336,11 @@ test('project needs can be submitted during a sprint and link to tasks only afte
     await field.fill('  ');
     assert(await submit.isDisabled());
     await field.fill(description);
+    await toggle.click();
+    await field.waitFor({ state: 'hidden' });
+    await toggle.press('Enter');
+    assert.equal(await field.inputValue(), description);
+    assert.deepEqual(requests, []);
     await submit.click();
     await panel.getByText('Zapisywanie chwilowo niedostępne').waitFor();
     assert.equal(await field.inputValue(), description);

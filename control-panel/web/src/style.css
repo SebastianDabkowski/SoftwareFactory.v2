@@ -147,6 +147,21 @@ tr:hover td { background: light-dark(#fbfcff, var(--hover)); }
 .inset dl .sprint-state-row { align-items: center; }
 .sprint-state-row dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px 8px; margin-left: auto; }
 .sprint-state-row dd strong { flex-basis: 100%; text-align: right; overflow-wrap: anywhere; }
+.project-disk { border-top: 1px solid var(--line); font-size: 13px; font-variant-numeric: tabular-nums; }
+.disk-summary, .disk-summary > span { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+.disk-summary { justify-content: space-between; padding: 7px 0; color: var(--muted); list-style: none; }
+.disk-summary::-webkit-details-marker { display: none; }
+.disk-summary > span:last-child { margin-left: auto; justify-content: flex-end; }
+.disk-summary strong { color: var(--ink); font-weight: 650; }
+.disk-summary small { font-size: 12px; color: var(--warning); }
+.disk-summary:hover svg, .project-disk[open] svg { color: var(--accent); }
+.project-disk[open] svg { transform: rotate(180deg); }
+.disk-breakdown { background: var(--surface-soft); border-radius: 9px; padding: 12px; }
+.disk-strip { height: 6px; border-radius: 5px; background: var(--purple); overflow: hidden; }
+.disk-strip span { display: block; height: 100%; background: var(--accent); }
+.disk-breakdown dt::before { content: ''; display: inline-block; margin-right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.disk-breakdown dl div:last-child dt::before { background: var(--purple); }
+.disk-breakdown p { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
 .runtime-repair {
   display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center;
   margin-top: 12px; padding: 14px 16px; border-radius: 10px;

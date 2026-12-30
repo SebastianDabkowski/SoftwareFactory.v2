@@ -24,8 +24,10 @@ public static class PublicEntryVerification
                     throw new IOException($"Public API health check {api} returned HTML instead of the API response.");
             }
         }
-        var projectRoot = store.ProjectPath(project);
-        var playwright = FactoryStore.SafePath(projectRoot, "tests/browser/node_modules/playwright/index.mjs");
+        var hostBrowser = environment is "stage" or "production" ? Environment.GetEnvironmentVariable("FACTORY_RELEASE_BROWSER_ROOT") : null;
+        var projectRoot = hostBrowser ?? store.ProjectPath(project);
+        var playwright = FactoryStore.SafePath(projectRoot, hostBrowser is null
+            ? "tests/browser/node_modules/playwright/index.mjs" : "node_modules/playwright/index.mjs");
         if (!File.Exists(playwright)) throw new IOException("Public entry verification requires Playwright in tests/browser; install project browser dependencies before launch.");
         var command = new CommandSpec(options.NodeExecutable, ["--input-type=module", "--eval", Script, playwright, url.ToString()], TimeoutSeconds: 45, RequireCleanExit: true);
         var result = await new ProcessCommandRunner().RunAsync(command, projectRoot, ct);

@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using SoftwareFactory.Core;
 
-internal sealed class WorkspaceCleanup(FactoryStore store, ILogger<WorkspaceCleanup> log)
+internal sealed class WorkspaceCleanup(FactoryStore store, ILogger<WorkspaceCleanup> log, ProjectDiskUsage disk)
 {
     private static readonly EnumerationOptions PlainTree = new() { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false, RecurseSubdirectories = true };
     private readonly AttemptCleanup cleanup = new(store);
@@ -42,6 +42,7 @@ internal sealed class WorkspaceCleanup(FactoryStore store, ILogger<WorkspaceClea
                 log.LogWarning(ex, "Could not fully remove historical workspace {Workspace}", item.Relative);
             }
         }
+        disk.Forget(project);
         log.LogInformation("Workspace cleanup for {Project}: {Deleted} removed, {Failures} incomplete", project, deleted, failures);
         return new(deleted, failures);
     }
@@ -84,7 +85,7 @@ internal sealed class WorkspaceCleanup(FactoryStore store, ILogger<WorkspaceClea
 
     internal static void DeleteTree(string root) => AttemptCleanup.DeleteTree(root);
 
-    private static long EstimateBytes(string root, CancellationToken ct)
+    internal static long EstimateBytes(string root, CancellationToken ct)
     {
         // Get the size from the enumeration itself (no additional stat per file on Windows).
         var entries = new FileSystemEnumerable<long>(root, (ref FileSystemEntry entry) => entry.Length, PlainTree)

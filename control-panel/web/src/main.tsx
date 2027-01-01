@@ -3,7 +3,7 @@ import { StrictMode, useEffect, useRef, useState, type FormEvent, type ReactNode
 import { createRoot } from 'react-dom/client';
 import type { ApplicationRelease } from './api';
 import { ApplicationEnvironments, ReleasePanel, ReleaseTests, releaseAction, releaseName } from './ApplicationReleases';
-import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, submitFeedback, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
+import { approveScope, cleanWorkspaces, command, downloadProjectCode, previewWorkspaceCleanup, renameProject, request, runtimeStatus, scopeReviewPath, type Account, type Action, type Agent, type AttemptHistory, type Bug, type CleanupPreview, type CleanupResult, type FailedCheck, type FeedbackKind, type Job, type Overview, type Project, type ProjectDetail, type ScopePreview, type SelfFixHistoryEntry, type SelfFixStatus, type Sprint } from './api';
 import { Kanban } from './Kanban';
 import { ReviewBacklog } from './ReviewBacklog';
 import { agentTeams, isRepairRole, repairRoleNames, type BoardCard } from './api';
@@ -14,6 +14,7 @@ import { MetricHints } from './MetricInfo';
 import { ArchitecturePanel } from './ArchitecturePanel';
 import { DesignQuestionForm, RequirementsPanel } from './RequirementsPanel';
 import { ProjectNeedsPanel } from './ProjectNeedsPanel';
+import { FeedbackForm, bugNextStep } from './FeedbackForm';
 import { ProjectCodeInput, type CodeSelection } from './ProjectCodeInput';
 import { ProjectDeletion } from './ProjectDeletion';
 import { ApiError, importProjectCode, resumeUsageLimit, type ImportJob, type RuntimeRepair } from './api';
@@ -62,7 +63,7 @@ const labels: Record<string, string> = {
   stopped: 'Zatrzymana', starting: 'Rozruch', failed: 'Niepowodzenie', pending: 'Oczekuje', done: 'Gotowe',
   needsRework: 'Do poprawy', interrupted: 'Przerwany', unconfirmed: 'Niepotwierdzona', succeeded: 'Zakończono',
 };
-const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', 'runtime-repair': 'Naprawa aplikacji', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Wdrożenie na Stage', 'stage-stop': 'Zatrzymaj Stage', 'production-launch': 'Wdrożenie na Prod', 'production-stop': 'Zatrzymaj Prod', quality: 'Odśwież analizę jakości', glossary: 'Aktualizuj słownik' };
+const actions: Record<Job['action'], string> = { create: 'Nowy projekt', createAndStart: 'Utwórz i uruchom', start: 'Start sprintu', retry: 'Wznów po błędzie', 'runtime-repair': 'Naprawa aplikacji', 'owner-bug': 'Obsługa zgłoszonego błędu', launch: 'Uruchom aplikację', stop: 'Zatrzymaj development', 'stage-launch': 'Wdrożenie na Stage', 'stage-stop': 'Zatrzymaj Stage', 'production-launch': 'Wdrożenie na Prod', 'production-stop': 'Zatrzymaj Prod', quality: 'Odśwież analizę jakości', glossary: 'Aktualizuj słownik' };
 const date = (value: string | null) => value ? new Date(value).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 const time = (value: string) => new Date(value).toLocaleTimeString('pl-PL');
 const href = (name: string) => `#/projects/${encodeURIComponent(name)}`;
@@ -82,6 +83,8 @@ function ProcessBadge({ project, jobs, warning }: { project: Project; jobs: Job[
   if (active?.action === 'runtime-repair') return <Badge status="running" text={active.step === 'stop' ? 'Zatrzymywanie Dev' : 'Naprawa aplikacji'} />;
   const sprintRunning = project.status === 'running' && project.lock === 'held' && project.activeSprintId != null
     && project.latestSprint?.id === project.activeSprintId && project.latestSprint.status === 'running';
+  if (active?.action === 'owner-bug' && !sprintRunning)
+    return <Badge status="running" text={active.step === 'stop' ? 'Zatrzymywanie Dev' : 'Uruchamianie agentów'} />;
   if (active?.action === 'retry' && !sprintRunning) return <Badge status="running" text="Wznawianie" />;
   if (project.status === 'blocked' && project.latestSprint?.status === 'interrupted') return <Badge status="interrupted" text="Przerwany" />;
   return project.status === 'running' && project.lock !== 'held'
@@ -302,9 +305,10 @@ function App({ account, logout }: { account: Account; logout: () => Promise<void
               notify('Zapisano odpowiedź', 'Wybierz „Start sprintu”, aby agent przygotował design system.');
               detail.refresh.current(); overview.refresh.current();
             }}
-            onFeedbackSaved={() => {
-              notify('Zapisano zgłoszenie', 'Fabryka przekaże je agentom w kolejnym sprincie.');
-              detail.refresh.current();
+            onFeedbackSaved={kind => {
+              if (kind === 'bug' && detail.value) notify('Zapisano błąd', bugNextStep(detail.value.project));
+              else notify('Zapisano zgłoszenie', 'Fabryka przekaże je agentom w kolejnym sprincie.');
+              detail.refresh.current(); overview.refresh.current();
             }}
             onNeedSaved={() => {
               notify('Dodano potrzebę do analizy');
@@ -757,7 +761,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, resum
   warnings: ProjectWarning[];
   resumeWait: ResumeWait;
   data: ProjectDetail; publicPath?: string; enabled: boolean; isAdmin: boolean; jobs: Job[]; open: (action: Action, release?: ApplicationRelease) => void;
-  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: () => void; onNameSaved: () => void; onDesignSaved: () => void;
+  onScopeApproved: (scope: ScopePreview) => void; onFeedbackSaved: (kind?: FeedbackKind) => void; onNameSaved: () => void; onDesignSaved: () => void;
   onNeedSaved: () => void;
   onDeleted: (cleanupIncomplete: boolean) => void;
 }) {
@@ -831,7 +835,7 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, resum
         <TestAdminCredentials project={project.name} environment={environment} />} />
     </div>
     <ProjectNeedsPanel project={project} needs={data.needs} cards={board.cards} enabled={enabled}
-      saved={onNeedSaved} openTask={setSelectedCard} />
+      saved={onNeedSaved} feedbackSaved={onFeedbackSaved} openTask={setSelectedCard} />
     <details className="panel inset goal"><summary className="section-toggle">Cel projektu</summary><p className="prose">{data.goal || 'Nie zapisano celu projektu.'}</p></details>
     {data.importAnalysis && <details className="panel inset goal">
       <summary className="section-toggle">Analiza zaimportowanego kodu</summary>
@@ -873,8 +877,8 @@ function ProjectPage({ data, publicPath, enabled, isAdmin, jobs, warnings, resum
     {scopeTask && <ScopeDialog project={project.name} task={scopeTask} close={() => setScopeTask(undefined)}
       approved={scope => { setScopeTask(undefined); onScopeApproved(scope); }} />}
     {cleanupOpen && <CleanupDialog project={project.name} close={() => setCleanupOpen(false)} />}
-    {feedbackMode && <FeedbackDialog project={project.name} bugOnly={feedbackMode === 'bug'} close={() => setFeedbackMode(undefined)}
-      saved={() => { setFeedbackMode(undefined); onFeedbackSaved(); }} />}
+    {feedbackMode && <FeedbackDialog project={project} bugOnly={feedbackMode === 'bug'} close={() => setFeedbackMode(undefined)}
+      saved={kind => { setFeedbackMode(undefined); onFeedbackSaved(kind); }} />}
   </>;
 }
 
@@ -1029,59 +1033,14 @@ function CleanupDialog({ project, close }: { project: string; close: () => void 
   </dialog>;
 }
 
-function FeedbackDialog({ project, bugOnly, close, saved }: { project: string; bugOnly: boolean; close: () => void; saved: () => void }) {
+function FeedbackDialog({ project, bugOnly, close, saved }: { project: Project; bugOnly: boolean; close: () => void; saved: (kind: FeedbackKind) => void }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const upload = useRef<HTMLInputElement>(null);
-  const [file, setFile] = useState<File>();
-  const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
-  function choose(selected?: File) {
-    if (busy) return;
-    setConsent(false);
-    if (selected && (!['image/png', 'image/jpeg'].includes(selected.type) || !selected.size || selected.size > 2 * 1024 * 1024)) {
-      setError('Wybierz obraz PNG lub JPEG o rozmiarze do 2 MiB.');
-      if (upload.current) upload.current.value = '';
-      setFile(undefined);
-      return;
-    }
-    setError(''); setFile(selected);
-  }
-  async function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy || (file && !consent)) return;
-    const values = new FormData(event.currentTarget);
-    setBusy(true); setError('');
-    try {
-      const kind: FeedbackKind = bugOnly ? 'bug' : values.get('kind') as FeedbackKind;
-      await submitFeedback(project, kind,
-        String(values.get('title')), String(values.get('description')), file, consent);
-      saved();
-    } catch (err) { setError(errorText(err)); setBusy(false); }
-  }
   return <dialog ref={ref} aria-labelledby="feedback-dialog-title" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
-    <form onSubmit={send} onPaste={event => {
-      const image = Array.from(event.clipboardData.files).find(item => item.type.startsWith('image/'));
-      if (image) { event.preventDefault(); if (upload.current) upload.current.value = ''; choose(image); }
-    }}>
-      <div className="dialog-head"><div><h2 id="feedback-dialog-title">{bugOnly ? 'Zgłoś błąd' : 'Dodaj zadanie lub błąd'}</h2><p className="muted">Projekt: {project}</p></div>
-        <button type="button" className="icon-button" aria-label="Zamknij" disabled={busy} onClick={close}><Icon name="close" size={17} /></button></div>
-      {!bugOnly && <label className="field">Typ zgłoszenia<select name="kind" disabled={busy}><option value="task">Nowe zadanie</option><option value="bug">Błąd</option></select></label>}
-      <label className="field">Tytuł<input name="title" maxLength={140} required disabled={busy} /></label>
-      <label className="field">{bugOnly ? 'Co chcesz poprawić?' : 'Opis'}<textarea name="description" rows={4} maxLength={3000} required disabled={busy}
-        placeholder={bugOnly ? 'Wskaż metrykę, plik lub metodę i opisz oczekiwaną poprawkę.' : 'Opisz zmianę lub kroki odtworzenia i oczekiwany wynik.'} /></label>
-      <label className="field">Zrzut ekranu (opcjonalny, PNG lub JPEG do 2 MiB)<input type="file" ref={upload} accept="image/png,image/jpeg"
-        onChange={event => choose(event.target.files?.[0])} disabled={busy} /></label>
-      <p className="muted attachment">Możesz też wkleić zrzut ze schowka (Ctrl+V).</p>
-      {file && <><p className="attachment">{file.name || 'Obraz ze schowka'}{' '}
-        <button type="button" className="text-button" disabled={busy} onClick={() => { if (upload.current) upload.current.value = ''; choose(); }}>Usuń zrzut</button></p>
-        <label className="consent"><input type="checkbox" required checked={consent} disabled={busy} onChange={event => setConsent(event.target.checked)} />
-          <span>Zgadzam się na przesłanie obrazu agentom i dostawcy modelu przy analizie zgłoszenia. Zrzut nie zawiera sekretów.</span></label></>}
-      {error && <Notice>{error}</Notice>}
-      <footer><button type="button" className="button" disabled={busy} onClick={close}>Anuluj</button>
-        <button type="submit" className="button primary" disabled={busy || Boolean(file && !consent)}>{busy ? 'Zapisuję…' : 'Zapisz zgłoszenie'}</button></footer>
-    </form>
+    <div className="dialog-head"><div><h2 id="feedback-dialog-title">{bugOnly ? 'Zgłoś błąd' : 'Dodaj zadanie lub błąd'}</h2><p className="muted">Projekt: {project.name}</p></div>
+      <button type="button" className="icon-button" aria-label="Zamknij" disabled={busy} onClick={close}><Icon name="close" size={17} /></button></div>
+    <FeedbackForm project={project} mode={bugOnly ? 'quality' : 'general'} busy={busy} setBusy={setBusy} close={close} saved={saved} />
   </dialog>;
 }
 
@@ -1171,6 +1130,7 @@ function Jobs({ jobs }: { jobs: Job[] }) {
       <small>{date(job.startedAt)}
         {job.action === 'createAndStart' && (job.step === 'create' ? ' · tworzenie projektu' : ' · start sprintu')}
         {job.action === 'runtime-repair' && (job.step === 'stop' ? ' · zatrzymanie Dev' : ' · sprint naprawczy')}
+        {job.action === 'owner-bug' && (job.step === 'stop' ? ' · zatrzymanie Dev' : ' · start sprintu')}
         {job.exitCode === null ? '' : ` · kod wyjścia: ${job.exitCode}`}</small></span>
       <Badge status={job.status} />{job.status === 'failed' && <small className="muted">Szczegóły: logi usługi panelu.</small>}</li>)}</ul>
   </section>;

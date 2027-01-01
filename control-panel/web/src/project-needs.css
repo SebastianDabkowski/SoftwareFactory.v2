@@ -1,4 +1,20 @@
 .project-needs { overflow-wrap: anywhere; }
+.feedback-switch { display: inline-flex; gap: 3px; padding: 3px; margin: 14px 0 12px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 11px; }
+.feedback-switch button { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; background: transparent;
+  border: 1px solid transparent; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 650; }
+.feedback-switch button:hover { color: var(--ink); background: var(--hover); }
+.feedback-switch button[aria-pressed="true"] { color: var(--accent); background: var(--surface-raised); border-color: var(--line); box-shadow: var(--shadow); }
+.feedback-switch svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.feedback-upload { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 12px; }
+.feedback-upload .button { position: relative; overflow: hidden; }
+.feedback-upload .button:focus-within { outline: 3px solid var(--focus); outline-offset: 3px; }
+.feedback-upload .button:has(:disabled) { opacity: .55; }
+.feedback-upload input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.feedback-upload .attachment { margin: 0; flex: 1 1 200px; line-height: 1.5; }
+.feedback-form .notice { margin-top: 12px; }
+.feedback-form .need-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.feedback-actions { display: flex; justify-content: end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.feedback-actions p { flex-basis: 100%; font-size: 12px; line-height: 1.5; }
 .project-needs .field { margin-top: 16px; gap: 7px; }
 .project-needs .field textarea { width: 100%; line-height: 1.5; font-size: 14px; }
 .project-needs .field textarea::placeholder { color: var(--muted); }
@@ -20,6 +36,8 @@
 .need-history p, .need-tasks { margin: 0 0 10px 26px; }
 .need-tasks button { color: light-dark(#2956cb, var(--accent)); padding: 4px 0; text-underline-offset: 3px; }
 @media (max-width: 680px) {
+  .feedback-switch { display: flex; }
+  .feedback-switch button { flex: 1; padding-inline: 5px; }
   .need-actions p { flex-basis: 100%; }
   .need-actions .button { margin-left: auto; }
   .need-history summary { flex-wrap: wrap; gap: 8px 12px; }

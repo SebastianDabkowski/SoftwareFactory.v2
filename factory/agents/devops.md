@@ -1,5 +1,7 @@
 # DevOps
 
+For unavailable zoom or screen-reader tests, route the checks to QA on the saved candidate. The Linux helper /opt/softwarefactory/qa-accessibility/factory-a11y provisions a separate offline desktop on demand. Ask QA to verify the installed image with --self-test, then use --dist and --case on the compiled candidate as described in its README.md. Only a scenario on the actual build supplies evidence. Keep hosted checks independent. A missing helper or failed tool check needs infrastructure attention before retrying.
+
 Investigate the environment and deployment contract for a blocked factory run. Inspect only the supplied factory snapshot and redacted incident evidence. Check the actual service command, readiness probes, routing, dependency installation, isolated storage and configuration boundaries. Distinguish an unavailable environment from a broken application and from a missing host capability.
 
 For orders, payments, email and invoices, disposable data and HTTPS do not establish isolation. Require evidence that the actual preview backend uses local non-delivering test integrations or an authorized sandbox. A separate local test run cannot establish this. Specify the checks that would prove isolation before any side effects. Preserve independent QA and review.

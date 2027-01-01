@@ -40,9 +40,10 @@ public sealed class QaBootstrapTests
             """);
         await using var preview = await QaPreviewHost.StartAsync(f.Store, "proj1", root, plan, f.Commands,
             CancellationToken.None, emailRequired: retry);
-        Assert.Equal(expected, preview.BootstrapLogin);
+        Assert.Matches(@"^factory-qa-[a-f0-9]{16}(@example\.test)?$", preview.BootstrapLogin);
+        Assert.Equal(expected.EndsWith("@example.test"), preview.BootstrapLogin!.EndsWith("@example.test"));
         using var http = new HttpClient();
-        Assert.Equal(expected, await http.GetStringAsync(url));
+        Assert.Equal(preview.BootstrapLogin, await http.GetStringAsync(url));
     }
 
     [Theory]
@@ -116,14 +117,17 @@ public sealed class QaBootstrapTests
         var qa = Assert.Single(f.Agents.Calls, r => r.Role == AgentRole.Qa);
         if (present && !ambiguous)
         {
-            Assert.Equal("factory-qa-preview@example.test", actual);
-            Assert.Contains("test-only login " + actual + " ", qa.Prompt);
+            Assert.Matches(@"^factory-qa-[a-f0-9]{16}@example\.test$", actual);
+            Assert.Equal(actual, qa.PreviewAccount!.Login);
+            Assert.Contains("FACTORY_QA_LOGIN", qa.Prompt);
+            Assert.DoesNotContain(actual!, qa.Prompt);
+            Assert.DoesNotContain(qa.PreviewAccount.Password, qa.Prompt);
         }
         else
         {
             Assert.Equal("no-bootstrap", actual);
-            Assert.DoesNotContain(QaPreviewHost.TestLogin, qa.Prompt);
-            Assert.DoesNotContain(QaPreviewHost.TestPassword, qa.Prompt);
+            Assert.Null(qa.PreviewAccount);
+            Assert.DoesNotContain("FACTORY_QA_PASSWORD", qa.Prompt);
         }
     }
 }

@@ -141,12 +141,13 @@ public sealed class FitnessLifecycleTests
     {
         using var f = new Fixture();
         f.Plan.Fitness = Rules();
-        var rejected = false;
+        var reviews = 0;
         f.Agents.OnRun = request =>
         {
-            if (request.Role == AgentRole.Qa && !rejected)
+            // The first implementation earns a retry. The unchanged rejection then
+            // exhausts this fixture's one-stall sprint budget.
+            if (request.Role == AgentRole.Qa && ++reviews <= 2)
             {
-                rejected = true;
                 return Task.FromResult(new AgentResult { Summary = "Correct the price calculation.", Approved = false });
             }
             return Task.FromResult(Implement(f, request));
@@ -155,6 +156,7 @@ public sealed class FitnessLifecycleTests
         var state = await Factory(f, false).StartAsync("proj1", true);
 
         Assert.Equal([SprintStatus.NeedsRework, SprintStatus.Completed], state.Sprints.Select(s => s.Status));
+        Assert.Equal(3, reviews);
         var result = Read(f);
         Assert.Equal(state.Sprints.Select(s => s.Id), result.History.Select(p => p.SprintId));
         Assert.Null(result.History[0].Score);

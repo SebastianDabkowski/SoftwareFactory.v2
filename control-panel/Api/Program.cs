@@ -251,7 +251,9 @@ api.MapPost("/projects/{name}/feedback", async (string name, HttpRequest request
                 return Error(400, "Dołącz PNG lub JPEG do 2 MiB i potwierdź przekazanie obrazu agentom.");
             image = Convert.FromBase64String(screenshot.Data);
         }
-        var item = new FeedbackInbox(store).Submit(name, body.Kind, body.Title, body.Description, body.Screenshot?.MimeType, image);
+        var item = body.Kind == "bug"
+            ? OwnerBugStart.Submit(store, name, body.Title, body.Description, body.Screenshot?.MimeType, image)
+            : new FeedbackInbox(store).Submit(name, body.Kind, body.Title, body.Description, body.Screenshot?.MimeType, image);
         return Results.Json(item, statusCode: StatusCodes.Status201Created);
     }
     catch (BadHttpRequestException e) when (e.StatusCode == 413) { return Error(413, "Zrzut ekranu może mieć do 2 MiB."); }

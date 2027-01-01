@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Native Chromium zoom + Orca on a compiled application. No host files are mounted."""
+import argparse
+import io
+import json
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import uuid
+
+root = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser(description=__doc__, epilog="""Use factory-a11y --dist src/frontend/dist --case example.json from the candidate root.
+Read the schema and example in the adjacent README.md. Supply synthetic fixtures only. A passing self-test proves tooling only.""")
+parser.add_argument("--self-test", action="store_true", help="run the bundled synthetic form")
+parser.add_argument("--dist", type=Path, help="directory with the candidate index.html, inside this workspace")
+parser.add_argument("--case", type=Path, help="JSON steps, mock responses and expected announcement, inside this workspace")
+args = parser.parse_args()
+if args.self_test:
+    if args.dist or args.case:
+        parser.error("Choose either --self-test or --dist and --case.")
+    folder = root / "fixture"
+    scenario = root / "example.json"
+else:
+    if not args.dist or not args.case:
+        parser.error("Both --dist and --case are required.")
+    folder, scenario = args.dist.absolute(), args.case.absolute()
+    for path in (folder, scenario):
+        if not path.resolve().is_relative_to(Path.cwd()) or path.resolve() != path:
+            parser.error("Only regular files from this workspace are supported.")
+if not folder.is_dir() or not (folder/"index.html").is_file() or not scenario.is_file() or scenario.stat().st_size>131072:
+    parser.error("Supply a built frontend and a small JSON case.")
+image = (root/"image.id").read_text().strip()
+if not re.fullmatch("sha256:[a-f0-9]{64}", image):
+    parser.error("Invalid image ID.")
+payload = io.BytesIO()
+digest = hashlib.sha256()
+with tarfile.open(fileobj=payload, mode="w") as archive:
+    for source in [scenario, *sorted(folder.rglob("*"))]:
+        if source.is_symlink() or source.resolve() != source:
+            parser.error("Links are not supported.")
+        if source.is_dir():
+            continue
+        name = "case.json" if source == scenario else "site/" + source.relative_to(folder).as_posix()
+        if (not source.is_file() or source.stat().st_size + payload.tell() > 96 * 1024**2
+                or any(p.startswith(".") for p in Path(name).parts) or len(name)>240):
+            parser.error("Unsupported asset or build exceeds 96 MiB.")
+        data = source.read_bytes()
+        digest.update(name.encode()+b"\0"+hashlib.sha256(data).digest())
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+name = "factory-qa-" + uuid.uuid4().hex
+print(json.dumps(dict(selfTest=args.self_test, evidenceHash=digest.hexdigest(), image=image[:19])), flush=True)
+command = ["docker", "run", "--rm", "--pull=never", "--init", "--name", name, "-i",
+           "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+           "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777","--shm-size=256m",
+           "--memory=1536m", "--cpus=2", "--pids-limit=384", "--user=11001:11001", image]
+try:
+    sys.exit(subprocess.run(command, input=payload.getbuffer(), timeout=100).returncode)
+except (subprocess.TimeoutExpired, KeyboardInterrupt):
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15)
+    sys.exit("Accessibility check interrupted. No evidence of passing.")

@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { submitNeed, type BoardCard, type Project, type ProjectNeed } from './api';
+import { submitNeed, type BoardCard, type FeedbackKind, type Project, type ProjectNeed } from './api';
+import { FeedbackForm } from './FeedbackForm';
 import './project-needs.css';
 
 const limit = 3000;
@@ -19,10 +20,11 @@ function nextStep(project: Project) {
   return 'Fabryka rozpocznie analizę, gdy projekt będzie dostępny.';
 }
 
-export function ProjectNeedsPanel({ project, needs = [], cards, enabled, saved, openTask }: {
+export function ProjectNeedsPanel({ project, needs = [], cards, enabled, saved, feedbackSaved, openTask }: {
   project: Project; needs?: ProjectNeed[]; cards: BoardCard[]; enabled: boolean;
-  saved: () => void; openTask: (card: BoardCard) => void;
+  saved: () => void; feedbackSaved: (kind: FeedbackKind) => void; openTask: (card: BoardCard) => void;
 }) {
+  const [bug, setBug] = useState(false);
   const [text, setText] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -53,8 +55,22 @@ export function ProjectNeedsPanel({ project, needs = [], cards, enabled, saved, 
         <h2 id="needs-heading">Potrzeby projektu</h2>
         {needs.length > 0 && <span className="count">{needs.length}</span>}
       </summary>
-      <p className="muted">Architekt uzgodni zakres z analitykiem biznesowym (BA). Po akceptacji zaktualizuje cel i wymagania oraz przygotuje zadania dla zespołu.</p>
-      <form onSubmit={submit}>
+      <div className="feedback-switch" role="group" aria-label="Rodzaj zgłoszenia">
+        <button type="button" aria-pressed={!bug} disabled={saving} onClick={() => setBug(false)}>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 17v-1a3 3 0 0 0-1-2.2 6.5 6.5 0 1 1 8 0 3 3 0 0 0-1 2.2v1ZM10 21h4" /></svg>
+          Potrzeba
+        </button>
+        <button type="button" aria-pressed={bug} disabled={saving} onClick={() => setBug(true)}>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13a6 6 0 0 1 12 0v2a6 6 0 0 1-12 0ZM9 8V6a3 3 0 0 1 6 0v2M3 6l4 4m10 0 4-4M2 14h4m12 0h4M3 21l4-3m10 0 4 3M12 14v7" /></svg>
+          Błąd
+        </button>
+      </div>
+      <div hidden={!bug}>
+        <p className="muted">Po zapisaniu błąd pojawi się na tablicy „Zadania i błędy”. Tam sprawdzisz postęp naprawy.</p>
+        <FeedbackForm project={project} mode="inline" busy={saving} setBusy={setSaving} disabled={!enabled} saved={feedbackSaved} />
+      </div>
+      <form onSubmit={submit} hidden={bug}>
+        <p className="muted">Architekt uzgodni zakres z analitykiem biznesowym (BA). Po akceptacji zaktualizuje cel i wymagania oraz przygotuje zadania dla zespołu.</p>
         <label className="field">Opis potrzeby
           <textarea required rows={8} maxLength={limit} value={text} disabled={!enabled || saving}
             aria-describedby="need-hint need-limit"
@@ -70,7 +86,7 @@ export function ProjectNeedsPanel({ project, needs = [], cards, enabled, saved, 
           <button type="submit" className="button primary" disabled={!canSend}>{saving ? 'Dodawanie…' : 'Dodaj do analizy'}</button>
         </div>
       </form>
-      {needs.length > 0 && <div className="need-history">
+      {!bug && needs.length > 0 && <div className="need-history">
         <h3>Historia potrzeb <span className="count">{needs.length}</span></h3>
         {[...needs].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).map(need => {
           const [label, tone] = need.outcome ? outcomes[need.outcome] : ['Czeka na analizę', 'blue'];

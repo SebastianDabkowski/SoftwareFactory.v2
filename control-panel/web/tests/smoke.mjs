@@ -4363,6 +4363,94 @@ test('project needs can be submitted during a sprint and link to tasks only afte
   } finally { await browser.close(); }
 });
 
+test('project needs also reports owner bugs and shows the actual automatic start step', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });
+  try {
+    for (const [width, theme] of [[1440, 'light'], [390, 'dark']]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      await page.addInitScript(value => localStorage.setItem('softwarefactory.theme', value), theme);
+      const detail = await (await fetch(api + '/api/projects/sample-app')).json();
+      const data = await overview();
+      Object.assign(detail.project, { status: 'completed', lock: 'free', activeSprintId: null });
+      Object.assign(detail.project.runtime, { supervisorAlive: true, status: 'running' });
+      const requests = [];
+      await page.route('**/api/overview', route => route.fulfill({ json: data }));
+      await page.route('**/api/projects/sample-app', route => route.fulfill({ json: detail }));
+      await page.route('**/api/projects/sample-app/feedback', route => {
+        requests.push(route.request().postDataJSON());
+        if (requests.length === 1) return route.fulfill({ status: 409, json: { title: 'Spróbuj ponownie' } });
+        return route.fulfill({ json: { id: 'one' } });
+      });
+      await gotoAsAdmin(page, api + '/#/projects/sample-app');
+      const panel = page.getByRole('region', { name: 'Potrzeby projektu' });
+      await panel.locator(':scope > details > summary').click();
+      await panel.getByLabel('Opis potrzeby').fill('Niezapisana potrzeba');
+      const bug = panel.getByRole('button', { name: 'Błąd', exact: true });
+      const need = panel.getByRole('button', { name: 'Potrzeba', exact: true });
+      await bug.click();
+      const title = panel.getByLabel('Tytuł błędu');
+      const description = panel.getByLabel('Opis błędu');
+      const send = panel.getByRole('button', { name: 'Zgłoś błąd' });
+      assert.equal(await description.getAttribute('rows'), '8');
+      await panel.getByText(/automatycznie zatrzyma Dev/).waitFor();
+      await title.fill('  ');
+      await description.fill('Opis problemu');
+      assert(await send.isDisabled());
+      await title.fill('Problem w aplikacji');
+      await need.click();
+      assert.equal(await panel.getByLabel('Opis potrzeby').inputValue(), 'Niezapisana potrzeba');
+      await bug.click();
+      assert.equal(await title.inputValue(), 'Problem w aplikacji');
+      assert.equal(await description.inputValue(), 'Opis problemu');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+      assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+      if (process.env.PANEL_TEST_SCREENSHOTS)
+        await panel.screenshot({ path: join(process.env.PANEL_TEST_SCREENSHOTS, 'owner-bug-' + width + '.png') });
+      await panel.getByLabel(/Zrzut ekranu/).setInputFiles({ name: 'test.png', mimeType: 'image/png', buffer: screenshot });
+      assert(await send.isDisabled());
+      await panel.getByRole('checkbox').check();
+      await send.click();
+      await panel.getByRole('alert').filter({ hasText: 'Spróbuj ponownie' }).waitFor();
+      assert.equal(await title.inputValue(), 'Problem w aplikacji');
+      await send.click();
+      await page.locator('.notification-toast').getByText('Zapisano błąd').waitFor();
+      assert.equal(await title.inputValue(), '');
+      assert.equal(await description.inputValue(), '');
+      assert.equal(await panel.getByRole('checkbox').count(), 0);
+      const payload = { kind: 'bug', title: 'Problem w aplikacji', description: 'Opis problemu',
+        screenshot: { mimeType: 'image/png', data: screenshot.toString('base64') }, confirmImageSharing: true };
+      assert.deepEqual(requests, [payload, payload]);
+      data.jobs = [{ id: 'repair', project: 'sample-app', action: 'owner-bug', step: 'stop', status: 'running',
+        startedAt: new Date().toISOString(), finishedAt: null, exitCode: null }];
+      if (width < 800) await page.setViewportSize({ width: 1440, height: 900 }); // Manual refresh is desktop-only.
+      const reload = page.getByRole('button', { name: 'Odśwież dane' });
+      await reload.click();
+      await page.locator('.project-head-actions').getByText('Zatrzymywanie Dev').waitFor();
+      data.jobs[0].step = 'start';
+      await reload.click();
+      await page.locator('.project-head-actions').getByText('Uruchamianie agentów').waitFor();
+      Object.assign(detail.project, { status: 'running', lock: 'held', activeSprintId: 'sprint-0002' });
+      await reload.click();
+      await panel.getByRole('status').filter({ hasText: /najbliższym planowaniu sprintu/ }).waitFor();
+      await title.fill('Inny błąd');
+      await description.fill('Podczas sprintu');
+      await send.click();
+      await page.locator('.notification-toast').getByText(/najbliższym planowaniu sprintu/).waitFor();
+      assert.deepEqual(requests[2], { kind: 'bug', title: 'Inny błąd', description: 'Podczas sprintu', confirmImageSharing: false });
+      data.jobs = [];
+      Object.assign(detail.project, { status: 'blocked', lock: 'free', activeSprintId: null });
+      await reload.click();
+      await panel.getByRole('status').filter({ hasText: /po wznowieniu projektu/ }).waitFor();
+      await page.getByRole('button', { name: 'Dodaj zgłoszenie' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Dodaj zadanie lub błąd' });
+      await dialog.getByLabel('Typ zgłoszenia').selectOption('bug');
+      await dialog.getByText(/po wznowieniu projektu/).waitFor();
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
 test('comments are saved on the ticket and included in feedback', { skip: process.env.PANEL_TEST_BROWSER !== '1' }, async () => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ executablePath: process.env.PANEL_TEST_CHROMIUM || undefined });

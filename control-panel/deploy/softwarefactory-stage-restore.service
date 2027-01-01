@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore previously verified SoftwareFactory Stage sessions after reboot
+Wants=network-online.target
+After=network-online.target systemd-user-sessions.service docker.service caddy.service softwarefactory-public-router.service
+
+[Service]
+Type=oneshot
+User=factory
+Group=factory
+WorkingDirectory=/opt/softwarefactory
+Environment=HOME=/home/factory
+Environment=PATH=/home/factory/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=FACTORY_RELEASE_BROWSER_ROOT=/opt/softwarefactory/SoftwareFactory.v2/control-panel/web
+ExecStart=/bin/bash /opt/softwarefactory/restore-stage.sh
+TimeoutStartSec=45min
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -77,7 +77,7 @@ export function projectWarnings(data: Overview, activity?: ActivitySnapshot): Pr
     }
     if (!info.waits.length && !info.active.length) {
       const job = data.jobs.find(j => j.project === project.name && j.status === 'running' &&
-        ['start', 'retry', 'createAndStart'].includes(j.action));
+        (['start', 'retry', 'createAndStart'].includes(j.action) || (j.action === 'owner-bug' && j.step === 'start')));
       const last = Math.max(Date.parse(info.lastAt ?? project.updatedAt), job ? Date.parse(job.startedAt) : 0);
       if ((job || project.status === 'running') && now - last >= 300_000) {
         warnings.push({ project: project.name, label, badge: 'Brak aktywności',

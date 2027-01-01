@@ -39,9 +39,11 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
 
     public Job? Submit(string project, string action, string? goal = null, string? selfFixRevision = null,
         DeploymentSelfFix? deploymentSelfFix = null, PreparedImport? import = null, bool automaticRepair = false,
-        string? releaseId = null)
+        string? releaseId = null, OwnerBugStart? ownerBug = null)
     {
         if (cliDll is null) throw new InvalidOperationException("Commands are disabled.");
+        if ((action == "owner-bug") != (ownerBug is not null) || ownerBug is not null && ownerBug.Project != project)
+            throw new InvalidOperationException("Owner bug analysis requires a matching panel report.");
         lock (_gate)
         {
             var running = _jobs.Values.Where(j => j.Status == "running").ToArray();
@@ -68,6 +70,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
                 Directory.Move(import.ProjectPath, destination);
             }
             RuntimeRepair? repair = null;
+            if (ownerBug is not null) job = job with { Step = ownerBug.StopDev ? "stop" : "start" };
             if (action == "runtime-repair")
             {
                 repair = RuntimeRepair.Reserve(store, project, automaticRepair);
@@ -77,7 +80,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
             _jobs[job.Id] = job;
             foreach (var old in _jobs.Values.Where(j => j.FinishedAt is not null).OrderByDescending(j => j.FinishedAt).Skip(MaxHistory).ToArray())
                 _jobs.Remove(old.Id);
-            if (!createdOnly) _ = Task.Run(() => ExecuteAsync(job, goal, executable, deploymentSelfFix, repair));
+            if (!createdOnly) _ = Task.Run(() => ExecuteAsync(job, goal, executable, deploymentSelfFix, repair, ownerBug));
             return job;
         }
     }
@@ -101,15 +104,16 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         return path;
     }
 
-    private async Task ExecuteAsync(Job job, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix, RuntimeRepair? repair)
+    private async Task ExecuteAsync(Job job, string? goal, string executable, DeploymentSelfFix? deploymentSelfFix,
+        RuntimeRepair? repair, OwnerBugStart? ownerBug)
     {
         int? code = null;
         try
         {
             log.LogInformation("Running factory operation {Action} for {Project} (job {JobId})", job.Action, job.Project, job.Id);
-            if (repair is not null)
+            if (repair is not null || ownerBug is not null)
             {
-                await repair.PrepareAsync();
+                await (ownerBug?.PrepareAsync() ?? repair!.PrepareAsync());
                 lock (_gate) _jobs[job.Id] = job = job with { Step = "start" };
             }
             if (job.Action == "stop" && await SupervisorProbe.TryStopLinuxAsync(store, job.Project, log) is { } linuxExit)
@@ -130,7 +134,7 @@ internal sealed class CommandQueue(string? cliDll, FactoryStore store, ILogger<C
         {
             repair?.Dispose();
             var status = code == 0 ? "succeeded" : "failed";
-            if (code == 2 && job.Action is "start" or "retry" or "createAndStart")
+            if (code == 2 && job.Action is "start" or "retry" or "createAndStart" or "owner-bug")
             {
                 try
                 {

@@ -81,6 +81,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         if (!string.IsNullOrWhiteSpace(profile.Model)) { args.Add("--model"); args.Add(profile.Model); }
         if (!string.IsNullOrWhiteSpace(profile.Provider)) { args.Add("--provider"); args.Add(profile.Provider); }
         var info = ProcessTools.PiStartInfo(options, request.WorkingDirectory, args);
+        QaRunnerAccount.Apply(request, info.Environment, readOnly);
         info.Environment.Remove("FACTORY_QA_BINDING_SOCKET");
         if (!repair && !readOnly && request.DevBindingSocket is { } socket)
             info.Environment["FACTORY_QA_BINDING_SOCKET"] = socket;
@@ -127,7 +128,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
             while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                var record = JsonNode.Parse(line)?.AsObject() ?? throw new InvalidDataException("Invalid Pi RPC record.");
+                var record = JsonNode.Parse(request.PreviewAccount?.Redact(line) ?? line)?.AsObject() ?? throw new InvalidDataException("Invalid Pi RPC record.");
                 var type = record["type"]?.ToString();
                 if (type == "message_end" && record["message"] is JsonObject finished)
                 {
@@ -409,7 +410,8 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         async Task DrainStderrAsync()
         {
             while (await process.StandardError.ReadLineAsync() is { } line)
-                await journal.AppendAsync("pi.stderr", request.TaskId, request.Role.ToString(), new { text = line }, request.InvocationId);
+                await journal.AppendAsync("pi.stderr", request.TaskId, request.Role.ToString(),
+                    new { text = request.PreviewAccount?.Redact(line) ?? line }, request.InvocationId);
         }
         Task RecordUsageAsync(JsonObject message, string source)
         {
@@ -485,7 +487,7 @@ public sealed class PiAgentRunner(FactoryOptions options, FactoryStore? store = 
         const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
         if (Regex.IsMatch(error, @"certificate|\b(?:CERT_\w+|ERR_TLS_CERT_\w+|UNABLE_TO_VERIFY_\w+|401|403|unauthorized|forbidden|aborted)\b", flags))
             return false;
-        return Regex.IsMatch(error, @"^(?:(?:Codex error|TypeError):\s*)*fetch failed[.]?\s*$"
+        return Regex.IsMatch(error, @"^(?:(?:Codex error|TypeError):\s*)*(?:fetch failed|WebSocket closed 1012)[.]?\s*$"
             + @"|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)"
             + @"|ERR_TLS_HANDSHAKE_TIMEOUT|ERR_SSL_SSL[/_]TLS_ALERT_HANDSHAKE_FAILURE|ssl/tls alert handshake failure"
             + @"|socket hang up|connection reset by peer|client network socket disconnected before secure TLS connection was established)\b", flags);

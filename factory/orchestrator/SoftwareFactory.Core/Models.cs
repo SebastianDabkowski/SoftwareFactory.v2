@@ -221,6 +221,8 @@ public sealed class AgentResult
     public RuntimeLogReview? LogReview { get; set; }
     public string? QaPreviewFixture { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? PendingQaChecks { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? Evidence { get; set; }
 }
 
@@ -342,6 +344,7 @@ public sealed record AgentRequest(AgentRole Role, string TaskId, string WorkingD
 {
     internal DomainGlossary? Glossary { get; init; }
     internal string? DevBindingSocket { get; init; }
+    internal QaRunnerAccount? PreviewAccount { get; init; }
     public string InvocationId { get; } = Guid.NewGuid().ToString("N");
     public string? Purpose { get; init; }
     public string? RelatedMessageId { get; init; }

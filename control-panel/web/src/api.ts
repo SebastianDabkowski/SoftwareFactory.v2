@@ -189,7 +189,7 @@ export type ApplicationRelease = {
   tests: { name: string; passed: number; failed: number; notRun: number }[];
 };
 export type Action = 'create' | 'start' | 'retry' | 'runtime-repair' | 'launch' | 'stop' | 'stage-launch' | 'stage-stop' | 'production-launch' | 'production-stop' | 'quality' | 'glossary';
-export type Job = { id: string; project: string; action: Action | 'createAndStart'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null; releaseId?: string | null };
+export type Job = { id: string; project: string; action: Action | 'createAndStart' | 'owner-bug'; step: Action; status: string; startedAt: string; finishedAt: string | null; exitCode: number | null; releaseId?: string | null };
 export type ImportJob = Job & { importedFiles?: number; skippedFiles?: number };
 export const repairRoleNames = { selffix: 'Self Fix', devops: 'DevOps', factorydeveloper: 'Factory Developer' };
 export type RepairRole = keyof typeof repairRoleNames;

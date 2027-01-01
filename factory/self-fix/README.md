@@ -4,6 +4,12 @@ The systemd timer checks blocked sprints every minute when idle. It identifies e
 
 ## Repair workflow
 
+When a developer reports both a missing external API contract and missing failure diagnostics, Self Fix can request one project Architect decision for the same failed attempt and open bug. The host checks the current sprint, attempt and matching developer comment before submitting a fixed diagnostic brief. The ordinary review flow remains in force for access, quota or business blockers. A previous Self Fix assignment prevents another automatic diagnostic handoff.
+
+The Architect and implementer receive counts of outgoing .NET HTTP events from the Dev log tail, grouped into 15-minute UTC intervals for the hour before the report. Dispatches and response codes are counted independently. They do not prove which call failed. The host includes no raw lines, URLs or response bodies in this summary. For invoice work involving inFakt, the CLI includes a [reviewed REST v3 reference](../orchestrator/SoftwareFactory.Core/ApiContracts/infakt-v3.md) so a documentation outage need not prevent offline contract testing. Review the reference when the vendor changes its API.
+
+Use synthetic requests, local fake transports and mail capture. Keep a diagnostic-only candidate open until the functional correction passes host verification, QA and review. For a previously recorded operator `noChange`, a deliberate `apiDiagnostics` escalation for that exact incident is required. The timer never schedules old operator incidents in bulk.
+
 After an isolated repair, a new QA or Reviewer finding can return to the Architect when QA has verified progress since the last handoff. A repeated finding does not count as progress. The panel compares the summaries of blocking findings across attempts, ignoring their order, severity and evidence text. Subsequent cycles also require an Architect review decision for the new rejection. The saved candidate, managed database and local integration stubs are checked again. Each repair needs its own Architect approval and independent verification.
 
 The Architect decides technical changes and whether to resume the project. The BA decides business questions only. If the Architect blocks a DevOps assignment for that exact attempt, the worker can request one host-only review from Factory Developer. A BA refusal alone cannot trigger that review. A separate receipt prevents repeat reviews. This review cannot re-submit the same application assignment or approve the task.
@@ -12,7 +18,23 @@ The panel keeps the original `.done` acknowledgement. A value of `queued` only c
 
 The portal separates project participants from three factory repair roles. Self Fix diagnoses incidents. If a proposed factory repair cannot be implemented, DevOps reviews environment and preview problems. Factory Developer can propose exact edits for a supported factory defect. Code-only cases go directly to Factory Developer. Each specialist uses its own model profile and assigned skills. Both operate on the read-only snapshot. Only the existing verifier and deployment hooks can activate a patch.
 
+### QA infrastructure and failed repairs
+
+The host can request DevOps directly when account preflight fails or two equivalent QA infrastructure blocks occur on the same candidate. The worker checks the failed attempt and the host's `execution.qaDevOpsRequested` flag. For a test-runner block it also requires two QA reports from that attempt. DevOps investigates the environment and identifies who can resolve the prerequisite. The normal verification, isolation and approval gates still apply.
+
+An exhausted factory implementation or verification failure queues one read-only Factory Architect consultation on the next timer invocation. The original `failed` receipt is retained. The worker claims `factory-architect-<key>` before calling the model. A failed or interrupted consultation requires intervention. A new host strategy goes to Factory Developer, a project correction goes to the project's Architect and unavailable prerequisites remain with the operator or provider. The Factory Architect uses the `factoryarchitect` model profile, falling back to `architect` and then the defaults. It has separate instructions and skills.
+
+Historical failures stay closed by default. To request a single alternate plan for an eligible failed factory repair, create `escalate-<key>.json` next to `repair-mail-triage-<key>` with `action` set to `factoryArchitect` and `incident` set to the exact array of project, sprint, task, numeric attempt and category. Use the existing receipt key. The matching history row must have owner `factory`, diagnosis and plan, and no changed files. Pending verified candidates and publication receipts prevent this recovery.
+
+After an operator fixes a missing disposable Dev account binding, the same request with `action` set to `architect` can ask the project Architect to recheck the saved QA candidate. The worker verifies the QA blocker, workspace, baseline and checkpoint. A previous assignment requires an approved verification, subsequent QA approval and Reviewer findings before the failed attempt. The panel validates eligibility again under lock. This grants no application approval, requires no credentials in the request and never skips host tests, independent QA or review.
+
 The host sends application changes to the project Architect. Missing credentials, unavailable provider services and unconfirmed isolation must remain explicit blockers. The dashboard hides the repair team from the project communication graph and shows a notice while a repair is active.
+
+### Technical review when no patch is available
+
+When a Developer or QA reports a technical verification blocker and Self Fix has no safe change, the worker can request one Architect review on the existing task. The request requires the blocked agent's comment, one matching workspace and its baseline. Prior Self Fix assignments, explicit refusals, provider restrictions, missing credentials and requests for real services prevent this automatic handoff. The Architect decides whether the saved candidate can resume under the approved requirements. BA decides business questions. Host, QA, Reviewer and integration checks remain mandatory.
+
+Existing `noChange` receipts stay closed after an upgrade. To request a single review of an eligible historical incident, create `escalate-<key>.json` alongside the original `repair-mail-triage-<key>` receipt. Set `action` to `architect` and `incident` to the exact array of project, sprint, task, numeric attempt and category. The most recent matching history entry must have owner `operator` or `factory` and no files. The panel validates the project state again under the project lock. The worker preserves the original receipt and records the outcome in `specialist-<key>`. A queued assignment only authorizes review. Check the subsequent sprint observation to confirm startup.
 
 ### Isolated Dev for integration repairs
 
@@ -37,7 +59,7 @@ The host compares the original and accepted file hashes with the orchestrator's 
 
 The Self Fix history includes the diagnosis, plan and owner when available. The planner requests a text plan and can recover readable steps from a list or structured response. A rejected workspace conflict follows the project review path even if the plan field is missing. Up to three attempts share completed steps on the same base. A verified patch can be reused after a deployment failure. Failure reports include the phase, invalid response fields and selected diagnostic codes without copying raw child-process output.
 
-Run `python3 factory/self-fix/test_self_fix.py` from the repository root for isolated workflow regression tests.
+Run `python3 -B -m unittest discover -s factory/self-fix` from the repository root for isolated workflow regression tests.
 
 The service defaults to observation. To allow repairs, configure /etc/softwarefactory-self-fix.env with SELF_FIX_ENABLED=1, SELF_FIX_REPO, SELF_FIX_BRANCH, SELF_FIX_VERIFY and SELF_FIX_DEPLOY. Provision a Git identity and authorized write access for the target branch. The installed source must be reconciled with the repository before enabling deployment. Protection on the target branch must permit the normal update workflow.
 
@@ -51,7 +73,11 @@ The local deployer checks the affected files against the verified base, builds a
 
 An application with all planned tasks complete can also enter deployment recovery after it exhausts the normal sprint budget with a failed deployment quality gate. The scanner records the exact deployment attempt and the host's direct-service failure. After a factory fix is verified and installed locally, the panel can authorize one correction sprint with that revision. If it fails, the last sprint records that automatic deployment recovery was used and an operator must start any further run.
 
-Failed repairs do not repeat every minute. Inspect journald for softwarefactory-self-fix.service. After resolving the cause, remove only that incident's repair receipt from /var/lib/softwarefactory-self-fix to permit one more attempt.
+For incident recovery, keep the original receipt and inspect journald for softwarefactory-self-fix.service. The one-time review procedure above preserves the history and prevents duplicate paid runs.
+
+### Multi-file repairs
+
+The worker can split a repair across up to three groups of six distinct files. The combined patch must fit in 40,000 bytes. Exact replacements support up to 24 non-overlapping edits. The worker applies each group to a private Git index, verifies the combined tree and prepares a single release. If a group or the verification fails, the worker publishes nothing. The optional GitHub publisher creates the commits locally and pushes the complete series once.
 
 ## Public router repairs
 

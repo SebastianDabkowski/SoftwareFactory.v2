@@ -83,7 +83,7 @@ public sealed class SprintTests
     }
 
     [Fact]
-    public async Task PersistentQualityFailureStopsAtSprintBudgetWithoutClosingBugs()
+    public async Task PersistentQualityFailureCannotResetStallsByStartingAnotherSprint()
     {
         using var f = new Fixture();
         f.Agents.OnRun = request => Task.FromResult(request.Role == AgentRole.Qa
@@ -92,10 +92,11 @@ public sealed class SprintTests
         var state = await factory.StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Blocked, state.Status);
         Assert.Equal(2, state.Sprints.Count);
-        Assert.Equal(4, state.Plan!.Tasks[0].Attempts);
-        Assert.Contains("sprint limit", state.Error);
+        Assert.Equal(3, state.Plan!.Tasks[0].Attempts);
+        Assert.Contains("No measurable progress after 3", state.Error);
         Assert.Equal(BugStatus.Open, Assert.Single(state.Bugs).Status);
-        Assert.All(state.Sprints, sprint => Assert.Equal(SprintStatus.NeedsRework, sprint.Status));
+        Assert.Equal(SprintStatus.NeedsRework, state.Sprints.First().Status);
+        Assert.Equal(SprintStatus.Blocked, state.Sprints.Last().Status);
         Assert.Equal(WorkStatus.Pending, state.Deployment.Status);
         f.Agents.OnRun = null;
         var resumed = await factory.StartAsync("proj1", true); // new explicit start authorizes another bounded run, no --retry-failed
@@ -160,7 +161,7 @@ public sealed class SprintTests
     }
 
     [Fact]
-    public async Task PersistentDeveloperBlockerStopsAfterThreeAttemptsWithoutStartingAnotherSprint()
+    public async Task PersistentDeveloperBlockerEscalatesAfterThreeStallsWithoutStartingAnotherSprint()
     {
         using var f = new Fixture();
         f.Plan.Tasks.Add(Fixture.Task("task-102"));
@@ -170,7 +171,8 @@ public sealed class SprintTests
         var factory = Factory(f, attempts: 3);
         var state = await factory.StartAsync("proj1", true);
         Assert.Equal(ProjectStatus.Blocked, state.Status);
-        Assert.Contains("after 3 task attempts", state.Error);
+        Assert.Contains("Repeated developer blocker", state.Error);
+        Assert.Single(f.Agents.Calls, r => r.TaskId == "task-101" && r.Purpose == "developer-escalation");
         Assert.Equal(SprintStatus.Blocked, Assert.Single(state.Sprints).Status);
         var task = state.Plan!.Tasks[0];
         Assert.Equal(WorkStatus.Failed, task.Status);
@@ -236,7 +238,10 @@ public sealed class SprintTests
         Assert.Equal(ProjectStatus.Blocked, state.Status);
         Assert.Equal(FailureKind.DeveloperBlocked, task.FailureKind);
         Assert.Equal(3, attempts);
+        Assert.Single(f.Agents.Calls, r => r.Purpose == "developer-escalation");
         Assert.NotNull(task.ReworkWorkspace);
+        var saved = Path.Combine(f.Store.WorkspacePath("proj1", task.Id), task.ReworkWorkspace);
+        Assert.Equal("in progress", File.ReadAllText(FactoryStore.SafePath(saved, shared)));
         Assert.False(File.Exists(FactoryStore.SafePath(f.Store.ProjectPath("proj1"), shared)));
     }
 

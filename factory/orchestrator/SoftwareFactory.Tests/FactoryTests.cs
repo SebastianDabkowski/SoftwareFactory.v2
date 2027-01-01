@@ -555,7 +555,7 @@ public sealed class FactoryTests
     }
 
     [Fact]
-    public async Task PersistentQaEnvironmentBlockExhaustsThreeRetriesWithoutUnlockingDependents()
+    public async Task RepeatedQaEnvironmentBlockRequestsDevOpsWithoutUnlockingDependents()
     {
         using var f = new Fixture();
         f.Plan.Tasks.Add(Fixture.Task("task-102", ["task-101"]));
@@ -570,11 +570,14 @@ public sealed class FactoryTests
         Assert.Equal(FailureKind.Infrastructure, result.Plan!.Tasks[0].FailureKind);
         Assert.NotNull(result.Plan.Tasks[0].ReworkWorkspace);
         Assert.Equal(1, result.Plan.Tasks[0].Attempts);
-        Assert.Equal(4, f.Agents.Calls.Count(r => r.Role == AgentRole.Qa));
+        Assert.Equal(2, f.Agents.Calls.Count(r => r.Role == AgentRole.Qa));
+        Assert.True(result.Plan.Tasks[0].Execution.QaDevOpsRequested);
+        Assert.Equal("qa", result.Plan.Tasks[0].Execution.Checkpoint?.Next);
         Assert.DoesNotContain(f.Agents.Calls, r => r.Role == AgentRole.Reviewer || r.TaskId == "task-102");
         Assert.Empty(result.Bugs);
         var log = File.ReadAllText(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl"));
-        Assert.Equal(3, log.Split("task.qa.retry").Length - 1);
+        Assert.Equal(1, log.Split("task.qa.retry").Length - 1);
+        Assert.Equal(1, log.Split("task.qa.devops.requested").Length - 1);
     }
 
     [Fact]

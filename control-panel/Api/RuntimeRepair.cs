@@ -103,9 +103,12 @@ internal sealed class RuntimeRepair(FactoryStore store, string project, string s
         return state.Runtime;
     }
 
-    public async Task PrepareAsync()
+    public Task PrepareAsync() => StopDevAsync(store, project, session, CheckSession);
+
+    internal static async Task StopDevAsync(FactoryStore store, string project, string session,
+        Func<ApplicationRuntime> checkSession)
     {
-        var runtime = CheckSession();
+        var runtime = checkSession();
         if (runtime.Status == RuntimeStatus.Running)
         {
             var path = RuntimeControl.StopPath(store, project, session);
@@ -116,13 +119,13 @@ internal sealed class RuntimeRepair(FactoryStore store, string project, string s
         var wait = Stopwatch.StartNew();
         while (wait.Elapsed < TimeSpan.FromSeconds(45))
         {
-            runtime = CheckSession();
+            runtime = checkSession();
             if (runtime.Status is RuntimeStatus.Stopped or RuntimeStatus.Failed && !SupervisorProbe.Alive(store, project, runtime))
             {
                 try
                 {
                     using var probe = store.LockProject(project);
-                    if (CheckSession().Status is RuntimeStatus.Stopped or RuntimeStatus.Failed) return;
+                    if (checkSession().Status is RuntimeStatus.Stopped or RuntimeStatus.Failed) return;
                 }
                 catch (IOException) { /* Supervisor is still releasing its lock. */ }
             }

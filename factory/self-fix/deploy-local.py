@@ -47,6 +47,30 @@ def build_cli(checkout, cache):
                                         cwd=checkout, env=env, text=True, timeout=360).strip())
 
 
+def repair_files(git, base, commit):
+    """Only accept a linear repair chain with disjoint batches and one verified tip."""
+    chain = git("rev-list", "--parents", "--reverse", "--max-count=4", f"{base}..{commit}").decode().splitlines()
+    if not 1 <= len(chain) <= 3:
+        raise ValueError("Expected one to three repair batches")
+    previous, seen, changes = base, set(), []
+    for row in chain:
+        revision, *parents = row.split()
+        if parents != [previous]:
+            raise ValueError("Repair batches are not rooted at the verified base")
+        rows = git("diff", "--name-status", "-z", "--no-renames", previous, revision).split(b"\0")[:-1]
+        if not rows or len(rows) % 2 or len(rows) > 12:
+            raise ValueError("Expected one to six files per repair batch")
+        for kind, path in zip(rows[::2], rows[1::2]):
+            if path in seen:
+                raise ValueError("Repair batches must not overlap")
+            seen.add(path)
+            changes.append((kind, path))
+        previous = revision
+    if previous != commit:
+        raise ValueError("Repair batches do not end at the verified commit")
+    return changes
+
+
 def main():
     directory, base, commit, project, sprint, task, attempts = sys.argv[1:]
     if not all(ID.fullmatch(x) for x in (project, sprint, task)) or not all(REV.fullmatch(x) for x in (base, commit)):
@@ -92,11 +116,8 @@ def main():
         print("superseded", flush=True)
         return
     if not request.exists() and not receipt.exists():
-        rows = git("diff", "--name-status", "-z", "--no-renames", base, commit).split(b"\0")[:-1]
-        if not rows or len(rows) % 2 or len(rows) > 12:
-            raise ValueError("Unexpected number of repair files")
         changes = []
-        for raw_kind, raw_name in zip(rows[::2], rows[1::2]):
+        for raw_kind, raw_name in repair_files(git, base, commit):
             kind, name = raw_kind.decode(), raw_name.decode()
             target = root.parent / name
             if (kind not in ("A", "M") or not SOURCE.fullmatch(name) or ".." in Path(name).parts

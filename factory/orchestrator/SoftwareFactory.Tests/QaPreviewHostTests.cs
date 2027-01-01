@@ -450,7 +450,7 @@ public sealed class QaPreviewHostTests
         Assert.Contains("Internal CLR error. (0x80131506)", failure.Message);
         Assert.Contains("password=[REDACTED]", failure.Message);
         Assert.Contains("token=[REDACTED]", failure.Message);
-        Assert.DoesNotContain(QaPreviewHost.TestPassword, failure.Message);
+        Assert.DoesNotContain(preview.Account!.Password, failure.Message);
         Assert.DoesNotContain("private-value", failure.Message);
     }
 

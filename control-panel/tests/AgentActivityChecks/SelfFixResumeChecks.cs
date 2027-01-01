@@ -139,6 +139,25 @@ internal static class SelfFixResumeChecks
             Check(Forward("sprint-6") && Forward("sprint-6") &&
                 task.Comments.Count(c => c.Id == "self-fix-review-sprint-6-19") == 1,
                 "A fresh escalation after progress must not be blocked by another defect's history.");
+
+            var fresh = task.Comments.Last();
+            task.Comments.Add(Approval(fresh));
+            Block(21);
+            task.FailureKind = FailureKind.Infrastructure;
+            task.Error = "Qa blocked: missing disposable preview credentials";
+            task.Execution.Checkpoint = new(21, task.ReworkWorkspace!, "qa", "test");
+            task.Comments.Add(new("qa-block", DateTimeOffset.UtcNow, AgentRole.Qa, "blocked", "preview", 21));
+            bool Recheck() => monitor.SaveFeedback(state, "sprint-7", task.Id,
+                "SELF FIX TECHNICAL REVIEW\nHOST QA PREVIEW RECHECK\nConfirm runner binding.");
+            Check(!Recheck(), "An older rejection must not authorize a fresh recheck.");
+            task.Comments.Add(passed with { Attempt = 20, Id = "approved-20" });
+            task.Comments.Add(rejection with { Author = AgentRole.Reviewer, Attempt = 20, Id = "rejected-20" });
+            task.Comments.Add(rejection with { Attempt = 21, Id = "current-rejection" });
+            Check(!Recheck(), "Do not bypass a current rejection.");
+            task.Comments.RemoveAt(task.Comments.Count - 1);
+            Check(!Forward("sprint-7") && Recheck() && Recheck() &&
+                task.Comments.Count(c => c.Id == "self-fix-qa-recheck-sprint-7-21") == 1,
+                "Only a targeted QA recheck may reopen this infrastructure failure and must be idempotent.");
         }
     }
 }

@@ -28,6 +28,7 @@ public sealed partial class FactoryOrchestrator
             .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
         var authorizedDeploymentRetry = retryInterrupted && state.Deployment.Status == WorkStatus.Failed;
         var maxSprints = automaticDeploymentRecovery ? 1 : options.MaxSprints;
+        var progressByTask = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskProgress>(StringComparer.OrdinalIgnoreCase);
         for (var cycle = 0; maxSprints is null || cycle < maxSprints.Value; cycle++)
         {
             ct.ThrowIfCancellationRequested();
@@ -73,7 +74,9 @@ public sealed partial class FactoryOrchestrator
             // A Self Fix application finding requires a technical decision before the developer
             // can repair the existing task. It must not be reduced to a QA-only checkpoint retry.
             var readyRepairs = state.Plan.Tasks.Where(t => t.DependsOn.All(done.Contains)
-                    && (SelfFixAssignment(t) is not null || authorizedRetries.Contains(t.Id) && QaPreviewPolicy.CanVerifyIntegrations(store, state, t)))
+                    && (SelfFixAssignment(t) is not null || authorizedRetries.Contains(t.Id)
+                        && (QaPreviewPolicy.CanVerifyIntegrations(store, state, t)
+                            || DeveloperHandoff.CanRequestVerification(store, project, t))))
                 .Take(options.MaxTasksPerSprint).Select(t => t.Id).ToList();
             var readyQa = state.Plan.Tasks.Where(t => authorizedRetries.Contains(t.Id) && t.DependsOn.All(done.Contains)
                     && (HasQaDockerResumeCheckpoint(project, t) || QaPreviewPolicy.CanRecheck(store, project, t)
@@ -149,7 +152,7 @@ public sealed partial class FactoryOrchestrator
             {
                 // Selected failures are known quality failures, an authorized retry, or a saved
                 // QA candidate whose Docker preflight passed above.
-                state = await RunInternalAsync(project, true, true, false, ct, selected);
+                state = await RunInternalAsync(project, true, true, false, ct, selected, progressByTask);
                 sprint = state.Sprints.Single(s => s.Id == sprint.Id);
                 if (state.Status == ProjectStatus.Completed)
                 {
@@ -176,12 +179,19 @@ public sealed partial class FactoryOrchestrator
                     }
                     return state;
                 }
+                // Automatic correction sprints must not replenish the same task's stall budget.
+                var stallLimit = Math.Max(3, options.MaxAttempts);
+                var stalled = state.Plan!.Tasks.Where(t => selected.Contains(t.Id) && t.Status == WorkStatus.Failed
+                    && SprintPlanner.IsQualityFailure(t) && progressByTask.TryGetValue(t.Id, out var progress)
+                    && progress.Stalls >= stallLimit).Select(t => t.Id).ToArray();
                 if (state.Status == ProjectStatus.Planned)
                 {
                     SprintPlanner.Finish(state, sprint, SprintStatus.Completed, "Selected MVP increment accepted; remaining tasks enter the next sprint.");
                 }
-                else if (state.Plan!.Tasks.Any(t => selected.Contains(t.Id) && t.Status == WorkStatus.Failed && !SprintPlanner.IsQualityFailure(t)))
+                else if (stalled.Length > 0 || state.Plan.Tasks.Any(t => selected.Contains(t.Id) && t.Status == WorkStatus.Failed && !SprintPlanner.IsQualityFailure(t)))
                 {
+                    if (stalled.Length > 0)
+                        state.Error = $"No measurable progress after {stallLimit} consecutive attempts: {string.Join(", ", stalled)}. Inspect the recorded feedback before retrying.";
                     SprintPlanner.Finish(state, sprint, SprintStatus.Blocked, state.Error ?? "Infrastructure failure; no automatic replay.");
                     store.Save(state);
                     await journal.AppendAsync("sprint.blocked", "sprint", "orchestrator", sprint);

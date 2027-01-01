@@ -23,12 +23,28 @@ def git(directory, *args, data=None):
                           capture_output=True, timeout=60, check=True).stdout
 
 
-def stage(repo, data):
+def commit_patch(repo, data, digest):
+    """Commit bounded batches in the temporary repo. Push the complete change only once."""
     if not data or len(data) > 256000 or SECRET.search(data):
         raise ValueError("Invalid patch or possible credential")
-    git(repo, "apply", "--cached", "--whitespace=error", "-", data=data)
+    stats = git(repo, "apply", "--numstat", "-z", "-", data=data).decode()
+    paths = [line.split("\t", 2)[-1] for line in stats.split("\0") if line]
+    if not 1 <= len(paths) <= 18 or len(set(paths)) != len(paths):
+        raise ValueError("Invalid file count or duplicate paths")
+    if any(not SOURCE.fullmatch(path) or ".." in Path(path).parts for path in paths):
+        raise ValueError("Unexpected path or file type")
+    for start in range(0, len(paths), 6):
+        batch = paths[start:start + 6]
+        stage_batch(repo, data, batch)
+        # The receipt check uses the exact digest on the final commit, including after interrupted pushes.
+        suffix = "" if start + len(batch) == len(paths) else f" (batch {start // 6 + 1})"
+        git(repo, "commit", "-q", "-m", f"Self Fix: {digest}{suffix}")
+
+
+def stage_batch(repo, data, batch):
+    git(repo, "apply", "--cached", "--whitespace=error", *("--include=" + path for path in batch), "-", data=data)
     rows = git(repo, "diff", "--cached", "--name-status", "-z", "--no-renames").decode().split("\0")[:-1]
-    if not rows or len(rows) % 2 or len(rows) > 12:
+    if not rows or len(rows) != len(batch) * 2 or set(rows[1::2]) != set(batch) or len(rows) > 12:
         raise ValueError("Invalid file count")
     for kind, path in zip(rows[::2], rows[1::2]):
         if (kind not in ("A", "M") or not SOURCE.fullmatch(path) or ".." in Path(path).parts
@@ -67,8 +83,7 @@ def publish(remote, branch, queue, state, check=False):
                 raise ValueError("Incorrect patch digest")
             # A network interruption can happen after the push but before the receipt.
             if git(repo, "log", "-1", "--format=%B").strip() != f"Self Fix: {digest}".encode():
-                stage(repo, data)
-                git(repo, "commit", "-q", "-m", f"Self Fix: {digest}")
+                commit_patch(repo, data, digest)
                 git(repo, "push", "--", remote, f"HEAD:{ref}")
             commit = git(repo, "rev-parse", "HEAD").strip().decode()
             (state / file.stem).write_text(commit + "\n", encoding="ascii")

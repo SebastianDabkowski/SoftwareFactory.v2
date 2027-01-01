@@ -4,10 +4,12 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
     bool importedProject = false)
 {
     private string? DevBindingSocket { get; init; }
+    private QaRunnerAccount? PreviewAccount { get; init; }
 
     // The coordinator is shared by concurrent tasks. Never publish a preview path to another task.
-    internal AgentCoordinator ForPreview(QaPreviewHost? preview) => preview?.BindingSocket is { } socket
-        ? new AgentCoordinator(store, options, runner, journal, importedProject) { DevBindingSocket = socket }
+    internal AgentCoordinator ForPreview(QaPreviewHost? preview) => preview is not null
+        ? new AgentCoordinator(store, options, runner, journal, importedProject)
+            { DevBindingSocket = preview.BindingSocket, PreviewAccount = preview.Account }
         : this;
 
     private const string BusinessDecisionPurpose = "business-decision";
@@ -489,6 +491,7 @@ public sealed class AgentCoordinator(FactoryStore store, FactoryOptions options,
                 _ => "agent-work"
             }),
             RelatedMessageId = relatedMessageId, FeedbackImages = feedbackImages ?? [], Glossary = glossary,
+            PreviewAccount = role == AgentRole.Qa && purpose is null ? PreviewAccount : null,
             DevBindingSocket = role is AgentRole.Qa or AgentRole.Developer or AgentRole.FrontendDeveloper
                 && purpose is null ? DevBindingSocket : null
         };

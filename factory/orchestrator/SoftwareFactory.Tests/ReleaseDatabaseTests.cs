@@ -80,4 +80,69 @@ public sealed class ReleaseDatabaseTests
         Assert.NotEqual(stage.Login, prod.Login);
         Assert.NotEqual(stage.Password, prod.Password);
     }
+
+    [Theory]
+    [InlineData("stage")]
+    [InlineData("shared")]
+    [InlineData("public")]
+    [InlineData("image")]
+    [InlineData("production")]
+    public async Task OnlyRestartsAnExitedVerifiedStageContainerOnItsExclusiveVolume(string scenario)
+    {
+        using var f = new Fixture();
+        var target = scenario == "production" ? FactoryEnvironment.Production : FactoryEnvironment.Stage;
+        var id = new string('b', 64);
+        var image = "sha256:" + new string('a', 64);
+        string? volume = null, owner = null;
+        var started = false;
+        var authenticated = false;
+        f.Commands.OnRunWithEnvironment = (command, env) =>
+        {
+            var args = command.Arguments;
+            if (args[0] == "volume" && args[1] == "inspect") return volume is null ? new(1, "No such volume") : new(0, owner!);
+            if (args[0] == "volume" && args[1] == "create") { volume = args[^1]; owner = args[3].Split('=')[1]; return new(0, volume); }
+            if (args[0] == "image") return new(0, image);
+            var name = "sf-runtime-pg-" + owner?.ToLowerInvariant();
+            if (args[0] == "create") return new(1, $"Conflict. The container name {name} is already in use.");
+            if (args[0] == "inspect" && args[^1] == name)
+                return new(0, $"{id}|/{name}|postgres:17-alpine|false|{volume}:/var/lib/postgresql/data;|bridge");
+            if (args[0] == "inspect" && args[^1] == id)
+            {
+                var profile = image + """|exited|false|{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":""}]}|["docker-entrypoint.sh"]|["postgres"]|volume:true;""";
+                if (scenario == "public") profile = profile.Replace("127.0.0.1", "0.0.0.0");
+                if (scenario == "image") profile = profile.Replace(image, "other");
+                return new(0, profile);
+            }
+            if (args[0] == "ps")
+            {
+                Assert.Equal("volume=" + volume, args[^1]);
+                return new(0, scenario == "shared" ? "another-writer" : "");
+            }
+            if (args[0] == "start") { Assert.Equal(id, args[1]); started = true; }
+            if (args[0] == "port") return new(0, "127.0.0.1:39188");
+            if (args[0] == "exec" && args.Contains("psql"))
+            {
+                Assert.True(started);
+                Assert.False(string.IsNullOrEmpty(env?["PGPASSWORD"]));
+                authenticated = true;
+                return new(0, "0");
+            }
+            return new(0, "ok");
+        };
+        using var lease = f.Store.LockRelease("proj1", target);
+        Task<DockerPostgresLease?> Open() => DockerPostgresLease.StartRuntimeAsync(new("ConnectionStrings__Release"),
+            f.Store, "proj1", f.Commands, default, target);
+        if (scenario == "stage")
+        {
+            await using var db = await Open();
+            Assert.Equal(id, db!.ContainerId);
+            Assert.True(authenticated);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<IOException>(Open);
+            Assert.DoesNotContain(f.Commands.Calls, c => c.Arguments[0] is "start" or "stop" or "rm");
+        }
+        Assert.DoesNotContain(f.Commands.Calls, c => c.Arguments.Contains("--volumes"));
+    }
 }

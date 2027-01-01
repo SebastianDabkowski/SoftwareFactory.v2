@@ -39,6 +39,8 @@ public sealed class TaskExecution
     public WorkPhase? Phase { get; set; }
     public string? DeveloperSummary { get; set; }
     public string? QaSummary { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool QaDevOpsRequested { get; set; }
     public string? ReviewerSummary { get; set; }
     public List<string> ChangedFiles { get; set; } = [];
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

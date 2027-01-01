@@ -20,8 +20,17 @@ MODEL_PATH = re.compile(
     r"|factory/orchestrator/(?:SoftwareFactory\.(?:Core|Cli|Tests))/[A-Za-z0-9_/.-]+\.cs)"
 )
 ROUTER_PATHS = {"factory/public-router/router.mjs", "factory/public-router/router.test.mjs"}
+FILES_PER_BATCH = 6
+MAX_BATCHES = 3
+MAX_FILES = FILES_PER_BATCH * MAX_BATCHES
+REPAIR_LIMITS = (
+    f"Keep the entire repair within 40000 UTF-8 bytes of diff. Prefer at most {FILES_PER_BATCH} files. "
+    f"If necessary, the host splits one complete answer into up to {MAX_BATCHES} batches of "
+    f"{FILES_PER_BATCH} distinct files ({MAX_FILES} total), verified and released together. "
+    "Group edits to the same file. Include all required changes and tests in this answer. "
+)
 SPRINT_LIMIT_PREFIX = "Automatic sprint limit reached ("
-SPECIALISTS = {"devops": "DevOps", "factorydeveloper": "Factory Developer"}
+SPECIALISTS = {"devops": "DevOps", "factorydeveloper": "Factory Developer", "factoryarchitect": "Factory Architect"}
 ERRORS = {
     "usage-limit": r"(?i)The usage limit has been reached",
     "provider-filter": r"(?i)finish_reason.{0,12}content_filter|Response content blocked by label",
@@ -34,6 +43,10 @@ ERRORS = {
 
 
 def run(args, cwd=None, *, env=None, data=None, timeout=600):
+    if data is not None:
+        # Text stdin can rewrite LF to CRLF, changing the original context and the exact code to apply.
+        return subprocess.run(args, cwd=cwd, env=env, input=data.encode("utf-8"),
+                              capture_output=True, check=True, timeout=timeout).stdout.decode("utf-8")
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True,
                           capture_output=True, check=True, timeout=timeout).stdout
 
@@ -82,6 +95,8 @@ def blocked_sprints(root):
 
 def safe_text(value, limit=1200):
     text = " ".join(str(value or "").split())
+    text = re.sub(r"""(?i)\b([\w-]+_PREVIEW_(?:EMAIL|PASSWORD))\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)""",
+                  r"\1=[ukryto]", text)
     text = re.sub(r"https?://[^\s]+", lambda m: m[0].split("?")[0] if "@" not in m[0] else "[adres]", text)
     text = re.sub(r"(?i)bearer\s+[\w.\-]+", "Bearer [ukryto]", text)
     text = re.sub(r"(?i)\b(api[_ -]?key|token|password|authorization|secret|hasło|haslo)\s*[:=]\s*\S+",
@@ -117,6 +132,216 @@ def preview_binding_review(incident, item, deployment):
             and re.search(r"hosted writes (?:cannot run without|blocked pending|require)\b", message) is not None
             and not re.search(r"\b(?:operator|credentials?|production|business decision|scope request|unavailable)\b",
                               message))
+
+
+def preview_account_recheck(item, attempt, message):
+    """Only a host repair followed by an explicit operator request may reopen this QA checkpoint."""
+    execution = item.get("execution") or {}
+    checkpoint = execution.get("checkpoint") or {}
+    if (checkpoint.get("next") != "qa" or checkpoint.get("workspace") != item.get("reworkWorkspace")
+            or checkpoint.get("attempt") != attempt or not (execution.get("developerSummary") or "").strip()
+            or not execution.get("checks") or any(c.get("exitCode") != 0 for c in execution["checks"])):
+        return False
+    text = " ".join(message.split())
+    if (not re.search(r"\b([A-Z][A-Z0-9_]*)_PREVIEW_EMAIL and \1_PREVIEW_PASSWORD were (?:still )?absent from the runner\b", text)
+            or not all(term in text for term in ("Playwright", "before login", "disposable PostgreSQL binding",
+                                                 "matching UI/API sessions", "healthy private listeners"))
+            or re.search(r"\b\w+_PREVIEW_(EMAIL|PASSWORD)\s*[:=]", text, re.I)):
+        return False
+    comments = item["comments"]
+    if any(c.get("author") == "qa" and c.get("kind") == "changesRequested" and c.get("attempt") == attempt
+           for c in comments):
+        return False
+    previous = [c for c in comments if c.get("author") == "selfFix" and c.get("kind") == "changesRequested"]
+    if not previous:
+        return True
+    if len(previous) != 1:
+        return False
+    prior = previous[0]["attempt"]
+    decision_id = f"{item['id']}-{previous[0]['id']}-architecture-Architect-verificationApproved"
+    return (0 < prior < attempt
+            and any(c.get("author") == "architect" and c.get("attempt") == prior
+                    and c.get("kind") == "verificationApproved" and c.get("id") == decision_id for c in comments)
+            and any(c.get("author") == "qa" and c.get("kind") == "approved"
+                    and prior < c["attempt"] < attempt for c in comments)
+            and any(c.get("author") == "reviewer" and c.get("kind") == "changesRequested"
+                    and prior < c["attempt"] < attempt for c in comments))
+
+
+def technical_review(root, incident, decision):
+    """Request a decision on the saved candidate, never grant permission to skip a gate."""
+    project, sprint, task, attempt, category = incident
+    if (decision.get("owner") not in ("operator", "factory") or decision.get("declined") or decision.get("factoryReview")
+            or category not in ("unclassified", "qa-preview") or task in ("sprint", "deployment")
+            or not all(isinstance(name, str) and PROJECT_ID.fullmatch(name) for name in (project, sprint, task))
+            or type(attempt) is not int or attempt < 1):
+        return None
+    try:
+        state = json.loads((root / "projects" / project / ".factory/state.json").read_text(encoding="utf-8"))
+        item = next(t for t in state["plan"]["tasks"] if t["id"] == task)
+        latest = state["sprints"][-1]
+        if (state["status"] != "blocked" or latest["id"] != sprint or latest["status"] != "blocked"
+                or task not in latest["taskIds"] or state.get("autoResumePending") or state.get("activeSprintId")
+                or item["status"] != "failed" or item["attempts"] != attempt):
+            return None
+        role, _, message = item["error"].partition(" blocked: ")
+        author = {"Developer": "developer", "FrontendDeveloper": "frontendDeveloper", "Qa": "qa"}.get(role)
+        if not author or item["failureKind"] != ("infrastructure" if author == "qa" else "developerBlocked"):
+            return None
+        comments = item["comments"]
+        recheck = (decision.get("requestedFailedReview") and decision.get("requestedReview")
+                   and decision.get("owner") == "factory" and author == "qa"
+                   and preview_account_recheck(item, attempt, message))
+        if decision.get("requestedFailedReview") and not recheck:
+            return None
+        if (not any(c.get("attempt") == attempt and c.get("author") == author and c.get("kind") == "blocked"
+                    for c in comments)
+                or not recheck and any(c.get("author") == "selfFix" and c.get("kind") == "changesRequested" for c in comments)
+                or any(c.get("attempt") == attempt and c.get("author") in ("architect", "ba", "reviewer")
+                       and c.get("kind") in ("blocked", "changesRequested") for c in comments)):
+            return None
+        folder = root / "workspaces" / project / task
+        name = item["reworkWorkspace"]
+        if not name or not re.fullmatch(rf"attempt-{attempt:02d}-[0-9a-f]{{32}}", name):
+            return None
+        saved = folder / name
+        baseline = folder / (name + ".baseline.json")
+        if (saved.resolve() != saved.absolute() or not saved.is_dir()
+                or baseline.is_symlink() or not baseline.is_file()
+                or sum(1 for x in folder.glob(f"attempt-{attempt:02d}-*.baseline.json")
+                       if x.with_name(x.name.removesuffix(".baseline.json")).is_dir()) != 1):
+            return None
+    except (OSError, ValueError, StopIteration, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    # Keep external prerequisites with the operator. Do not copy model output, command
+    # lines, incident text or secret values into the durable project assignment.
+    message = " ".join(message.lower().split())
+    if recheck:
+        # Remove only this specific request for the disposable runner pair. All unrelated
+        # credential, permission, business, isolation and real-service blockers still apply.
+        message = message.replace("the host must privately inject both disposable credentials.", "", 1)
+        message = re.sub(r"\bfocused the api[- ]key field\b", "focused the field", message, count=1)
+        message = message.replace("reviewer approval and operator stage acceptance remain pending.", "", 1)
+        if re.search(r"\b(?:operator|authorization|live|real|production (?!transport\b)|unavailable)\b", message):
+            return None
+    if (not re.search(r"\b(?:qa|preview|playwright|browser|accessibility|screen[- ]reader|test runner|xvfb|docker|"
+                      r"przeglądark\w*|czytnik\w* ekranu|podgląd\w*)\b", message)
+            or re.search(r"\b(?:credentials?|passwords?|secrets?|api[ _-]?keys?|tokens?|permissions?|"
+                         r"provider outage|quota|rate limit|billing|operator approval|business decision|"
+                         r"(?:real|live|production) (?:access|data|services?|emails?|payments?|invoices?|accounts?)|"
+                         r"unverified isolation|unconfirmed isolation|isolation (?:unverified|unconfirmed)|"
+                         r"hasło|poświadczenia|uprawnienia|decyzja biznesowa)\b", message)
+            or re.search(r"\b(?:local (?:tests|verification|checks)|build|typecheck) failed\b", message)):
+        return None
+    checks = ""
+    if recheck:
+        checks = ("Host ma dostarczyć jednorazowe konto tylko procesowi QA. Sprawdź dostępność tej funkcji "
+                  "przed zgodą na wznowienie. Wymagaj świeżej izolacji bazy i atrap, potwierdzenia konta "
+                  "oraz testu Playwright na Dev bez ujawniania danych. ")
+    if re.search(r"screen[- ]reader|accessibility|200\s*%|czytnik\w* ekranu", message):
+        checks += ("QA ma sprawdzić dostępność na odizolowanym Dev. Instrukcję stanowiska QA wyświetla "
+                  "/opt/softwarefactory/qa-accessibility/factory-a11y --help. "
+                  "QA dokumentuje wymagane rzeczywiste powiększenie przeglądarki i odczyt komunikatu przez czytnik. "
+                  "Sam test DOM, CSS zoom ani symulacja nie potwierdzają odczytu. ")
+    return ("SELF FIX TECHNICAL REVIEW\n" + ("HOST QA PREVIEW RECHECK\n" if recheck else "")
+            + f"Architekcie, oceń zapisanego kandydata zadania {task} z próby {attempt}. "
+            "Sprawdź blokadę techniczną i zdecyduj o wznowieniu tej samej pracy. "
+            "Tylko w sprawach biznesowych uzyskaj wiążącą decyzję BA. "
+            "Rozdziel lokalne obowiązki dewelopera od kontroli hosta i QA. "
+            "Nie uznawaj blokady za zakończenie ani nie powtarzaj próby bez zmiany warunków. "
+            + checks + "Zachowaj wszystkie testy, niezależną weryfikację hosta, QA, Reviewera i integracji. "
+            "Nie używaj rzeczywistych usług, danych produkcyjnych ani sekretów. "
+            "Jeśli brakuje warunków, wstrzymaj wznowienie i wskaż operatorowi konkretną przeszkodę.")
+
+
+API_DIAGNOSTICS = (
+    "SELF FIX API DIAGNOSTICS\n"
+    "Architekcie, oceń w projekcie brak kontraktu integracji i diagnostyki odrzucenia. "
+    "Zdecyduj o wznowieniu tego samego zadania. BA rozstrzyga wyłącznie kwestie biznesowe. "
+    "Sprawdź adapter, testy, dokumentację projektu i dostępny oficjalny kontrakt dostawcy. "
+    "Odróżnij błąd dostępu do dokumentacji od odpowiedzi API. "
+    "Ustal etap awarii, status, kod błędu i nazwy odrzuconych pól bez wartości. "
+    "Jeśli śladu brakuje, rozważ najpierw dodanie bezpiecznej diagnostyki oraz testów odtworzeniowych. "
+    "Nie zgaduj mapowania. Testuj na atrapach z syntetycznymi danymi i przechwytywaniem poczty. "
+    "Sprawdź odrzucenie, sukces i awarię po utworzeniu zasobu, w tym pobranie dokumentu, jeśli dotyczy. "
+    "Nie powtarzaj zapisu o nieznanym wyniku. Wyklucz duplikaty dokumentów i wiadomości. "
+    "Nie używaj sekretów, danych klientów, prawdziwych usług ani wysyłek. "
+    "Zachowaj weryfikację hosta, QA i Reviewera. Jeśli nie ma bezpiecznego następnego kroku, "
+    "wstrzymaj wznowienie i wskaż konkretny brak operatorowi."
+)
+
+
+def api_evidence_missing(summary):
+    """Only recognize a request for technical evidence, never authority to access a provider."""
+    text = " ".join(summary.casefold().split())
+    # Distinguish a public documentation failure and an explicit redaction request
+    # from a refusal by the service or a demand for credentials.
+    text = re.sub(r"\b(?:documentation|docs)(?: site| page)? (?:returns?|returned) (?:http )?403\b",
+                  "documentation unavailable", text)
+    text = re.sub(r"(?:, |\b(?:trace|diagnostics|logs) )without credentials(?: or personal data)?(?=[.!]|$)",
+                  " redacted", text)
+    text = re.sub(r"\bno (?:real|live) [\w-]+(?: or [\w-]+)? (?:operations|requests|calls) were "
+                  r"(?:performed|made|sent)\.", "", text)
+    if re.search(r"\b(?:credentials?|passwords?|secrets?|api[ _-]?keys?|tokens?|permissions?|authori[sz]\w*|"
+                 r"unauthori[sz]ed|forbidden|401|403|access denied|operator|approval|consent|ba|business decision|"
+                 r"scope request|outage|quota|rate limit|billing|real|live|production|personal data|"
+                 r"hasł\w*|poświadcze\w*|uprawnie\w*|autoryzac\w*|zgod\w*|decyzj\w* biznesow\w*)\b", text):
+        return False
+    # Require both gaps in the blocker itself. A contract or diagnostics mentioned
+    # only in a proposed follow-up to a different error must not trigger a retry.
+    reason = text.removeprefix("blocker: ").split(". ", 1)[0]
+    return all(re.search(pattern, reason) for pattern in (
+        r"\b(?:api|endpoint|provider|vendor|integration|invoice[- ]creation|integracj\w*|dostawc\w*)\b",
+        r"\b(?:contract|schema|openapi|kontrakt\w*|schemat\w*)\b",
+        r"\b(?:diagnostics?|trace|diagnosty\w*|ślad\w*)\b",
+        r"\b(?:need(?:s|ed)?|required|missing|lack(?:s|ing)?|brak\w*|potrzeb\w*|wymag\w*)\b"))
+
+
+def api_diagnostics(root, incident):
+    """A first project handoff needs no saved candidate when implementation never started."""
+    project, sprint, task, attempt, category = incident
+    if (category != "unclassified" or task in ("sprint", "deployment")
+            or not all(isinstance(name, str) and PROJECT_ID.fullmatch(name) for name in (project, sprint, task))
+            or type(attempt) is not int or attempt < 1):
+        return None
+    try:
+        state = json.loads((root / "projects" / project / ".factory/state.json").read_text(encoding="utf-8"))
+        latest = state["sprints"][-1]
+        item, = (t for t in state["plan"]["tasks"] if t["id"] == task)
+        if (state["name"] != project or state["status"] != "blocked" or state.get("activeSprintId")
+                or state.get("autoResumePending") or (state.get("design") or {}).get("requestId")
+                or latest["id"] != sprint or latest["status"] != "blocked" or latest.get("automaticDeploymentRecovery")
+                or task not in latest["taskIds"] or item["attempts"] != attempt
+                or item["status"] != "failed" or item["failureKind"] != "developerBlocked"
+                or not any(b["status"] == "open" and task in (b.get("taskId"), b.get("sourceRepairTaskId"))
+                           for b in state["bugs"])):
+            return None
+        role, _, summary = item["error"].partition(" blocked: ")
+        author = {"Developer": "developer", "FrontendDeveloper": "frontendDeveloper"}.get(role)
+        comments = item["comments"]
+        if (not author or any(c["author"] == "selfFix" and c["kind"] == "changesRequested" for c in comments)
+                or not any(c["attempt"] == attempt and c["author"] == author and c["kind"] == "blocked"
+                           and c["body"] == summary for c in comments)
+                or any(c["attempt"] == attempt and c["author"] in ("architect", "ba", "qa", "reviewer")
+                       and c["kind"] in ("blocked", "changesRequested") for c in comments)):
+            return None
+        return API_DIAGNOSTICS if api_evidence_missing(summary) else None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def qa_devops_requested(incident, item):
+    """A host-set execution flag is authoritative, never accept a request in agent prose."""
+    _, _, task, attempt, category = incident
+    if (task in ("sprint", "deployment") or category not in ("unclassified", "qa-preview")
+            or item.get("status") != "failed" or item.get("failureKind") != "infrastructure"
+            or not attempt or item.get("attempts") != attempt or (item.get("execution") or {}).get("qaDevOpsRequested") is not True):
+        return False
+    error = item.get("error") or ""
+    return (error.startswith("QA preview account preflight failed: ")
+            or error.startswith("Qa blocked: ") and sum(
+                c.get("attempt") == attempt and c.get("author") == "qa" and c.get("kind") == "blocked"
+                for c in item.get("comments") or []) >= 2)
 
 
 def read_evidence(root, incident):
@@ -161,6 +386,7 @@ def read_evidence(root, incident):
     if task == "deployment":
         item = deployment
     return {"previewBindingReview": preview_binding_review(incident, item, deployment),
+            "qaDevOpsRequested": qa_devops_requested(incident, item),
             "failureKind": item.get("failureKind"), "error": direct_failure if task == "deployment" and direct_failure
             else safe_text(item.get("error")),
             "sprintError": safe_text(state.get("error"), 600),
@@ -264,6 +490,8 @@ def read_settings(root):
 
 def model_flags(config, role="selffix"):
     profiles = config.get("agentprofiles") or {}
+    if role == "factoryarchitect" and not any(k.lower() == role for k in profiles):
+        role = "architect"
     override = next((value for key, value in profiles.items() if key.lower() == role), {})
     profile = {key.lower(): value for key, value in override.items()}
     flags = []
@@ -403,15 +631,26 @@ def patch_from_edits(source, edits):
             raise ResponseSchemaError("Zmiana poza zakresem naprawy fabryki.")
         if name not in files:
             path = source / name
-            if len(files) >= 6 or path.resolve() != source.resolve() / name or not path.is_file():
-                raise ResponseSchemaError("Wybierz do sześciu istniejących plików źródłowych fabryki.")
-            files[name] = (path.read_bytes().decode("utf-8"), [])
+            number = len(files) + 1
+            if number > MAX_FILES:
+                raise ResponseSchemaError(f"Naprawa przekracza limit {MAX_BATCHES} partii po {FILES_PER_BATCH} plików.")
+            if path.resolve() != source.resolve() / name:
+                raise ResponseSchemaError(f"Plik nr {number} wskazuje inną ścieżkę niż zadeklarowana. Sprawdź dowiązania.")
+            if not path.is_file():
+                raise ResponseSchemaError(f"Plik nr {number} nie istnieje w kopii źródeł. Edycje wymagają istniejącego pliku.")
+            try:
+                files[name] = (path.read_bytes().decode("utf-8"), [])
+            except UnicodeDecodeError:
+                raise ResponseSchemaError(f"Plik nr {number} nie jest tekstem UTF-8.") from None
         original, replacements = files[name]
         start = original.find(before)
         end = start + len(before)
-        if (start < 0 or original.find(before, start + 1) >= 0
-                or any(start < right and end > left for left, right, _ in replacements)):
-            raise ResponseSchemaError("Fragment before musi wystąpić dokładnie raz i nie nakładać się na inne zmiany.")
+        if start < 0:
+            raise ResponseSchemaError("Nie znaleziono fragmentu before. Sprawdź treść i wcięcia w kopii źródeł.")
+        if original.find(before, start + 1) >= 0:
+            raise ResponseSchemaError("Fragment before występuje wielokrotnie. Dodaj jednoznaczny kontekst.")
+        if any(start < right and end > left for left, right, _ in replacements):
+            raise ResponseSchemaError("Fragment before nakłada się na wcześniejszą zmianę. Połącz obie edycje.")
         replacements.append((start, end, after))
     diff = []
     for name, (original, replacements) in files.items():
@@ -450,7 +689,7 @@ def self_fix_skill_flags(root, role="selffix"):
 
 
 def specialist_repair(root, source, env, report, decision, evidence):
-    """Escalate a refused factory change. Never give either model an execution or deployment tool."""
+    """Escalate a factory change. Specialists have no execution or deployment tool."""
     def consult(role, prompt):
         instruction = source / "factory" / "agents" / f"{role}.md"
         if instruction.resolve() != source.resolve() / "factory" / "agents" / f"{role}.md":
@@ -463,6 +702,18 @@ def specialist_repair(root, source, env, report, decision, evidence):
                             f"{definition}\n{prompt}", {**evidence, "assignedRole": role})
 
     evidence["selfFixReason"] = decision["refusal"]
+    if decision.get("factoryReview"):
+        # A fresh strategy is allowed once. The Architect cannot supply executable edits.
+        result = consult("factoryarchitect",
+            'Return {"owner":"factory|project|provider|operator","plan":"Polish alternative and verification"}. '
+            'Select one owner. Explain how your strategy avoids the recorded failure. Never write code.')
+        owner, plan = repair_plan(result)
+        if owner == "factory" and " ".join(plan.casefold().split()) == " ".join(decision["plan"].casefold().split()):
+            raise ResponseSchemaError("Architekt fabryki powtórzył poprzedni plan.")
+        decision.update(owner=owner, plan=plan)
+        if owner != "factory":
+            return specialist_handoff(evidence, decision)
+        evidence.update(previousPlan=evidence["plan"], plan=plan, factoryArchitectPlan=plan)
     if decision.get("operatorContext"):
         evidence["operatorObservation"] = decision["operatorContext"]
     if decision.get("declined"):
@@ -476,7 +727,7 @@ def specialist_repair(root, source, env, report, decision, evidence):
         r"preview|podgląd|infrastrukt|deployment|wdroż|środowisk|docker|smtp|infakt|sandbox|isolat|izolac|"
         r"proxy|routing|bootstrap|healthurl|kontener|provision|postgres",
         " ".join(evidence[key] for key in ("error", "diagnosis", "selfFixReason")), re.IGNORECASE)
-    if environment and "devOpsPlan" not in decision:
+    if (environment or evidence.get("qaDevOpsRequested")) and "devOpsPlan" not in decision and not decision.get("factoryReview"):
         result = consult("devops",
             'Return {"owner":"factory|project|provider|operator","plan":"short Polish decision, evidence and next step"} '
             'using one owner. Do not write a patch. Distinguish the existing local tests from the hosted preview.')
@@ -490,7 +741,8 @@ def specialist_repair(root, source, env, report, decision, evidence):
 
     result = consult("factorydeveloper",
         'Return {"summary":"Polish summary","edits":[{"path":"...","before":"...","after":"..."}]}. '
-        'Use 1 to 24 exact non-overlapping snippets in at most six existing files in factory/agents/*.md, '
+        + REPAIR_LIMITS +
+        'Use 1 to 24 exact non-overlapping snippets in existing files in factory/agents/*.md, '
         'factory/orchestrator/SoftwareFactory.Core, .Cli or .Tests C# sources, or the public router and its test. '
         'Router changes require operator approval. Otherwise return {"owner":"project|provider|operator",'
         '"plan":"specific missing prerequisite and next action in Polish"}. No raw patches.')
@@ -519,6 +771,10 @@ def propose_repair(root, source, incident, env, report, decision=None):
     flags = model_flags(read_settings(root)) + self_fix_skill_flags(root)
     evidence = {"project": project, "sprint": sprint, "task": task, "attempt": attempts,
                 "category": category, **read_evidence(root, incident)}
+    if evidence.get("qaDevOpsRequested") and not decision.get("refusal") and not decision.get("declined"):
+        decision.update(owner="factory", diagnosis="QA preview infrastructure prevented independent verification.",
+                        plan="Inspect the Dev preview environment and identify the missing prerequisite.",
+                        refusal="Host requested a DevOps review after a failed account preflight or repeated QA blocker.")
     if evidence.pop("previewBindingReview") and not decision.get("refusal") and not decision.get("declined"):
         # Use the normal one-shot project handoff. No model needs the configuration or incident text.
         plan = ("Sprawdź otwarte uwagi QA i Reviewera oraz zabezpieczenie zapisów w tests/browser. "
@@ -645,12 +901,12 @@ def propose_repair(root, source, incident, env, report, decision=None):
             "Produce the smallest correct diff and a focused regression test. Avoid unrelated refactoring.")
     exact = decision.get("useExactEdits", False)
     form = ("Git rejected the previous diff. Read the actual files again. Instead of patch, return an edits array "
-            "of {path,before,after} strings. Use existing files only, paths relative to repository root, and unique, "
+            "of 1 to 24 {path,before,after} strings. Use existing files only, paths relative to repository root, and unique, "
             "non-overlapping exact snippets from the original files including indentation. No diff markers or line numbers. "
             "Escape newlines and quotes as JSON. The host generates the diff. " if exact else
             "Return a standard git unified diff in the patch string with exact context and correct hunk counts. ")
     result = ask_self_fix(source, repair_flags(flags, repair_timeouts), env,
-        "Step 3. Implement the factory plan. " + form +
+        "Step 3. Implement the factory plan. " + form + REPAIR_LIMITS +
         "Explain the change briefly in Polish in the summary field. Include regression coverage. Modify only orchestrator C# "
         "sources/tests, factory/agents markdown, or factory/public-router/router.mjs and router.test.mjs. "
         "Do not change any application or its sprint workspace, fabricate evidence, hard-code a project name "
@@ -658,9 +914,13 @@ def propose_repair(root, source, incident, env, report, decision=None):
         "settings or deployment hooks. The host verifies and deploys a validated factory patch. "
         "If inspection invalidates the plan, return a Polish reason and omit both patch and edits.",
         evidence)
-    if exact and "edits" in result:
+    if "edits" in result and result.get("patch"):
+        raise ResponseSchemaError("Zwróć tylko jeden format zmian — patch albo edits.")
+    if "edits" in result:
         return patch_from_edits(source, result["edits"]), required_text(result, "summary"), None
     if not result.get("patch"):
+        if not result.get("reason"):
+            raise ResponseSchemaError("Brakuje zmian patch lub edits. Przy odmowie podaj uzasadnienie w polu reason.")
         decision["refusal"] = safe_text(required_text(result, "reason"), 1000)
         return specialist_repair(root, source, env, report, decision, evidence)
     return required_text(result, "patch"), required_text(result, "summary"), None
@@ -789,6 +1049,69 @@ def queue_github_patch(checkout, base, commit, cache):
     os.replace(output.name, directory / f"{time.time_ns()}-{digest}.patch")
 
 
+def submit_feedback(root, cache, incident, report, decision, summary, feedback):
+    if incident not in blocked_sprints(root):
+        return "superseded"
+    project, sprint, task, attempts, _ = incident
+    request = cache / "resume" / f"{resume_identity(incident)}-feedback.json"
+    request.parent.mkdir(exist_ok=True)
+    if not any(request.with_suffix(ext).exists() for ext in (".json", ".pending", ".done")):
+        temporary = request.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"project": project, "sprint": sprint, "task": task,
+                                         "attempts": attempts, "feedback": feedback}, ensure_ascii=False),
+                             encoding="utf-8")
+        temporary.replace(request)
+    outcome = await_resume(request.with_suffix(".done"), report, handoff=True)
+    record_history(cache, incident, outcome, summary, decision=decision)
+    return outcome
+
+
+def forward_technical_review(root, cache, incident, report, feedback):
+    return submit_feedback(root, cache, incident, report,
+                           dict(owner="project", plan=feedback.split("\n", 1)[1]),
+                           "Decyzja techniczna Architekta o wznowieniu zapisanej próby i przekazaniu kontroli QA.",
+                           feedback)
+
+
+def stage_repair(git, checkout, patch):
+    """Split by Git's own path parser. No part can reach the live tree before the combined verification."""
+    if len(patch.encode("utf-8")) > 40000:
+        raise ResponseSchemaError("Cała łatka przekracza 40 000 bajtów. Ogranicz zakres zmian.")
+    run(git + ["apply", "--cached", "--check", "-"], checkout, data=patch)
+    stats = run(git + ["apply", "--numstat", "-z", "-"], checkout, data=patch)
+    paths = [line.split("\t", 2)[-1] for line in stats.split("\0") if line]
+    if not paths:
+        raise ResponseSchemaError("Łatka nie zawiera zmian w plikach.")
+    if len(paths) > MAX_FILES:
+        raise ResponseSchemaError(f"Naprawa przekracza limit {MAX_BATCHES} partii po {FILES_PER_BATCH} plików.")
+    if len(set(paths)) != len(paths):
+        raise ResponseSchemaError("Powtórzony plik w łatce. Połącz wszystkie fragmenty tego pliku w jednej sekcji.")
+    for number, name in enumerate(paths, 1):
+        if (not (MODEL_PATH.fullmatch(name) or name in ROUTER_PATHS)
+                or any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ResponseSchemaError(f"Plik nr {number} jest poza zakresem naprawy fabryki.")
+
+    batches = [paths[i:i + FILES_PER_BATCH] for i in range(0, len(paths), FILES_PER_BATCH)]
+    staged = set()
+    for number, batch in enumerate(batches, 1):
+        # Allowed filenames have no Git wildcards. Verify the actual index after each filtered apply.
+        run(git + ["apply", "--cached", *("--include=" + path for path in batch), "-"], checkout, data=patch)
+        staged.update(batch)
+        rows = run(git + ["diff", "--cached", "--name-status", "-z", "--no-renames"], checkout).split("\0")[:-1]
+        if len(rows) != len(staged) * 2 or set(rows[1::2]) != staged:
+            raise ResponseSchemaError(f"Partia {number} zmieniła inny zestaw plików niż zadeklarowany.")
+        if any(kind not in ("A", "M") for kind in rows[::2]):
+            raise ResponseSchemaError(f"Partia {number} zawiera niedozwoloną operację. Można tylko dodawać i zmieniać pliki.")
+        files = run(git + ["ls-files", "-s", "-z", "--", *batch], checkout).split("\0")[:-1]
+        if len(files) != len(batch) or any(not item.startswith("100644 ") for item in files):
+            raise ResponseSchemaError(f"Partia {number} zmienia typ lub tryb pliku. Wymagany jest tryb 100644.")
+        try:
+            run(git + ["diff", "--cached", "--check"], checkout)
+        except subprocess.CalledProcessError:
+            raise ResponseSchemaError(f"Partia {number} zawiera błędne odstępy lub znaczniki konfliktu Git.") from None
+    return batches
+
+
 def repair(incident, root, candidate_path, report, decision=None):
     decision = {} if decision is None else decision
     project, sprint, task, attempts, category = incident
@@ -818,7 +1141,24 @@ def repair(incident, root, candidate_path, report, decision=None):
                                decision=candidate.get("decision"))
                 candidate_path.unlink()
             return outcome
-    git = ["git", "-c", "credential.interactive=never", "-c", "user.name=Software Factory",
+    if (not decision or decision.get("requestedApiDiagnostics")) and not candidate_path.exists() and not candidate_path.with_suffix(".published").exists():
+        feedback = api_diagnostics(root, incident)
+        if feedback:
+            decision.update(owner="project", plan=feedback.split("\n", 1)[1],
+                            diagnosis="Deweloper zgłosił brak kontraktu API i danych o etapie odrzucenia operacji.")
+            return submit_feedback(root, candidate_path.parent, incident, report, decision,
+                                   "Przekazano Architektowi diagnostykę integracji w ramach tego samego zadania.",
+                                   feedback)
+    if decision.get("requestedApiDiagnostics"):
+        return "superseded"
+    if decision.get("requestedReview"):
+        # A reviewed historical noChange needs neither a new model call nor a checkout.
+        feedback = technical_review(root, incident, decision)
+        if not feedback or candidate_path.exists():
+            return "superseded"
+        return forward_technical_review(root, candidate_path.parent, incident, report, feedback)
+    # git archive, the index and the exact snippets must all use the same bytes on Windows and Linux.
+    git = ["git", "-c", "core.autocrlf=false", "-c", "credential.interactive=never", "-c", "user.name=Software Factory",
            "-c", "user.email=self-fix@localhost"]
     # Model gets a source snapshot and its model credentials, without Git's deployment credentials.
     pi_env = {key: value for key, value in os.environ.items()
@@ -871,43 +1211,25 @@ def repair(incident, root, candidate_path, report, decision=None):
             patch, summary, feedback = propose_repair(root, source, incident, pi_env, report, decision)
             summary = safe_text(summary, 420)
             if feedback:
-                if incident not in blocked_sprints(root):
-                    return "superseded"
-                requests.mkdir(exist_ok=True)
-                temporary = feedback_request.with_suffix(".tmp")
-                temporary.write_text(json.dumps({"project": project, "sprint": sprint, "task": task,
-                                                 "attempts": attempts, "feedback": feedback}, ensure_ascii=False),
-                                     encoding="utf-8")
-                temporary.replace(feedback_request)
-                outcome = await_resume(feedback_receipt, report, handoff=True)
-                record_history(candidate_path.parent, incident, outcome, summary, decision=decision)
-                return outcome
+                return submit_feedback(root, candidate_path.parent, incident, report, decision, summary, feedback)
             if not patch:
+                review = technical_review(root, incident, decision)
+                if review:
+                    return forward_technical_review(root, candidate_path.parent, incident, report, review)
                 record_history(candidate_path.parent, incident, "noChange", summary, decision=decision)
                 return "noChange"
-        if len(patch) > 40000:
-            raise ValueError("Repair exceeds 40 KB")
         try:
-            run(git + ["apply", "--cached", "--check", "-"], checkout, data=patch)
-        except subprocess.CalledProcessError:
+            batches = stage_repair(git, checkout, patch)
+        except (subprocess.CalledProcessError, ResponseSchemaError):
             if not saved:
                 decision["useExactEdits"] = True
             raise
-        run(git + ["apply", "--cached", "-"], checkout, data=patch)
-        changes = run(git + ["diff", "--cached", "--name-status", "-z", "--no-renames"], checkout).split("\0")[:-1]
-        if not changes or len(changes) > 12 or len(changes) % 2:
-            raise ValueError("Repair must change between one and six files")
-        for kind, path in zip(changes[::2], changes[1::2]):
-            if kind not in {"A", "M"} or not (MODEL_PATH.fullmatch(path) or path in ROUTER_PATHS):
-                raise ValueError("Repair tried to change a file outside the factory repair scope")
-            stage = run(git + ["ls-files", "-s", "--", path], checkout)
-            if not stage.startswith("100644 "):
-                raise ValueError("Repair tried to change the file type")
-        run(git + ["diff", "--cached", "--check"], checkout)
+        if len(batches) > 1 and not saved:
+            summary = f"Naprawę podzielono na {len(batches)} partie. {summary}"
         run(git + ["checkout-index", "-a", "-f"], checkout)
         tree = run(git + ["write-tree"], checkout)
         report("verifying")
-        paths = changes[1::2]
+        paths = [name for batch in batches for name in batch]
         touches_router = bool(ROUTER_PATHS.intersection(paths))
         if touches_router:
             verify_router(checkout)
@@ -936,7 +1258,11 @@ def repair(incident, root, candidate_path, report, decision=None):
             raise ValueError("Deployment hook must be an absolute executable")
         if incident not in blocked_sprints(root):
             return "superseded"
-        run(git + ["commit", "-m", f"Self Fix: {category}"], checkout)
+        for number, batch in enumerate(batches, 1):
+            suffix = f" ({number}/{len(batches)})" if len(batches) > 1 else ""
+            run(git + ["commit", "--only", "-m", f"Self Fix: {category}{suffix}", "--", *batch], checkout)
+        if run(git + ["rev-parse", "HEAD^{tree}"], checkout) != tree:
+            raise ResponseSchemaError("Drzewo po złożeniu partii różni się od zweryfikowanego kodu.")
         commit = run(git + ["rev-parse", "HEAD"], checkout).strip()
         if local:
             report("deploying")
@@ -987,19 +1313,44 @@ def save_model_retry(path, decision, timeouts):
     temporary.replace(path)
 
 
-def requested_escalation(cache, key, incident):
-    """Only explicit, attempt-specific requests can reopen legacy noChange receipts."""
+def requested_escalation(root, cache, key, incident, outcome="noChange", *, queued=False):
+    """Reopen only a matching receipt. A fresh failure can queue one factory review."""
     request = cache / f"escalate-{key}.json"
-    if not request.is_file() or request.is_symlink() or request.stat().st_size > 8192:
-        return None
     try:
-        data = json.loads(request.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("incident") != list(incident):
-            return None
+        if queued:
+            data = {"action": "factoryArchitect"}
+        else:
+            if not request.is_file() or request.is_symlink() or request.stat().st_size > 8192:
+                return None
+            data = json.loads(request.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("incident") != list(incident):
+                return None
         history = json.loads((cache / "history.json").read_text(encoding="utf-8"))
         row = next(item for item in history if isinstance(item, dict) and
                    tuple(item.get(k) for k in ("project", "sprint", "task", "attempts")) == incident[:4])
-        if row.get("outcome") != "noChange" or row.get("owner") != "factory" or row.get("agent") or row.get("files"):
+        if row.get("outcome") != outcome or row.get("files"):
+            return None
+        if data.get("action") == "apiDiagnostics":
+            if outcome == "noChange" and row.get("owner") == "operator" and api_diagnostics(root, incident):
+                return dict(requestedApiDiagnostics=True)
+            return None
+        if outcome == "failed":
+            if (row.get("owner") != "factory" or incident[-1] in ("usage-limit", "provider-filter")
+                    or (cache / f"candidate-{key}.json").exists() or (cache / f"candidate-{key}.published").exists()):
+                return None
+            if data.get("action") == "factoryArchitect":
+                return dict(owner="factory", agent="factoryarchitect", factoryReview=True,
+                            diagnosis=safe_text(required_text(row, "diagnosis"), 850),
+                            plan=safe_text(required_text(row, "plan"), 1200),
+                            refusal=safe_text(required_text(row, "summary"), 420))
+            if data.get("action") != "architect":
+                return None
+        if data.get("action") == "architect":
+            decision = dict(owner=row.get("owner"), requestedReview=True, requestedFailedReview=outcome == "failed")
+            if technical_review(root, incident, decision):
+                return decision
+            return None
+        if "action" in data or row.get("owner") != "factory" or row.get("agent"):
             return None
         return dict(owner="factory", diagnosis=safe_text(required_text(row, "diagnosis"), 850),
                     plan=safe_text(required_text(row, "plan"), 1200), refusal=safe_text(required_text(row, "summary"), 420),
@@ -1042,6 +1393,12 @@ def declined_handoff(root, cache, incident):
         return None
 
 
+def write_receipt(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(value, encoding="utf-8")
+    temporary.replace(path)
+
+
 def main():
     root = Path(os.environ["SELF_FIX_FACTORY_ROOT"])
     cache = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/softwarefactory-self-fix"))
@@ -1074,6 +1431,7 @@ def main():
                     continue
                 candidate = cache / f"candidate-{key}.json"
                 receipt = cache / f"repair-mail-triage-{key}"
+                recovery = cache / f"factory-architect-{key}"
                 if candidate.is_file() and os.environ.get("SELF_FIX_LOCAL") != "1":
                     saved_files = json.loads(candidate.read_text(encoding="utf-8")).get("files", [])
                     if ROUTER_PATHS.intersection(saved_files):
@@ -1095,7 +1453,7 @@ def main():
                         if specialist_receipt.is_file():
                             previous = specialist_receipt.read_text(encoding="utf-8")
                         else:
-                            escalation = requested_escalation(cache, key, current)
+                            escalation = requested_escalation(root, cache, key, current)
                             if escalation:
                                 receipt, previous = specialist_receipt, None
                     if previous == "handedOff":
@@ -1106,6 +1464,15 @@ def main():
                             escalation = declined_handoff(root, cache, current)
                             if escalation:
                                 receipt, previous = review_receipt, None
+                    if previous == "failed":
+                        review_outcome = recovery.read_text(encoding="utf-8") if recovery.is_file() else None
+                        if review_outcome and review_outcome != "queued":
+                            previous = review_outcome
+                        else:
+                            escalation = requested_escalation(root, cache, key, current, previous,
+                                                              queued=review_outcome == "queued")
+                            if escalation:
+                                receipt, previous = recovery, None
                 except FileNotFoundError:
                     previous = None
                 if previous:
@@ -1124,7 +1491,12 @@ def main():
                 failure_summary = None
                 checkpoint = cache / f"model-retry-{key}.json"
                 decision, timeouts = escalation or {}, {}
-                if checkpoint.is_file():
+                recovering = receipt == recovery
+                if recovering:
+                    # Claim the one-shot before invoking Pi. Even an interrupted process must
+                    # not run another paid review or restore a stale model checkpoint.
+                    write_receipt(recovery, "failed")
+                elif checkpoint.is_file():
                     saved = json.loads(checkpoint.read_text(encoding="utf-8"))
                     decision, timeouts = saved["decision"], saved["timeouts"]
                     decision["retryAfterTimeout"] = True
@@ -1137,7 +1509,8 @@ def main():
                     write_status(cache, enabled, phase, incident=incident, agent=decision.get("agent"))
 
                 report("preparing")
-                for attempt in range(1, 4):
+                budget = 1 if recovering else 3
+                for attempt in range(1, budget + 1):
                     try:
                         if incident not in blocked_sprints(root):
                             outcome = "superseded"
@@ -1147,6 +1520,11 @@ def main():
                     except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
                         detail = failure_detail(error, phase)
                         decision["lastFailure"] = f"{phase}: {detail}"
+                        if recovering:
+                            outcome = "failed"
+                            failure_summary = f"Jednorazowa eskalacja nie powiodła się. Etap {phase}. {detail}"
+                            record_history(cache, incident, outcome, failure_summary, decision=decision)
+                            break
                         if isinstance(error, ModelTimeout):
                             # A new timer invocation gets a fresh systemd time budget. repair()
                             # checks the live source revision before reusing completed steps.
@@ -1160,7 +1538,7 @@ def main():
                             failure_summary = f"Trzy przekroczenia czasu na etapie {phase}. {detail}"
                             break
                         print(f"Self Fix attempt {attempt}/3 failed: {phase} {detail}", file=sys.stderr, flush=True)
-                        if attempt == 3:
+                        if attempt == budget:
                             outcome = "failed"
                             failure_summary = f"Naprawa nie przeszła po trzech próbach. Etap {phase}. {detail}"
                         else:
@@ -1168,10 +1546,16 @@ def main():
                             time.sleep(30)
                             report("preparing")
                 record_intervention(root, cache, incident, outcome, failure_summary, decision=decision)
-                temporary = receipt.with_suffix(".tmp")
-                temporary.write_text(outcome, encoding="utf-8")
-                temporary.replace(receipt)
+                write_receipt(receipt, outcome)
                 checkpoint.unlink(missing_ok=True)
+                if (outcome == "failed" and phase in ("repairing", "verifying", "devops", "factorydeveloper")
+                        and decision.get("owner") == "factory" and decision.get("diagnosis") and decision.get("plan")
+                        and not decision.get("declined") and current[-1] not in ("usage-limit", "provider-filter")
+                        and not candidate.exists() and not candidate.with_suffix(".published").exists()
+                        and not recovery.exists()):
+                    # A separate invocation gets a fresh service time budget. Historical
+                    # failures lack this marker and never cause new paid calls by themselves.
+                    write_receipt(recovery, "queued")
         except Exception:
             outcome = "failed"
             raise

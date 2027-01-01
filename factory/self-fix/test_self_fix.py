@@ -231,6 +231,134 @@ class RepairTests(unittest.TestCase):
             status = json.loads((self.cache / "status.json").read_text())
             self.assertEqual(status.get("agent"), "devops" if phase == "devops" else None)
 
+    def blocked_technical_review(self):
+        state = json.loads(self.state.read_text())
+        task = state["plan"]["tasks"][0]
+        name = "attempt-05-" + "a" * 32
+        task.update(failureKind="developerBlocked", reworkWorkspace=name,
+                    comments=[dict(author="architect", kind="reviewDecision", attempt=4),
+                              dict(author="developer", kind="blocked", attempt=5, body="private-comment")],
+                    error=("Developer blocked: Local verification passed: 491 backend and 222 end-to-end tests. "
+                           "The original runtime configuration and cause of the missing key remain unknown. "
+                           "The required actual 200% browser zoom and screen-reader announcement checks remain "
+                           "unperformed; no screen reader is available locally. Independent QA remains pending."))
+        self.state.write_text(json.dumps(state))
+        workspace = self.root / "workspaces" / self.incident[0] / task["id"] / name
+        workspace.mkdir(parents=True)
+        workspace.with_suffix(".baseline.json").write_text('{"src/App.cs":"baseline"}')
+        return state
+
+    def test_no_change_technical_review_is_single_limited_request_and_observed_separately(self):
+        self.blocked_technical_review()
+        before = self.state.read_bytes()
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        request = self.cache / "resume" / (worker["resume_identity"](self.incident) + "-feedback.json")
+        model = Mock(side_effect=[dict(diagnosis="private-diagnosis"), dict(owner="operator", plan="private-plan")])
+
+        def acknowledge(_):
+            payload = json.loads(request.read_text(encoding="utf-8"))
+            self.assertEqual(payload["attempts"], 5)
+            self.assertNotIn("revision", payload)
+            feedback = payload["feedback"]
+            self.assertTrue(feedback.startswith("SELF FIX TECHNICAL REVIEW\n"))
+            self.assertLessEqual(len(feedback), 1600)
+            for term in ("Architekcie", "wznowieniu", "task-103", "biznesowych", "BA",
+                         "QA", "Reviewera", "factory-a11y --help", "czytnik"):
+                self.assertIn(term, feedback)
+            self.assertNotIn("private", feedback)
+            request.replace(request.with_suffix(".pending"))
+            request.with_suffix(".done").write_text("queued")
+
+        settings = dict(os.environ, SELF_FIX_REPO="synthetic", SELF_FIX_VERIFY=sys.executable, SELF_FIX_LOCAL="0")
+        repair = Mock(wraps=worker["repair"])
+        with patch.object(os, "environ", settings), patch.dict(worker["main"].__globals__, ask_self_fix=model), \
+                patch.object(worker["time"], "sleep", side_effect=acknowledge):
+            for _ in range(2):
+                self.run_monitor(repair, Mock(return_value="base"))
+        repair.assert_called_once()
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual((self.cache / f"repair-mail-triage-{key}").read_text(), "handedOff")
+        history = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))
+        self.assertEqual([(h["outcome"], h["owner"]) for h in history], [("handedOff", "project")])
+        self.assertNotIn("private", str(history))
+        self.assertEqual(worker["reported_resume"](self.cache, self.incident, "handedOff"), "handedOff")
+
+    def test_legacy_operator_must_opt_in_this_attempt_without_another_model_or_code_checkout(self):
+        self.blocked_technical_review()
+        key = worker["hashlib"].sha256(json.dumps(self.incident).encode()).hexdigest()
+        original = self.cache / f"repair-mail-triage-{key}"
+        original.write_text("noChange")
+        worker["record_history"](self.cache, self.incident, "noChange", "Previous refusal",
+                                 decision=dict(owner="operator"))
+        request = self.cache / f"escalate-{key}.json"
+        feedback = self.cache / "resume" / (worker["resume_identity"](self.incident) + "-feedback.json")
+        repair = Mock(wraps=worker["repair"])
+        command = Mock(side_effect=AssertionError("Legacy handoffs cannot invoke git or Pi"))
+        self.run_monitor(repair, command)
+        request.write_text(json.dumps(dict(incident=self.incident)))
+        self.run_monitor(repair, command)
+        request.write_text(json.dumps(dict(action="architect", incident=[*self.incident[:3], 4, self.incident[-1]])))
+        self.run_monitor(repair, command)
+        repair.assert_not_called()
+
+        def acknowledge(_):
+            self.assertIn("TECHNICAL REVIEW", json.loads(feedback.read_text(encoding="utf-8"))["feedback"])
+            feedback.with_suffix(".done").write_text("already-forwarded")
+
+        request.write_text(json.dumps(dict(action="architect", incident=self.incident)))
+        settings = dict(os.environ, SELF_FIX_REPO="synthetic", SELF_FIX_VERIFY=sys.executable, SELF_FIX_LOCAL="1")
+        with patch.object(os, "environ", settings), patch.object(worker["time"], "sleep", side_effect=acknowledge):
+            self.run_monitor(repair, command)
+            self.run_monitor(repair, command)
+        command.assert_not_called()
+        repair.assert_called_once()
+        self.assertEqual(original.read_text(), "noChange")
+        self.assertEqual((self.cache / f"specialist-{key}").read_text(), "alreadyForwarded")
+
+    def test_technical_review_excludes_unsafe_unverified_and_already_escalated_attempts(self):
+        state = self.blocked_technical_review()
+        task = state["plan"]["tasks"][0]
+
+        def eligible(incident=self.incident, **decision):
+            self.state.write_text(json.dumps(state))
+            return worker["technical_review"](self.root, incident, {"owner": "operator", **decision})
+
+        self.assertTrue(eligible())
+        self.assertTrue(eligible(owner="factory"))
+        self.assertFalse(eligible(owner="provider"))
+        self.assertFalse(eligible(declined="Already declined"))
+        for category in ("usage-limit", "provider-filter", "scope", "deployment", "agent-response"):
+            self.assertFalse(eligible((*self.incident[:-1], category)))
+        for reason in ("credentials missing", "requires real payment", "API key required", "local tests failed",
+                       "provider outage", "needs operator approval", "business decision", "password=secret",
+                       "live services", "isolation unconfirmed", "production data"):
+            with self.subTest(reason=reason), patch.dict(task, error=task["error"] + " " + reason):
+                self.assertFalse(eligible())
+        for author, kind, attempt in (("selfFix", "changesRequested", 1), ("architect", "blocked", 5),
+                                       ("reviewer", "changesRequested", 5), ("ba", "blocked", 5)):
+            previous = task["comments"] + [dict(author=author, kind=kind, attempt=attempt)]
+            with self.subTest(author=author), patch.dict(task, comments=previous):
+                self.assertFalse(eligible())
+        for field in (dict(comments=[]), dict(attempts=6), dict(status="done"), dict(failureKind="quality"),
+                      dict(reworkWorkspace=".."), dict(reworkWorkspace="attempt-04-" + "a" * 32)):
+            with self.subTest(field=field), patch.dict(task, field):
+                self.assertFalse(eligible())
+        with patch.dict(task, error="Qa blocked: browser unavailable on isolation host", failureKind="infrastructure",
+                        comments=[dict(author="qa", kind="blocked", attempt=5)]):
+            self.assertTrue(eligible())
+        with patch.dict(state, autoResumePending=True):
+            self.assertFalse(eligible())
+        with patch.dict(state["sprints"][-1], taskIds=["task-001"]):
+            self.assertFalse(eligible())
+        directory = self.root / "workspaces" / self.incident[0] / task["id"]
+        second = directory / ("attempt-05-" + "b" * 32)
+        second.mkdir()
+        second.with_suffix(".baseline.json").write_text("{}")
+        self.assertFalse(eligible())
+        (directory / (task["reworkWorkspace"] + ".baseline.json")).unlink()
+        self.assertFalse(eligible())
+
     def blocked_browser_harness(self):
         state = json.loads(self.state.read_text())
         state["deployment"] = {"plan": {"postgres": {"connectionStringEnv": "ConnectionStrings__PrivateDb"}}}
@@ -711,10 +839,106 @@ class RepairTests(unittest.TestCase):
         with patch.dict(os.environ, {"SELF_FIX_REPO": str(repo), "SELF_FIX_BRANCH": "main",
                                      "SELF_FIX_VERIFY": sys.executable, "SELF_FIX_LOCAL": "0"}), \
              patch.dict(fn.__globals__, propose_repair=Mock(return_value=(diff, "x", None))):
-            with self.assertRaisesRegex(ValueError, "outside the factory"):
+            with self.assertRaisesRegex(worker["ResponseSchemaError"], "poza zakresem naprawy fabryki"):
                 fn(self.incident, self.root, self.cache / "candidate.json", self.phases.append)
         self.assertNotIn("deploying", self.phases)
         self.assertFalse((self.root / "projects/project-a/file").exists())
+
+    def test_exact_edits_distinguish_missing_linked_stale_and_too_many_files(self):
+        edits = []
+        for i in range(19):
+            name = f"factory/orchestrator/SoftwareFactory.Tests/Test{i}.cs"
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old\n")
+            edits.append(dict(path=name, before="old", after="new"))
+        patch_from_edits = worker["patch_from_edits"]
+        error = worker["ResponseSchemaError"]
+        self.assertEqual(patch_from_edits(self.root, edits[:18]).count("+new"), 18)
+        with self.assertRaisesRegex(error, "3 partii po 6"):
+            patch_from_edits(self.root, edits)
+        path.unlink()
+        with self.assertRaisesRegex(error, "nr 7 nie istnieje"):
+            patch_from_edits(self.root, edits[:6] + [edits[-1]])
+        with self.assertRaisesRegex(error, "Nie znaleziono fragmentu"):
+            patch_from_edits(self.root, [dict(edits[0], before="private-stale-content")])
+        resolve = Path.resolve
+        with patch.object(Path, "resolve", lambda p: self.root if p == path else resolve(p)):
+            with self.assertRaisesRegex(error, "inną ścieżkę"):
+                patch_from_edits(self.root, [edits[-1]])
+
+    def test_auto_batches_verify_together_and_release_once_or_not_at_all(self):
+        if not __import__("shutil").which("git"):
+            self.skipTest("Git required")
+        seed = self.root / "seed"
+        seed.mkdir()
+        names = [f"factory/orchestrator/SoftwareFactory.Core/Preview{i}.cs" for i in range(7)]
+        for name in names:
+            path = seed / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old\n")
+        for args in (["init", "-b", "main"], ["add", "."], ["commit", "-m", "seed"]):
+            subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "user.name=Test",
+                            "-c", "user.email=t@example.test", *args], cwd=seed, check=True, capture_output=True)
+        (self.root / "factory.json").write_text(json.dumps({"selfFixGitHubSync": True}))
+        candidate = self.cache / "candidate.json"
+        settings = dict(os.environ, SELF_FIX_REPO=str(seed), SELF_FIX_BRANCH="main",
+                        SELF_FIX_VERIFY=sys.executable, SELF_FIX_PREFLIGHT=sys.executable,
+                        SELF_FIX_DEPLOY=sys.executable, SELF_FIX_LOCAL="0")
+        events = []
+        fn = worker["repair"]
+        original_run = fn.__globals__["run"]
+
+        def fake_hooks(args, *rest, **kwargs):
+            if args[0] == sys.executable:
+                root = Path(args[1])
+                if len(args) == 3:
+                    self.assertTrue(all((root / n).read_text() == "new\n" for n in names))
+                    events.append("verify")
+                    if reject:
+                        raise subprocess.CalledProcessError(1, ["verify"])
+                else:
+                    def git(*git_args):
+                        return subprocess.check_output(["git", *git_args], cwd=root)
+                    self.assertEqual(len(deploy["repair_files"](git, args[2], args[3])), 7)
+                    self.assertEqual(git("rev-list", "--count", f"{args[2]}..{args[3]}").strip(), b"2")
+                    events.append(self.phases[-1])
+                return ""
+            if "push" in args:
+                events.append("push")
+                return ""
+            return original_run(args, *rest, **kwargs)
+
+        edits = [dict(path=n, before="old", after="new") for n in names]
+        ask = Mock(return_value={"summary": "test", "edits": edits})
+        self.decision.update(owner="factory", diagnosis="cause", plan="fix", useExactEdits=True)
+        with patch.object(os, "environ", settings), patch.dict(fn.__globals__, run=fake_hooks, ask_self_fix=ask):
+            reject = True
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "verify"):
+                fn(self.incident, self.root, candidate, self.phases.append, self.decision)
+            self.assertEqual(events, ["verify"])
+            self.assertFalse(candidate.exists())
+            events.clear()
+            reject = False
+            result = fn(self.incident, self.root, candidate, self.phases.append, self.decision)
+        self.assertEqual(result, "retryQueued")
+        self.assertIn("3 batches of 6", ask.call_args.args[-2])
+        self.assertEqual(events, ["verify", "verifying", "push", "deploying"])
+        self.assertFalse(candidate.exists())
+        self.assertTrue(all((seed / n).read_bytes() == b"old\n" for n in names))
+        record = json.loads((self.cache / "history.json").read_text(encoding="utf-8"))[0]
+        self.assertEqual(record["files"], names)
+        self.assertIn("2 partie", record["summary"])
+
+    def test_deployer_requires_a_bounded_chain_of_disjoint_batches(self):
+        files = deploy["repair_files"]
+        for chain, batches in [
+                (b"a base\n", [b"M\0first\0" * 7]),
+                (b"a base\nb a\n", [b"M\0first\0", b"M\0first\0"]),
+                (b"a other\n", []), (b"a base other\n", []),
+                (b"a base\nb a\nc b\nd c\n", [])]:
+            with self.subTest(chain=chain), self.assertRaises(ValueError):
+                files(Mock(side_effect=[chain, *batches]), "base", chain.splitlines()[-1].decode()[0])
 
 
 if __name__ == "__main__":

@@ -78,11 +78,15 @@ internal sealed class ProjectNeedMonitor(FactoryStore store, CommandQueue queue,
                     var name = Path.GetFileName(dir);
                     try
                     {
-                        if (queue.Recent().Any(j => j.Project.Equals(name, StringComparison.OrdinalIgnoreCase) && j.Status == "running")) continue;
-                        ProjectNeeds.TrySchedule(store, name, () => queue.Submit(name, "start") is not null);
+                        if (queue.Recent().Any(j => j.Project.Equals(name, StringComparison.OrdinalIgnoreCase)
+                            && j.Status == "running" && CommandQueue.EnvironmentLane(j.Action) is null)) continue;
+                        if (OwnerBugStart.Find(store, name) is { } bug)
+                            queue.Submit(name, "owner-bug", ownerBug: bug);
+                        else
+                            ProjectNeeds.TrySchedule(store, name, () => queue.Submit(name, "start") is not null);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or JsonException)
-                    { log.LogWarning(ex, "Cannot schedule project needs for {Project}", name); }
+                    { log.LogWarning(ex, "Cannot schedule owner feedback for {Project}", name); }
                 }
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)

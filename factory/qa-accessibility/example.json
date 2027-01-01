@@ -1,0 +1,7 @@
+{
+  "start": "/",
+  "steps": [["click", "#save"]],
+  "focusLink": "#hint",
+  "field": "#field",
+  "announcement": "Wpisz poprawną nazwę usługi"
+}

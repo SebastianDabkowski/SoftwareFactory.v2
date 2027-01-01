@@ -54,6 +54,15 @@ public static class StageRuntimeControl
         var plan = StageReleaseSnapshots.ReadPlan(store, project, id);
         var old = new StageRuntimeStateStore(store, target).Read(project)?.Runtime;
         var replace = old?.SessionId is { } current && RuntimeControl.SupervisorAlive(old) ? FactoryStore.ValidateId(current) : null;
+        return await StartReleaseAsync(store, project, release, plan, target, cliAssembly, replace, ct);
+    }
+
+    // Caller holds the target operation lock until the new supervisor confirms readiness.
+    internal static async Task<RuntimeAcknowledgement> StartReleaseAsync(FactoryStore store, string project,
+        StageReleaseSnapshot release, LocalDeployment plan, FactoryEnvironment target, string cliAssembly,
+        string? replace, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         var session = Guid.NewGuid().ToString("N");
         var directory = RuntimeControl.DirectoryPath(store, project, session);
         Directory.CreateDirectory(directory);
@@ -107,7 +116,7 @@ public static class StageRuntimeControl
                     if (ack.Status is "failed" or "stopped") throw new IOException($"{target.Key()} startup {ack.Status}: {ack.Error}. Log: {RuntimeControl.ConsolePath(store, project, session)}");
                     if (ack.Status == "running" && (!process.HasExited || userService)
                         && new StageRuntimeStateStore(store, target).Read(project)?.Runtime is { } runtime
-                        && runtime.SessionId == session && runtime.ReleaseId == id && RuntimeControl.SupervisorAlive(runtime)) return ack;
+                        && runtime.SessionId == session && runtime.ReleaseId == release.Id && RuntimeControl.SupervisorAlive(runtime)) return ack;
                 }
                 if (process.HasExited && (!userService || process.ExitCode != 0
                     || !File.Exists(ackPath) && elapsed.Elapsed > TimeSpan.FromSeconds(30)))

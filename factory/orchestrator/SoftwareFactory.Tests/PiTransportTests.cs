@@ -195,6 +195,10 @@ public sealed class PiTransportTests
     [InlineData("fetch failed: getaddrinfo EAI_AGAIN example.test", true)]
     [InlineData("fetch failed: UND_ERR_CONNECT_TIMEOUT", true)]
     [InlineData("fetch failed: ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE", true)]
+    [InlineData("WebSocket closed 1012", true)]
+    [InlineData("Codex error: WebSocket closed 1012", true)]
+    [InlineData("WebSocket closed 1006", false)]
+    [InlineData("WebSocket closed 10120", false)]
     [InlineData("fetch failed: 401 unauthorized", false)]
     [InlineData("fetch failed: invalid API key", false)]
     [InlineData("fetch failed: unable to verify the first certificate (ECONNRESET)", false)]
@@ -241,8 +245,81 @@ public sealed class PiTransportTests
         }
     }
 
-    [Fact]
-    public async Task CancellationStopsTransportRetryBeforeNextPrompt()
+    [Theory]
+    [InlineData("resume", null, 1)]
+    [InlineData("exhausted", "WebSocket closed 1012", 3)]
+    [InlineData("other-close", "WebSocket closed 1006", 0)]
+    [InlineData("unauthorized", "401 unauthorized", 0)]
+    [InlineData("certificate", "certificate has expired", 0)]
+    [InlineData("aborted-message", "WebSocket closed 1012", 0)]
+    [InlineData("aborted-run", "Pi run was aborted.", 0)]
+    [InlineData("exit", "Pi exited before accepting and settling the prompt", 0)]
+    [InlineData("unaccepted", "Pi exited before accepting and settling the prompt", 0)]
+    public async Task WebSocketRestartRetriesOnlyAcceptedSettledProviderErrors(string scenario, string? error, int expectedRetries)
+    {
+        using var f = new Fixture();
+        using var journal = new EventJournal(f.Store.HistoryPath("proj1"));
+        var runner = WebSocketRunner(f, TimeSpan.FromMilliseconds(10));
+        var request = Request(f, scenario);
+        if (error is null)
+        {
+            var result = await runner.RunAsync(request, journal, default);
+            Assert.Equal("complete", result.Status);
+            Assert.Equal("Resumed after restart", result.Summary);
+        }
+        else if (scenario is "exit" or "unaccepted")
+            Assert.Contains(error, (await Assert.ThrowsAsync<IOException>(() => runner.RunAsync(request, journal, default))).Message);
+        else
+            Assert.Contains(error, (await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(request, journal, default))).Message);
+
+        var events = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")).Select(Json.Parse<JsonObject>).ToArray();
+        var retries = events.Where(row => (string?)row["kind"] is "agent.transport.retry" or "agent.rate_limit.retry").ToArray();
+        Assert.Equal(expectedRetries, retries.Length);
+        Assert.Equal(Enumerable.Range(1, expectedRetries), retries.Select(row => (int)row["data"]!["retry"]!));
+        Assert.Equal(expectedRetries, events.Count(row => (string?)row["kind"] == "agent.transport.resumed"));
+        Assert.Equal(error is null ? 1 : 0, events.Count(row => (string?)row["kind"] == "agent.transport.recovered"));
+    }
+
+    private static PiAgentRunner WebSocketRunner(Fixture f, TimeSpan? retryDelay = null)
+    {
+        var script = Path.Combine(f.Store.Root, "websocket-pi.mjs");
+        File.WriteAllText(script, """
+            import {createInterface} from 'node:readline';
+            const send = value => console.log(JSON.stringify(value));
+            let scenario;
+            for await (const line of createInterface({input: process.stdin})) {
+                const {id, type, message, enabled} = JSON.parse(line);
+                if (type === 'abort') continue;
+                if (type !== 'prompt') {
+                    send({type:'response', id, success:type !== 'set_auto_retry' || enabled === false});
+                    continue;
+                }
+                const continuation = scenario !== undefined;
+                if (!continuation) scenario = message;
+                else if (!message.startsWith('The previous model response failed due to a connection failure.')
+                    || !message.includes('Do not repeat completed actions')) throw Error('Expected same-session retry');
+                if (scenario !== 'unaccepted') send({type:'response', id, success:true});
+                const recovered = continuation && scenario === 'resume';
+                const errorMessage = scenario === 'other-close' ? 'WebSocket closed 1006'
+                    : scenario === 'unauthorized' ? 'WebSocket closed 1012: 401 unauthorized'
+                    : scenario === 'certificate' ? 'WebSocket closed 1012: certificate has expired'
+                    : recovered ? undefined : 'WebSocket closed 1012';
+                const text = JSON.stringify({status:'complete', summary:'Resumed after restart', approved:true, messages:[]});
+                send({type:'message_end', message:{role:'assistant', errorMessage,
+                    stopReason:recovered ? 'stop' : scenario === 'aborted-message' ? 'aborted' : 'error',
+                    content:recovered ? [{type:'text', text}] : []}});
+                if (scenario === 'exit') { process.stdin.destroy(); break; }
+                send({type:'agent_settled', aborted:scenario === 'aborted-run'});
+            }
+            """);
+        return new PiAgentRunner(new FactoryOptions { PiCliPath = script, AgentTimeoutSeconds = 10 },
+            transportRetryDelay: retryDelay);
+    }
+
+    [Theory]
+    [InlineData("transport-success")]
+    [InlineData("resume")]
+    public async Task CancellationStopsTransportRetryBeforeNextPrompt(string scenario)
     {
         using var f = new Fixture();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -250,7 +327,8 @@ public sealed class PiTransportTests
         {
             if (line.Contains("agent.transport.retry")) cancellation.Cancel();
         });
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Runner().RunAsync(Request(f, "transport-success"), journal, cancellation.Token));
+        var runner = scenario == "resume" ? WebSocketRunner(f) : Runner();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runner.RunAsync(Request(f, scenario), journal, cancellation.Token));
         var events = File.ReadLines(Path.Combine(f.Store.HistoryPath("proj1"), "events.jsonl")).Select(Json.Parse<JsonObject>).ToArray();
         var first = Assert.Single(events, row => (string?)row["kind"] == "agent.transport.retry");
         Assert.Equal(5, (double?)first["data"]?["delaySeconds"]);

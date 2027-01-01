@@ -51,13 +51,31 @@ public sealed class QaPreviewHost : IAsyncDisposable
     internal string IntegrationInstructions { get; private set; } = "";
     internal const string DemoCsvFixture = "demo-csv";
     internal const string DemoCsvPath = "_factory-qa/leads.csv";
-    public const string TestLogin = "factory-qa-preview";
-    public const string TestPassword = "QaPreviewOnly!2468";
-    public string? BootstrapLogin { get; private set; }
+    private Func<CancellationToken, Task<object>>? inspectBinding;
+    internal QaRunnerAccount? Account { get; private set; }
+    public string? BootstrapLogin => Account?.Login;
+    internal string BootstrapInstructions => Account?.Instructions ??
+        "No host bootstrap account is configured. Use only a documented disposable fixture if login is required. ";
 
-    internal string BootstrapInstructions => BootstrapLogin is null
-        ? "No host bootstrap account is configured. Use only a documented disposable fixture if login is required. "
-        : $"Use test-only login {BootstrapLogin} and password {TestPassword} only in this disposable preview. Never include these values in logs or reports. ";
+    internal async Task<bool> PrepareQaAccountAsync(string task, Uri url, CancellationToken ct)
+    {
+        var prefix = QaRunnerAccount.Profile(store, project);
+        if (Account is null)
+        {
+            if (prefix is not null) throw new IOException(QaRunnerAccount.Error + "no backend bootstrap configured.");
+            return false;
+        }
+        if (!published || url.AbsolutePath != BasePath)
+            throw new IOException(QaRunnerAccount.Error + "wrong Dev route.");
+        await Account.AuthorizeAsync(task, prefix, url, session, async token =>
+        {
+            if (inspectBinding is null || binding is null) return false;
+            var proof = JsonSerializer.SerializeToElement(await inspectBinding(token));
+            return proof.GetProperty("verified").GetBoolean() && proof.GetProperty("session").GetString() == session
+                && proof.GetProperty("devUrl").GetString() == url.AbsoluteUri;
+        }, ct);
+        return prefix is not null;
+    }
 
     private QaPreviewHost(FactoryStore store, string project, FileStream lease)
     {
@@ -122,7 +140,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
         var bootstrap = QaPreviewBootstrap.Resolve(workspace, plan.ProbeBootstrap, emailRequired);
         if (bootstrap is not null)
         {
-            BootstrapLogin = bootstrap.TestIdentifier(TestLogin, emailRequired);
+            Account = new QaRunnerAccount(workspace, bootstrap, emailRequired);
             if (bootstrap.DataDirectoryEnvironment is { } dataName) environment[dataName] = data.Path;
         }
         if (backend is null && bootstrap is not null && QaPreviewBootstrap.AdminNameKey(bootstrap) is not null)
@@ -158,7 +176,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
             if (bootstrap is not null && (backend is null || ReferenceEquals(service, backend)))
             {
                 info.Environment[bootstrap.LoginEnvironment] = BootstrapLogin;
-                info.Environment[bootstrap.PasswordEnvironment] = TestPassword;
+                info.Environment[bootstrap.PasswordEnvironment] = Account!.Password;
                 if (publicAddress?.AbsolutePath == BasePath && (backend is not null || services.Count == 1))
                     StageAdminCredentials.ApplyCrmPathBase(bootstrap, info.Environment, BasePath);
                 if (QaPreviewBootstrap.AdminNameKey(bootstrap) is { } displayName)
@@ -268,8 +286,9 @@ public sealed class QaPreviewHost : IAsyncDisposable
             var apiPort = DeploymentValidator.HealthUri(backend.HealthUrl).Port;
             var invoicePid = children.Single(c => c.Service.Name == "qa-invoice").Process.Id;
             var mailPid = children.Single(c => c.Service.Name == "qa-mail").Process.Id;
-            binding = new QaIntegrationBinding(token => stubs.InspectAsync(publicAddress, session, postgres,
-                api.Process.Id, apiPort, invoicePid, mailPid, EnsureAlive, token));
+            inspectBinding = token => stubs.InspectAsync(publicAddress, session, postgres,
+                api.Process.Id, apiPort, invoicePid, mailPid, EnsureAlive, token);
+            binding = new QaIntegrationBinding(inspectBinding);
             IntegrationInstructions += "\n" + QaIntegrationBinding.Contract + "\n";
         }
     }
@@ -429,7 +448,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
 
     private string Redact(string value)
     {
-        var safe = value.Replace(TestPassword, "[REDACTED]", StringComparison.Ordinal);
+        var safe = Account?.Redact(value) ?? value;
         if (postgres is not null) safe = postgres.Redact(safe);
         // Scrub common credential forms, in addition to the known temporary bootstrap/DB passwords.
         safe = Regex.Replace(safe, """(?i)(password|passwd|pwd|api[_-]?key|token|secret)(["']?\s*[=:]\s*["']?)([^\s;,"']+)""", "$1$2[REDACTED]");
@@ -438,6 +457,7 @@ public sealed class QaPreviewHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        Account?.Close();
         try
         {
             try

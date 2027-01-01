@@ -1,0 +1,6 @@
+<!doctype html><html lang="pl"><meta charset="UTF-8"><title>Kontrola QA</title>
+<form onsubmit="document.querySelector('#errors').hidden=false;document.querySelector('#field').setAttribute('aria-invalid','true');return false">
+<label for="field">Nazwa</label><input id="field" aria-describedby="hint">
+<button id="save">Zapisz</button>
+<div role="alert" id="errors" hidden><a href="#field" id="hint">Wpisz poprawną nazwę usługi</a></div>
+</form></html>

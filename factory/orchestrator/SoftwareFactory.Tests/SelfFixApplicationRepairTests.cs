@@ -38,6 +38,85 @@ public sealed class SelfFixApplicationRepairTests
     }
 
     [Fact]
+    public async Task ApiDiagnosticsUsesDevEvidenceOnSameBugAndRequiresAllVerificationGates()
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f);
+        var task = PrepareDiagnostics(state);
+        task.Description = "Review inFakt invoice integration.";
+        state.Runtime.SessionId = Guid.NewGuid().ToString("N");
+        var issue = Assert.Single(state.Bugs);
+        await RuntimeLogArchive.AppendAsync(f.Store, state.Name, state.Runtime.SessionId,
+            new("test", issue.CreatedAt.AddMinutes(-2), "api", "stdout",
+                "info: System.Net.Http.HttpClient.SecretClient.ClientHandler[101] Received HTTP response headers after 7ms - 422", false));
+        f.Store.Save(state);
+        f.Agents.OnRun = request =>
+        {
+            if (request.TaskId == task.Id && request.Role is AgentRole.Architect or AgentRole.Developer)
+            {
+                Assert.Contains("response-headers 422 count=1", request.Prompt);
+                Assert.DoesNotContain("SecretClient", request.Prompt);
+                Assert.Contains("https://docs.infakt.pl/api/invoices-create/", request.Prompt);
+                Assert.Contains("document_type", request.Prompt);
+                Assert.Contains("No real API calls", request.Prompt);
+                if (request.Role == AgentRole.Architect)
+                {
+                    Assert.Equal("resume-repair", request.Purpose);
+                    return Task.FromResult(new AgentResult { Approved = true, Summary = "Reproduce locally with serializer" });
+                }
+                Assert.Contains("Reproduce locally with serializer", request.Prompt);
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        var result = await f.Orchestrator.StartAsync(state.Name, true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Completed, result.Status);
+        Assert.Equal([AgentRole.Architect, AgentRole.Developer, AgentRole.Qa, AgentRole.Reviewer],
+            f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
+        Assert.Equal(task.Id, Assert.Single(result.Plan!.Tasks).Id);
+        Assert.Equal(issue.Id, Assert.Single(result.Bugs).Id);
+    }
+
+    [Fact]
+    public async Task ApiDiagnosticsKeepsPartialWorkAndStopsOnUnresolvedExternalEvidence()
+    {
+        using var f = new Fixture();
+        var state = await BlockedAsync(f);
+        var task = PrepareDiagnostics(state);
+        f.Store.Save(state);
+        f.Agents.OnRun = request =>
+        {
+            if (request.TaskId == task.Id)
+            {
+                Assert.DoesNotContain("docs.infakt.pl", request.Prompt);
+                if (request.Role == AgentRole.Architect)
+                    return Task.FromResult(new AgentResult { Approved = true, Summary = "Add a safe local probe" });
+                Assert.Equal(AgentRole.Developer, request.Role);
+                File.WriteAllText(Path.Combine(request.WorkingDirectory, "src", task.Id, "first.txt"), "verified partial change");
+                return Task.FromResult(new AgentResult { Status = "blocked", Summary = "BLOCKER: Missing updated provider schema." });
+            }
+            return Task.FromResult(f.Agents.Default(request));
+        };
+        var result = await f.Orchestrator.StartAsync(state.Name, true, retryFailed: true);
+        Assert.Equal(ProjectStatus.Blocked, result.Status);
+        var failed = Assert.Single(result.Plan!.Tasks);
+        Assert.Equal(8, failed.Attempts);
+        Assert.NotNull(failed.ReworkWorkspace);
+        Assert.Equal(BugStatus.Open, Assert.Single(result.Bugs).Status);
+        Assert.Equal([AgentRole.Architect, AgentRole.Developer, AgentRole.Developer, AgentRole.Developer, AgentRole.Architect],
+            f.Agents.Calls.Where(r => r.TaskId == task.Id).Select(r => r.Role));
+    }
+
+    private static WorkItem PrepareDiagnostics(ProjectState state)
+    {
+        var task = Assert.Single(state.Plan!.Tasks);
+        task.FailureKind = FailureKind.DeveloperBlocked;
+        task.Error = "Developer blocked: Missing API contract and diagnostics.";
+        task.Comments[0] = task.Comments[0] with { Body = "SELF FIX API DIAGNOSTICS\nInspect the adapter." };
+        task.RevisionFeedback = [task.Comments[0].Body];
+        return task;
+    }
+
+    [Fact]
     public async Task ParallelTechnicalReportsRequireSeparateArchitectDecisionsThenUseOriginalTasks()
     {
         using var f = new Fixture();

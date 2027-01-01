@@ -91,12 +91,31 @@ class PublishingTests(unittest.TestCase):
                 patch.dict(repair.__globals__, blocked_sprints=lambda root: [incident],
                            propose_repair=lambda *args: (diff, "test", None)):
             result = repair(incident, self.local / "factory", candidate, lambda phase: None)
-        self.assertEqual(result, "resumed")
+        self.assertEqual(result, "retryQueued")
         self.assertEqual(len(list(self.queue.glob("*.patch"))), 1)
         self.sync()
         self.assertEqual(git(self.remote, "show", f"{self.branch}:{self.name}"), b"verified\n")
         self.assertEqual(git(self.remote, "show", f"main:{self.name}"), b"initial\n")
         self.assertNotIn(b"fixture.md", git(self.remote, "ls-tree", "-r", self.branch))
+
+    def test_batches_push_once_and_a_late_conflict_does_not_publish_a_prefix(self):
+        for i in range(7):
+            (self.local / f"factory/agents/qa{i}.md").write_text("new\n")
+        self.enqueue("verified\n")
+        with patch.dict(publish.__globals__, git=unittest.mock.Mock(wraps=git)):
+            self.sync()
+            calls = publish.__globals__["git"].call_args_list
+            self.assertEqual(sum(call.args[1] == "push" for call in calls), 1)
+        self.assertEqual(git(self.remote, "rev-list", "--count", f"main..{self.branch}").strip(), b"2")
+        tip = git(self.remote, "rev-parse", self.branch)
+        (self.local / "factory/agents/qa6.md").write_text("different on VPS\n")
+        self.base = self.commit(self.local)
+        for i in range(7):
+            (self.local / f"factory/agents/qa{i}.md").write_text("updated\n")
+        self.enqueue("verified again\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sync()
+        self.assertEqual(git(self.remote, "rev-parse", self.branch), tip)
 
     def test_pause_makes_no_git_calls(self):
         self.enqueue()

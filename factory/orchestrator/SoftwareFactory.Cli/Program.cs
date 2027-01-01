@@ -34,6 +34,7 @@ internal static class FactoryCli
                 "launch" => ["root", "project", "allow-exec", "foreground", "no-log-agent", "log-reviews"],
                 "runtime-host" => ["root", "project", "session", "watch-logs", "allow-exec", "log-reviews"],
                 "stage-prepare" => ["root", "project"],
+                "stage-restore" => ["root", "project", "allow-exec"],
                 "stage-launch" or "production-launch" => ["root", "project", "allow-exec", "release"],
                 "stage-stop" or "production-stop" => ["root", "project"],
                 "stage-run" or "production-run" => ["root", "project", "release", "session", "allow-exec", "replace-session"],
@@ -157,7 +158,7 @@ internal static class FactoryCli
                     Console.WriteLine("Podejrzane fragmenty logow trafia do modelu i publicznej historii; nie zapisuj w nich sekretow.");
                     var sprintLimit = deploymentSelfFix is null ? options.MaxSprints : 1;
                     var sprintMode = sprintLimit is null ? "bez limitu sprintow, do wdrozenia Dev i Stage" : $"do {sprintLimit} sprintow";
-                    Console.WriteLine($"Automatyczny przebieg: {sprintMode}, do {options.MaxTasksPerSprint} zadan/sprint, do {options.MaxAttempts} prob/zadanie/sprint. QA/Reviewer i regresja tworza bugi; poprawki przechodza do kolejnych sprintow.");
+                    Console.WriteLine($"Automatyczny przebieg: {sprintMode}, do {options.MaxTasksPerSprint} zadan/sprint. Limit kolejnych prob bez postepu na zadanie: {options.MaxAttempts}. QA/Reviewer i regresja zglaszaja bledy.");
                     var consent = flags.ContainsKey("allow-exec") || options.AllowUnattendedStart;
                     if (options.MaxQaRetries > 0)
                         Console.WriteLine($"QA: do {options.MaxQaRetries} dodatkowych prob po blokadzie srodowiska, bez ponawiania implementacji.");
@@ -204,6 +205,10 @@ internal static class FactoryCli
                     }
                     await LaunchApplicationAsync(launchProject);
                     break;
+                case "stage-restore":
+                    if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Stage recovery requires --allow-exec.");
+                    return await StageBootRecovery.RestoreAsync(store, flags.GetValueOrDefault("project"),
+                        typeof(FactoryCli).Assembly.Location, Console.WriteLine, ct) == 0 ? 0 : 1;
                 case "stage-launch":
                 case "production-launch":
                     if (!flags.ContainsKey("allow-exec")) throw new InvalidOperationException("Release launch requires --allow-exec.");
@@ -680,6 +685,7 @@ internal static class FactoryCli
         quality <project> --allow-exec  Refresh Code Quality reports; no deployment or test rerun
         glossary <project> --allow-exec Refresh the domain glossary with the Architect and BA without starting a sprint (tokens)
         stage-launch <project> [--release ID] --allow-exec
+        stage-restore [--project NAME] --allow-exec  Restore running Stage sessions after Linux reboot
         production-launch <project> --release ID --allow-exec
         stage-stop | production-stop <project>
         status [project]                Saved stages/tasks/runtime (no model calls)

@@ -243,6 +243,9 @@ try
     ProjectNeedChecks.Run(store);
     Console.WriteLine("Project need checks passed.");
 
+    await OwnerBugChecks.Run(store);
+    Console.WriteLine("Owner bug startup checks passed.");
+
     await ProjectDiskChecks.RunAsync(store);
     Console.WriteLine("Project disk usage checks passed.");
 

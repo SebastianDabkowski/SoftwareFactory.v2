@@ -140,6 +140,7 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
         const string reworkPrefix = "self-fix-rework-";
         const string isolatedPrefix = "self-fix-isolated-repair-";
         const string reviewPrefix = "self-fix-review-";
+        const string qaPrefix = "self-fix-qa-recheck-";
         var rework = WorkspaceManager.IsReworkConflict(task);
         var suffix = $"{sprint}-{task.Attempts}";
         var id = (rework ? reworkPrefix : "self-fix-") + suffix;
@@ -153,17 +154,23 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
         }
         else if (previous.Length > 0)
         {
-            if (previous.Any(c => c.Id == isolatedPrefix + suffix || c.Id == reviewPrefix + suffix)) return true;
+            if (previous.Any(c => c.Id == isolatedPrefix + suffix || c.Id == reviewPrefix + suffix || c.Id == qaPrefix + suffix)) return true;
             if (previous.Any(c => c.Attempt >= task.Attempts)) return false;
 
             var last = previous.MaxBy(c => c.Attempt)!;
             bool Approved(string kind) => task.Comments.Any(c => c.Attempt == last.Attempt
                 && c.Id == $"{task.Id}-{last.Id}-architecture-Architect-{kind}"
                 && c.Author == AgentRole.Architect && c.Kind == kind);
-            if (last.Attempt <= 0 || !FactoryOrchestrator.CanRepairDevIntegration(store, state, task, last.Attempt))
+            if (last.Attempt <= 0) return false;
+            if (feedback.StartsWith("SELF FIX TECHNICAL REVIEW\nHOST QA PREVIEW RECHECK\n", StringComparison.Ordinal))
+            {
+                if (!Approved("verificationApproved") || previous.Any(c => c.Id.StartsWith(qaPrefix, StringComparison.Ordinal))
+                    || !CanRecheckQa(task, last.Attempt)) return false;
+                id = qaPrefix + suffix;
+            }
+            else if (!FactoryOrchestrator.CanRepairDevIntegration(store, state, task, last.Attempt))
                 return false;
-
-            if (Approved("verificationApproved") && !previous.Any(c => c.Id.StartsWith(isolatedPrefix, StringComparison.Ordinal)))
+            else if (Approved("verificationApproved") && !previous.Any(c => c.Id.StartsWith(isolatedPrefix, StringComparison.Ordinal)))
                 id = isolatedPrefix + suffix;
             // Only a new finding after verified progress can reopen a repair. Further
             // cycles also need a new Architect escalation for that specific rejection.
@@ -182,6 +189,21 @@ internal sealed class SelfFixResumeMonitor(FactoryStore store, CommandQueue queu
             bug.Comments.Add(comment);
         store.Save(state);
         return true;
+    }
+
+    private static bool CanRecheckQa(WorkItem task, int afterAttempt)
+    {
+        var current = task.Attempts;
+        if (task.FailureKind != FailureKind.Infrastructure || task.Error?.StartsWith("Qa blocked: ", StringComparison.Ordinal) != true
+            || task.Execution.Checkpoint is not { Next: "qa" } point || point.Attempt != current
+            || point.Workspace != task.ReworkWorkspace || string.IsNullOrWhiteSpace(task.Execution.DeveloperSummary)
+            || task.Execution.Checks.Any(check => check.ExitCode != 0)
+            || !task.Comments.Any(c => c.Attempt == current && c.Author == AgentRole.Qa && c.Kind == "blocked")
+            || task.Comments.Any(c => c.Attempt == current && c.Author is AgentRole.Qa or AgentRole.Reviewer && c.Kind == "changesRequested"))
+            return false;
+        return task.Comments.Any(review => review.Author == AgentRole.Reviewer && review.Kind == "changesRequested"
+            && review.Attempt > afterAttempt && review.Attempt < current && task.Comments.Any(qa =>
+                qa.Author == AgentRole.Qa && qa.Kind == "approved" && qa.Attempt == review.Attempt));
     }
 
     private static bool HasNewReviewAfterProgress(WorkItem task, int afterAttempt, bool requireDecision)
